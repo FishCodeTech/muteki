@@ -145,10 +145,6 @@
   opacity: 1;
   transform: scale(0.97);
 }
-.desktop-window .workspace-activity-rail svg {
-  will-change: opacity;
-  backface-visibility: hidden;
-}
 
 @media (prefers-reduced-motion: reduce) {
   .workspace-rail-control {

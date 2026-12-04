@@ -92,7 +92,7 @@ export function RuntimeConfigPanel({
         {stale ? <Callout tone="warning" icon="alert" role="alert" action={<Button size="xs" variant="outline" onClick={reload}>载入最新配置</Button>}>运行配置已在其它视图更新，请重新核对。</Callout> : null}
 
         <div className="flex items-start gap-2.5 rounded-xl border border-cx-border bg-cx-bg-subtle px-3 py-2.5">
-          <Icon name={health?.healthy ? "checkCircle" : "info"} size={15} className={cn("mt-0.5 shrink-0", health?.healthy ? "text-cx-success" : "text-cx-fg-3")} />
+          <Icon name={health?.healthy ? "checkCircle" : "info"} size={16} className={cn("mt-0.5 shrink-0", health?.healthy ? "text-cx-success" : "text-cx-fg-3")} />
           <div className="min-w-0 flex-1">
             <p className="flex flex-wrap items-center gap-1.5 text-cx-xs font-medium text-cx-fg">
               {health?.healthy ? "运行环境健康" : "尚未得到健康结果"}
@@ -151,7 +151,7 @@ export function RuntimeConfigPanel({
           <div>
             <button type="button" aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}
               className="inline-flex items-center gap-1.5 rounded-md text-cx-xs text-cx-fg-3 outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-              <Icon name="chevronDown" size={13} className={cn("transition-transform", advanced && "rotate-180")} />高级：传输参数、启动参数、环境变量
+              <Icon name="chevronDown" size={14} className={cn("transition-transform", advanced && "rotate-180")} />高级：传输参数、启动参数、环境变量
             </button>
             <Collapse open={advanced}>
               <div className="mt-3 flex flex-col gap-4">
@@ -179,7 +179,7 @@ export function RuntimeConfigPanel({
         <div>
           <button type="button" aria-expanded={capabilitiesOpen} onClick={() => setCapabilitiesOpen(value => !value)}
             className="inline-flex items-center gap-1.5 rounded-md text-cx-xs text-cx-fg-3 outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-            <Icon name="chevronDown" size={13} className={cn("transition-transform", capabilitiesOpen && "rotate-180")} />探测到的能力{capabilityEntries.length ? `（${capabilityEntries.length}）` : ""}
+            <Icon name="chevronDown" size={14} className={cn("transition-transform", capabilitiesOpen && "rotate-180")} />探测到的能力{capabilityEntries.length ? `（${capabilityEntries.length}）` : ""}
           </button>
           <Collapse open={capabilitiesOpen}>
             <div className="mt-2 grid gap-x-6 gap-y-0.5 sm:grid-cols-2">

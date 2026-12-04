@@ -1,7 +1,10 @@
 import { conversationStorageKey, conversationStorageScope, subscribeConversationStorageScope } from "./conversationStorageScope";
 import { desktopChatBridge, type DesktopNativeState, type DesktopNotificationEvent, type DesktopNotificationScope, type DesktopNotificationStage, type DesktopNotificationStatus } from "./desktopChatBridge";
+import { resolveConversationRoute } from "./threadRoute";
 import { API } from "./useRun";
 import { randomUuid } from "./browserCrypto";
+
+export { resolveConversationRoute as resolveThreadNotificationRoute };
 
 export type NotificationMode =
   | "off"
@@ -29,6 +32,8 @@ export interface NotificationPrefs {
 
 export interface ThreadAttentionSummary {
   thread_id: string;
+  mode?: string;
+  src_task_id?: string | null;
   revision: number;
   status: string;
   running: boolean;
@@ -66,7 +71,7 @@ export const NOTIFICATION_PREFS_KEY = "muteki.notifications.v1";
 export const NOTIFICATION_DEDUPE_KEY = "muteki.notifications.dedupe.v1";
 
 const DEFAULT_PREFS: NotificationPrefs = {
-  mode: "notifications",
+  mode: "notifications-and-sound",
   quietHours: { enabled: false, start: "22:00", end: "08:00" },
 };
 
@@ -177,7 +182,7 @@ function subscribeNativeNotifications(): void {
     catch (error) { reportNativeDeliveryError(value, error); }
   });
 }
-function queueDesktopNotification(event: ConversationInboxEvent, dedupeKey: string, audioPlayed: boolean, wantSound = false): Promise<boolean> {
+function queueDesktopNotification(event: ConversationInboxEvent, dedupeKey: string, audioPlayed: boolean, wantSound = false, route?: string): Promise<boolean> {
   subscribeNativeNotifications();
   const bridge = desktopChatBridge(), owner = conversationStorageScope(), transport = API, epoch = nativeEpoch;
   const pending = { owner, transport, epoch } as { owner: string; transport: string; epoch: number; input?: DesktopNotificationScope; id?: string; outcomeUnknown?: boolean; admitted?: boolean; shown?: boolean };
@@ -199,7 +204,7 @@ function queueDesktopNotification(event: ConversationInboxEvent, dedupeKey: stri
       if (!current()) return false;
       pending.input = { connectionVersion: state.connectionVersion, serviceId: state.serviceId!, identityId: state.identityId! };
       const reply = await bridge.sendNotification({ ...pending.input, threadId: event.summary.thread_id, eventId: event.event_id, dedupeKey,
-        title: event.summary.title || "Muteki 会话", body: notificationBody(event.summary), wantSound });
+        title: event.summary.title || "Muteki 会话", body: notificationBody(event.summary), wantSound, ...(route ? { route } : {}) });
       if (!sameScope()) return false;
       if (!validNativeDelivery(reply) || (reply.eventId !== event.event_id && reply.requestedEventId !== event.event_id) || reply.dedupeKey !== dedupeKey || reply.threadId !== event.summary.thread_id
         || reply.connectionVersion !== pending.input.connectionVersion || reply.serviceId !== pending.input.serviceId || reply.identityId !== pending.input.identityId
@@ -433,6 +438,22 @@ export function shouldNotifyInboxEvent(
   return { notify: true, reason: "ok", dedupeKey };
 }
 
+export function shouldSuppressDesktopNotification(options: {
+  targetThreadId: string;
+  visibleThreadIds?: readonly string[];
+  threadVisibleInShell: boolean;
+  windowFocused: boolean;
+}): boolean {
+  return Boolean(options.targetThreadId) && (
+    Boolean(options.visibleThreadIds?.includes(options.targetThreadId))
+    || (options.windowFocused && options.threadVisibleInShell)
+  );
+}
+
+export function isNotificationAudioUnlocked(): boolean {
+  return audioUnlocked;
+}
+
 function suspendNotificationAudioSoon(delayMs: number): void {
   window.clearTimeout(audioSuspendTimer);
   audioSuspendTimer = window.setTimeout(() => {
@@ -451,34 +472,66 @@ export function unlockNotificationAudio(): void {
     void audioCtx.resume().then(() => {
       audioUnlocked = audioCtx?.state === "running";
       if (audioUnlocked) suspendNotificationAudioSoon(0);
+    }).catch(() => {
+      audioUnlocked = false;
     });
   } catch {
     audioUnlocked = false;
   }
 }
 
-function playCue(kind: "complete" | "input"): boolean {
+function playCue(kind: "complete" | "input", options?: { fromGesture?: boolean }): boolean {
+  if (typeof window === "undefined") return false;
+  if (!audioCtx && options?.fromGesture) {
+    try {
+      const Ctx = window.AudioContext || (window as unknown as {
+        webkitAudioContext?: typeof AudioContext;
+      }).webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    } catch {
+      return false;
+    }
+  }
   const ctx = audioCtx;
-  if (!audioUnlocked || !ctx) return false;
+  if (!ctx) return false;
+  if (!audioUnlocked && !options?.fromGesture && ctx.state !== "running") return false;
   window.clearTimeout(audioSuspendTimer);
   const play = () => {
-    const osc = ctx.createOscillator();
+    const first = ctx.createOscillator();
+    const second = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.value = kind === "input" ? 880 : 660;
+    first.type = "sine";
+    second.type = "sine";
+    first.frequency.value = kind === "input" ? 880 : 660;
+    second.frequency.value = kind === "input" ? 1046.5 : 880;
     gain.gain.value = 0.0001;
-    osc.connect(gain);
+    first.connect(gain);
+    second.connect(gain);
     gain.connect(ctx.destination);
     const now = ctx.currentTime;
-    gain.gain.exponentialRampToValueAtTime(0.05, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
-    osc.start(now);
-    osc.stop(now + 0.2);
-    suspendNotificationAudioSoon(500);
+    gain.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+    gain.gain.setValueAtTime(0.0001, now + 0.15);
+    gain.gain.exponentialRampToValueAtTime(0.18, now + 0.17);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+    first.start(now);
+    first.stop(now + 0.15);
+    second.start(now + 0.15);
+    second.stop(now + 0.36);
+    suspendNotificationAudioSoon(600);
   };
   try {
-    if (ctx.state === "running") play();
-    else void ctx.resume().then(play).catch(() => undefined);
+    if (ctx.state === "running") {
+      audioUnlocked = true;
+      play();
+    } else {
+      void ctx.resume().then(() => {
+        if (ctx.state === "running") {
+          audioUnlocked = true;
+          play();
+        }
+      }).catch(() => undefined);
+    }
     return true;
   } catch { return false; }
 }
@@ -525,7 +578,8 @@ export function dispatchThreadNotification(
     prefs?: NotificationPrefs;
     activeThreadId?: string;
     visibilityState?: DocumentVisibilityState;
-    onOpenThread?: (threadId: string) => void;
+    targetRoute?: string;
+    onOpenThread?: (threadId: string, route: string) => void;
   } = {},
 ): { notified: boolean; reason: string; admitted?: Promise<boolean> } {
   const decision = shouldNotifyInboxEvent(event, options);
@@ -534,14 +588,17 @@ export function dispatchThreadNotification(
   }
   const prefs = options.prefs || readNotificationPrefs();
   const summary = event.summary;
+  const targetRoute = options.targetRoute || resolveConversationRoute(summary);
   const wantDesktop =
     prefs.mode === "notifications" || prefs.mode === "notifications-and-sound";
   const wantSound =
     prefs.mode === "sound" || prefs.mode === "notifications-and-sound";
 
-  if (desktopChatBridge()) {
-    if (wantDesktop) return { notified: false, reason: "desktop-submitting", admitted: queueDesktopNotification(event, decision.dedupeKey, false, wantSound) };
-    if (wantSound) return { notified: false, reason: "desktop-sound-requesting", admitted: requestDesktopSound(event, decision.dedupeKey) };
+  const bridge = desktopChatBridge();
+  if (bridge) {
+    if (wantDesktop && bridge.sendNotification) return { notified: false, reason: "desktop-submitting", admitted: queueDesktopNotification(event, decision.dedupeKey, false, wantSound, targetRoute) };
+    if (wantSound && bridge.playNotificationSound) return { notified: false, reason: "desktop-sound-requesting", admitted: requestDesktopSound(event, decision.dedupeKey) };
+    if (!bridge.sendNotification && !bridge.playNotificationSound) return { notified: false, reason: "delivery-unavailable" };
   }
 
   let delivered = false;
@@ -567,7 +624,7 @@ export function dispatchThreadNotification(
       delivered = true;
       note.onclick = () => {
         window.focus();
-        options.onOpenThread?.(summary.thread_id);
+        options.onOpenThread?.(summary.thread_id, targetRoute);
         note.close();
       };
     } catch {
@@ -628,15 +685,23 @@ async function desktopNotificationPermission(request: boolean): Promise<DesktopN
 }
 
 export async function readNotificationPermissionStatus(): Promise<NotificationPermissionStatus> {
-  if (desktopChatBridge()) return desktopNotificationPermission(false);
+  const bridge = desktopChatBridge();
+  if (bridge) {
+    if (!bridge.notificationStatus || !bridge.requestNotifications) {
+      return { host: "desktop-client", permission: "unsupported", code: "desktop.notifications_unsupported" };
+    }
+    return desktopNotificationPermission(false);
+  }
   return { host: "browser", permission: typeof window === "undefined" || !("Notification" in window) ? "unsupported" : Notification.permission };
 }
 
 export async function sendTestNotification(): Promise<{ host: "desktop-client" | "browser"; permissionStatus?: NotificationPermissionStatus }> {
   const bridge = desktopChatBridge();
+  const wantSound = ["sound", "notifications-and-sound"].includes(readNotificationPrefs().mode);
   if (!bridge) {
     if (typeof window === "undefined" || !("Notification" in window)) throw new Error("当前环境不支持系统通知。");
     if (Notification.permission !== "granted") throw new Error("请先允许浏览器发送通知。");
+    if (wantSound) playCue("complete", { fromGesture: true });
     const note = new Notification("Muteki 测试通知", {
       body: "这是一条测试通知。点击返回通知设置。", tag: `muteki-test:${randomUuid()}`,
     });
@@ -648,7 +713,7 @@ export async function sendTestNotification(): Promise<{ host: "desktop-client" |
   if (!bridge.testNotification) throw new Error("desktop.notifications_test_unavailable: 当前桌面版本不支持测试通知，请更新应用。");
   const reply = await bridge.testNotification({ connectionVersion: status.connectionVersion,
     serviceId: status.serviceId, identityId: status.identityId,
-    wantSound: ["sound", "notifications-and-sound"].includes(readNotificationPrefs().mode) });
+    wantSound });
   if (owner !== conversationStorageScope() || transport !== API || !currentNativeDelivery(reply)) {
     throw new Error("desktop.notification_scope_changed: 通知所属工作台已改变。");
   }
@@ -660,12 +725,22 @@ export async function sendTestNotification(): Promise<{ host: "desktop-client" |
 }
 
 export async function requestNotificationPermissionStatus(): Promise<NotificationPermissionStatus> {
-  if (desktopChatBridge()) return desktopNotificationPermission(true);
+  const bridge = desktopChatBridge();
+  if (bridge) {
+    if (!bridge.notificationStatus || !bridge.requestNotifications) {
+      return { host: "desktop-client", permission: "unsupported", code: "desktop.notifications_unsupported" };
+    }
+    return desktopNotificationPermission(true);
+  }
   return { host: "browser", permission: await requestNotificationPermission() };
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission | "unsupported"> {
-  if (desktopChatBridge()) return (await desktopNotificationPermission(true)).permission;
+  const bridge = desktopChatBridge();
+  if (bridge) {
+    if (!bridge.notificationStatus || !bridge.requestNotifications) return "unsupported";
+    return (await desktopNotificationPermission(true)).permission;
+  }
   if (typeof window === "undefined" || !("Notification" in window)) {
     return "unsupported";
   }
@@ -679,4 +754,9 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   }
 }
 
-subscribeConversationStorageScope(() => { nativeEpoch++; pendingDesktop.clear(); soundPlayed.clear(); lastNativeSeq = 0; publishDelivery(null); memoryPrefs = null; prefsDirty = false; memoryDedupe.clear(); for (const listener of prefsListeners) listener(defaultNotificationPrefs()); });
+subscribeConversationStorageScope(() => {
+  nativeEpoch++; pendingDesktop.clear(); soundPlayed.clear(); lastNativeSeq = 0; publishDelivery(null);
+  memoryPrefs = null; prefsDirty = false; memoryDedupe.clear();
+  const nextPrefs = readNotificationPrefs();
+  for (const listener of prefsListeners) listener(nextPrefs);
+});

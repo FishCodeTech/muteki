@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Callout, Checkbox, Dialog, Label, Select, TextField } from "@muteki/ui";
 import { ShareSnapshotView } from "./ShareSnapshotView";
 import { shareDate, shareJson, sharePost, type SharePreview, type ShareRecord } from "@/lib/conversationShares";
+import { appOrigin } from "@/lib/appOrigin";
+import { currentServiceOrigin } from "@/lib/serviceAuth";
 
 export function ShareDialog({ open, onClose, threadId }: { open: boolean; onClose: () => void; threadId: string }) {
   const [preview, setPreview] = useState<SharePreview | null>(null);
@@ -76,7 +78,9 @@ export function ShareDialog({ open, onClose, threadId }: { open: boolean; onClos
     try {
       const result = await shareJson<ShareRecord & { token: string }>(base, sharePost({ preview_id: preview.preview_id, access_mode: access, expires_in_seconds: ttl }));
       setCreated(result);
-      setLink(`${window.location.origin}/share/${result.share_id}#${result.token}`);
+      const svc = currentServiceOrigin();
+      const shareBase = /^https?:\/\//i.test(svc) ? svc.replace(/\/+$/, "") : appOrigin();
+      setLink(`${shareBase}/share/${result.share_id}#${result.token}`);
       setNotice("只读分享已创建。请复制链接；关闭后仍可在此撤销，重新分享需要生成新链接。");
       await refreshList();
     } catch (exc) { setError(exc instanceof Error ? exc.message : "创建失败，请刷新预览后重试"); }

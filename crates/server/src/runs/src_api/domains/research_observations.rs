@@ -129,12 +129,10 @@ pub(super) fn ref_exists(s: &AppState, id: &str, reference: &Value) -> Api<bool>
     else {
         return Ok(false);
     };
-    if s.store.list(RECORDS).map_err(db)?.into_iter().any(|row| {
-        let record = &row["values"];
-        record["task_id"] == id
-            && (record["record_id"] == reference
-                || (record["kind"] == "http_exchange"
-                    && record["payload"]["exchange_id"] == reference))
+    if s.store.list_src_live_records(id, "").map_err(db)?.into_iter().any(|record| {
+        record["record_id"] == reference
+            || (record["kind"] == "http_exchange"
+                && record["payload"]["exchange_id"] == reference)
     }) {
         return Ok(true);
     }

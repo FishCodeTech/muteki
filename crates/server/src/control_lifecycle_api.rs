@@ -138,90 +138,16 @@ async fn change(
     })))
 }
 
-/// `POST /api/threads/{id}/move`: the user reassigns a thread to another
-/// project. Same rules as the control move: no worktree or provider-native
-/// mirror, and an idle thread only; the provider session restarts there.
 async fn move_to_project(
     State(s): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> chat::Api {
-    let project_id = body["project_id"].as_str().map(str::trim).unwrap_or("");
-    if project_id.is_empty() {
-        return Err(control::failure(
-            StatusCode::BAD_REQUEST,
-            "control.move_thread.project_required",
-            "project_id is required",
-        ));
-    }
-    let project = s
-        .store
-        .get("projects", project_id)
-        .map_err(control::storage)?
-        .ok_or_else(|| {
-            control::failure(
-                StatusCode::NOT_FOUND,
-                "control.move_thread.project_missing",
-                "The destination project does not exist.",
-            )
-        })?;
-    let guard = s.chat.active.lock().await;
-    let mut doc = chat::load(&s, &id)?;
-    if doc["thread"]["state"]["lineage"]["native_subagent"].is_string() {
-        return Err(control::failure(
-            StatusCode::CONFLICT,
-            "control.move_thread.native_mirror",
-            "A provider-native mirror thread is read-only.",
-        ));
-    }
-    if doc["thread"]["state"]["lineage"]["isolation"] == "worktree" {
-        return Err(control::failure(
-            StatusCode::CONFLICT,
-            "control.move_thread.worktree",
-            "A thread with a dedicated worktree cannot be moved; merge it back first.",
-        ));
-    }
-    let blockers = crate::control_state::blockers(&doc);
-    if blockers.live_run || blockers.background_work || blockers.pending_approval || blockers.pending_input {
-        return Err(control::failure(
-            StatusCode::CONFLICT,
-            "control.thread_busy",
-            "The thread cannot be moved while it is working or waiting for input.",
-        ));
-    }
-    if doc["thread"]["project_id"] == project_id {
-        return Ok(Json(json!({"thread_id": id, "project_id": project_id, "changed": false})));
-    }
-    let workspace = s
-        .store
-        .list("workspaces")
-        .map_err(control::storage)?
-        .into_iter()
-        .find(|workspace| {
-            workspace["project_id"] == project_id
-                && workspace["settings"]["mode"].as_str().is_none_or(str::is_empty)
-        })
-        .ok_or_else(|| {
-            control::failure(
-                StatusCode::CONFLICT,
-                "control.move_thread.no_checkout",
-                "The destination project has no checkout.",
-            )
-        })?;
-    doc["thread"]["project_id"] = json!(project_id);
-    doc["thread"]["workspace_id"] = workspace["workspace_id"].clone();
-    chat::save(&s, &id, &mut doc)?;
-    drop(guard);
-    crate::native_chat::close(&s, &id, "project_moved").await;
-    control::audit(&s, "user", &id, "move_thread", json!({"project_id": project_id}));
-    Ok(Json(json!({
-        "thread_id": id,
-        "project_id": project_id,
-        "project_name": project["name"],
-        "changed": true,
-    })))
+    let project_id = body["project_id"].as_str().unwrap_or("");
+    crate::thread_move::move_thread(&s, "user", &id, project_id, None)
+        .await
+        .map(Json)
 }
-
 /// One read for every row: linked pull requests and the per-thread auto-settle
 /// override live in the control document, not in the thread listing.
 async fn annotations(State(s): State<Arc<AppState>>) -> chat::Api {

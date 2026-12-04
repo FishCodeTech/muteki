@@ -17,7 +17,9 @@ import {
   useThreadPullRequests,
   type ThreadPullRequestListing,
 } from "@/lib/threadGitActions";
+import { isAndroidClient } from "@/lib/desktopChatBridge";
 import {
+  nativeCapability,
   nativeDisplayMessage,
   openNativeWorkspaceInEditor,
   selectNativeWorkspaceRoot,
@@ -34,7 +36,6 @@ import {
   Callout,
   Checkbox,
   Dialog,
-  IconButton,
   Input,
   Menu,
   MenuItem,
@@ -43,6 +44,8 @@ import {
   TextField,
   toast,
 } from "@muteki/ui";
+
+const HEADER_WIDE_MIN = 620;
 
 type GitBusy = "commit" | "push" | "pull" | "pr" | "merge" | "init" | null;
 type PrimaryKind = "commit" | "push" | "pull" | "create-pr" | "view-pr";
@@ -145,8 +148,9 @@ export function useOpenThreadInEditor(view: ConversationView | null) {
     }
   };
 
+  const workspaceFileActionsAvailable = !desktop || !isAndroidClient(state) || nativeCapability(state, "workspaceFileActions").available;
   return {
-    available: Boolean(serviceRoot),
+    available: Boolean(serviceRoot) && workspaceFileActionsAvailable,
     desktop,
     busy,
     serviceRoot,
@@ -514,14 +518,29 @@ function syncHint(status: ProjectGitStatus): string {
   return parts.join(" · ");
 }
 
+function useHeaderWide(node: HTMLElement | null): boolean {
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    const header = node?.closest<HTMLElement>(".cx-conv-header");
+    if (!header) {
+      setWide(false);
+      return;
+    }
+    const observer = new ResizeObserver(([entry]) => {
+      setWide((entry?.contentBoxSize?.[0]?.inlineSize ?? header.clientWidth) >= HEADER_WIDE_MIN);
+    });
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, [node]);
+  return wide;
+}
+
 export function ThreadGitActions({
   view,
   className,
-  variant = "header",
 }: {
   view: ConversationView;
   className?: string;
-  variant?: "header" | "details";
 }): ReactNode {
   const threadId = view.thread.thread_id;
   const projectId = view.thread.project_id || view.workspace?.project_id || undefined;
@@ -537,6 +556,8 @@ export function ThreadGitActions({
   const [commitOpen, setCommitOpen] = useState(false);
   const [prOpen, setPrOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
+  const wide = useHeaderWide(rootNode);
 
   const initGit = async () => {
     if (busy) return;
@@ -554,14 +575,13 @@ export function ThreadGitActions({
   if (hasWorkspace && status && !status.is_repo) {
     if (readOnly) return null;
     return (
-      <div className={cn("flex flex-none items-center", variant === "details" && "px-2 py-1", className)} data-testid="thread-git-actions">
+      <div ref={setRootNode} className={cn("flex flex-none items-center", className)} data-testid="thread-git-actions">
         <Button
           size="sm"
-          variant={variant === "details" ? "secondary" : "ghost"}
+          variant="ghost"
           icon="gitBranch"
           loading={busy === "init"}
           disabled={Boolean(busy)}
-          className={variant === "details" ? "min-w-0 flex-1 justify-center" : undefined}
           onClick={() => void initGit()}
         >
           初始化 Git
@@ -646,6 +666,9 @@ export function ThreadGitActions({
   const publishing = !status.upstream && hasRemote;
   const primaryLabel = primary === "push" && publishing ? "发布分支" : primary === "push" && status.ahead ? `推送 ${status.ahead}` : primary === "pull" && status.behind ? `拉取 ${status.behind}` : primaryCopy?.label;
   const isWorktreeThread = view.lineage?.isolation === "worktree";
+  const split = Boolean(primaryCopy);
+  const primaryInline = split && wide;
+  const inMenu = (kind: PrimaryKind) => !(primaryInline && primary === kind);
 
   const menu = (
     <Menu
@@ -655,35 +678,45 @@ export function ThreadGitActions({
       ariaLabel="Git 操作"
       className="min-w-[230px]"
       trigger={(
-        <IconButton
+        <Button
           size="md"
-          icon="gitBranch"
+          variant="ghost"
+          iconOnly
+          icon={primaryInline ? "chevronDown" : "gitBranch"}
           loading={Boolean(busy) && !primaryBusy}
-          label={hint ? `Git 操作 · ${hint}` : "Git 操作"}
+          aria-label={hint ? `Git 操作 · ${hint}` : "Git 操作"}
+          tooltip={hint ? `Git 操作 · ${hint}` : "Git 操作"}
+          className={cn("text-cx-fg-3 hover:text-cx-fg", primaryInline && "rounded-l-none")}
           data-testid="thread-git-menu"
         />
       )}
     >
       {hint ? <div className="px-2.5 pb-1 pt-1.5 text-cx-xs text-cx-fg-4">{hint}</div> : null}
-      <MenuItem icon="gitCommit" disabled={readOnly || !status.dirty || !onBranch || Boolean(busy)} onSelect={() => setCommitOpen(true)}>
-        提交…
-      </MenuItem>
-      <MenuItem
-        icon="upload"
-        hint={status.ahead ? String(status.ahead) : undefined}
-        disabled={readOnly || !onBranch || !hasRemote || Boolean(busy)}
-        onSelect={() => void push()}
-      >
-        {status.upstream ? "推送" : "发布分支"}
-      </MenuItem>
-      <MenuItem
-        icon="download"
-        hint={status.behind ? String(status.behind) : undefined}
-        disabled={readOnly || !onBranch || !status.upstream || Boolean(busy)}
-        onSelect={() => void pull(false)}
-      >
-        拉取
-      </MenuItem>
+      {inMenu("commit") ? (
+        <MenuItem icon="gitCommit" disabled={readOnly || !status.dirty || !onBranch || Boolean(busy)} onSelect={() => setCommitOpen(true)}>
+          提交…
+        </MenuItem>
+      ) : null}
+      {inMenu("push") ? (
+        <MenuItem
+          icon="upload"
+          hint={status.ahead ? String(status.ahead) : undefined}
+          disabled={readOnly || !onBranch || !hasRemote || Boolean(busy)}
+          onSelect={() => void push()}
+        >
+          {status.upstream ? "推送" : "发布分支"}
+        </MenuItem>
+      ) : null}
+      {inMenu("pull") ? (
+        <MenuItem
+          icon="download"
+          hint={status.behind ? String(status.behind) : undefined}
+          disabled={readOnly || !onBranch || !status.upstream || Boolean(busy)}
+          onSelect={() => void pull(false)}
+        >
+          拉取
+        </MenuItem>
+      ) : null}
       <MenuItem icon="download" disabled={readOnly || !onBranch || !status.upstream || Boolean(busy)} onSelect={() => void pull(true)}>
         拉取（rebase）
       </MenuItem>
@@ -698,17 +731,19 @@ export function ThreadGitActions({
         </MenuItem>
       ) : null}
       <MenuSeparator />
-      {openPr ? (
+      {openPr && inMenu("view-pr") ? (
         <MenuItem icon="gitPullRequest" hint={`#${openPr.number}`} onSelect={viewPr}>查看 PR</MenuItem>
       ) : null}
-      <MenuItem
-        icon="gitPullRequest"
-        disabled={readOnly || !github || !onBranch || Boolean(openPr) || Boolean(busy)}
-        description={!supportsPullRequests ? "当前服务尚未接入 Pull request" : !listing ? undefined : !github ? "远端不是 GitHub" : openPr ? "当前分支已有开放的 PR" : undefined}
-        onSelect={() => setPrOpen(true)}
-      >
-        创建 PR…
-      </MenuItem>
+      {inMenu("create-pr") ? (
+        <MenuItem
+          icon="gitPullRequest"
+          disabled={readOnly || !github || !onBranch || Boolean(openPr) || Boolean(busy)}
+          description={!supportsPullRequests ? "当前服务尚未接入 Pull request" : !listing ? undefined : !github ? "远端不是 GitHub" : openPr ? "当前分支已有开放的 PR" : undefined}
+          onSelect={() => setPrOpen(true)}
+        >
+          创建 PR…
+        </MenuItem>
+      ) : null}
       <MenuSeparator />
       {status.current_branch ? (
         <MenuItem icon="copy" onSelect={() => copyText(status.current_branch || "", "分支名")}>复制分支名</MenuItem>
@@ -731,49 +766,28 @@ export function ThreadGitActions({
       <CreatePullRequestDialog open={prOpen} onOpenChange={setPrOpen} threadId={threadId} status={status} />
     </>
   );
-  if (variant === "details") {
-    return (
-      <div className={cn("flex items-center gap-1.5 px-2 py-1", className)} data-testid="thread-details-git">
-        {primaryCopy ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={primaryCopy.icon}
-            loading={primaryBusy}
-            disabled={Boolean(busy)}
-            tooltip={hint || undefined}
-            onClick={runPrimary}
-            className="min-w-0 flex-1 justify-center"
-            data-testid="thread-details-git-primary"
-          >
-            {primaryLabel}
-          </Button>
-        ) : (
-          <span className="min-w-0 flex-1 truncate px-1 text-cx-xs text-cx-fg-4">{hint || (status.detached_head ? "分离 HEAD" : !hasRemote ? "未配置远端" : "已与远端同步")}</span>
-        )}
-        {menu}
-        {dialogs}
-      </div>
-    );
-  }
-
   return (
-    <div className={cn("flex flex-none items-center", className)} data-testid="thread-git-actions">
-      {primaryCopy ? (
+    <div
+      ref={setRootNode}
+      className={cn("flex flex-none items-center", primaryInline && "rounded-[8px] border border-cx-border", className)}
+      data-testid="thread-git-actions"
+    >
+      {primaryInline && primaryCopy ? (
         <Button
-          size="sm"
+          size="md"
           variant="ghost"
           icon={primaryCopy.icon}
           loading={primaryBusy}
           disabled={Boolean(busy)}
           tooltip={hint || undefined}
           onClick={runPrimary}
-          className="hidden text-cx-fg-2 @[620px]/header:inline-flex"
+          className="rounded-r-none text-cx-fg-2"
           data-testid="thread-git-primary"
         >
           {primaryLabel}
         </Button>
       ) : null}
+      {primaryInline ? <span className="h-4 w-px bg-cx-border" aria-hidden="true" /> : null}
       {menu}
       {dialogs}
     </div>

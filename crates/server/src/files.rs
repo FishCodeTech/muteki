@@ -2,6 +2,7 @@
 use crate::AppState;
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -42,7 +43,7 @@ fn load(s: &AppState, id: &str) -> Result<Value, Failure> {
             )
         })
 }
-const MAX_SCOPED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_SCOPED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
 fn state_dir(s: &AppState) -> Result<PathBuf, String> {
     let dir = s
@@ -61,14 +62,25 @@ fn valid_ref(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok()
 }
 pub(crate) fn remove_unused_attachments(s: &AppState, deleted: &Value) -> Result<(), String> {
-    let remaining = s.store.list("conversation_threads").map_err(|error| error.to_string())?;
     let root = root(s)?;
     if root.is_symlink() {
         return Err("Attachment directory is a symbolic link".into());
     }
     for artifact in deleted["artifacts"].as_array().into_iter().flatten() {
         let Some(reference) = artifact["artifact_id"].as_str().filter(|id| valid_ref(id)) else { continue; };
-        if remaining.iter().any(|thread| attachment_metadata(thread, reference).is_some()) {
+        let still_referenced = s
+            .store
+            .conversation_thread_ids_containing(reference)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .any(|tid| {
+                s.store
+                    .get("conversation_threads", &tid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| attachment_metadata(&thread, reference).is_some())
+            });
+        if still_referenced {
             continue;
         }
         match std::fs::remove_file(root.join(reference)) {
@@ -95,13 +107,14 @@ pub fn attachment_metadata<'a>(thread: &'a Value, reference: &str) -> Option<&'a
         .iter()
         .find(|v| v["artifact_id"] == reference || v["legacy_sha256"] == reference)
 }
-/// Resolve bytes through a thread-associated opaque reference.
-/// Never resolves a client filename, markdown path, or source machine path.
-pub fn read_attachment(
+const MAX_ATTACHMENT_READ_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+fn open_verified_attachment(
     s: &AppState,
     thread: &Value,
     reference: &str,
-) -> Result<(Value, Vec<u8>), String> {
+) -> Result<(Value, PathBuf, std::fs::File, u64), String> {
     let mut meta = attachment_metadata(thread, reference)
         .ok_or("Attachment not found in this thread")?
         .clone();
@@ -113,29 +126,66 @@ pub fn read_attachment(
     if !info.is_file() {
         return Err("Attachment bytes unavailable".into());
     }
-    let mut bytes = Vec::new();
+    let len = info.len();
+    if meta["size"].as_u64().is_some_and(|size|size!=len){return Err("Attachment size does not match its saved metadata".into());}
     let mut options=std::fs::OpenOptions::new();options.read(true);
     #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);}
-    options.open(&path)
-        .map_err(|_| "Attachment bytes unavailable")?
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read attachment")?;
-    let digest=format!("{:x}",Sha256::digest(&bytes));
-    if meta["size"].as_u64().is_some_and(|size|size!=bytes.len() as u64){return Err("Attachment size does not match its saved metadata".into());}
+    let mut file = options.open(&path).map_err(|_| "Attachment bytes unavailable")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|_| "Could not read attachment")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest=format!("{:x}",hasher.finalize());
     let prior=s.store.get("attachment_integrity",reference).map_err(|_|"Cannot read attachment integrity metadata")?;
     let Some(prior)=prior else {
         return Err("Attachment integrity metadata is missing; select the original file again".into());
     };
     let expected=meta["sha256"].as_str().or_else(||prior["sha256"].as_str());
     if expected.is_some_and(|expected|expected!=digest){return Err("Attachment digest does not match its saved metadata".into());}
-    meta["sha256"]=json!(digest);meta["size"]=json!(bytes.len());
+    meta["sha256"]=json!(digest);meta["size"]=json!(len);
+    Ok((meta, path, file, len))
+}
+
+/// Resolve bytes through a thread-associated opaque reference.
+/// Never resolves a client filename, markdown path, or source machine path.
+pub fn read_attachment(
+    s: &AppState,
+    thread: &Value,
+    reference: &str,
+) -> Result<(Value, Vec<u8>), String> {
+    use std::io::{Seek, SeekFrom};
+    let (meta, _path, mut file, len) = open_verified_attachment(s, thread, reference)?;
+    if len > MAX_ATTACHMENT_READ_BYTES {
+        return Err("Attachment exceeds 32 MiB in-memory read limit".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "Could not read attachment")?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes).map_err(|_| "Could not read attachment")?;
     Ok((meta, bytes))
 }
 pub(crate) fn read_control_attachment(s: &AppState, caller: &str, reference: &str) -> Result<(Value, Vec<u8>), String> {
     let grant = crate::control::Grant::standard();
-    for thread in s.store.list("conversation_threads").map_err(|error| error.to_string())? {
-        let Some(id) = thread["thread"]["thread_id"].as_str() else { continue; };
-        if crate::control::check_target(s, caller, id, &grant).is_ok() && attachment_metadata(&thread, reference).is_some() {
+    for id in s
+        .store
+        .conversation_thread_ids_containing(reference)
+        .map_err(|error| error.to_string())?
+    {
+        if crate::control::check_target(s, caller, &id, &grant).is_err() {
+            continue;
+        }
+        let Some(thread) = s
+            .store
+            .get("conversation_threads", &id)
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if attachment_metadata(&thread, reference).is_some() {
             return read_attachment(s, &thread, reference);
         }
     }
@@ -189,6 +239,29 @@ pub(crate) fn store_agent_artifact(
         "media_type":media_type,"size":bytes.len(),"created_at":chrono::Utc::now().to_rfc3339()}),
     )
 }
+pub(crate) fn snapshot_temporary_tool_file(
+    s: &AppState,
+    path: &FsPath,
+    workspace: Option<&FsPath>,
+    limit: usize,
+) -> Option<(&'static str, Vec<u8>)> {
+    let target = if path.is_absolute() {
+        path.canonicalize().ok()?
+    } else {
+        workspace?.join(path).canonicalize().ok()?
+    };
+    let state = state_dir(s).ok()?.canonicalize().ok()?;
+    if target.starts_with(state) || workspace.is_some_and(|root| target.starts_with(root)) {
+        return None;
+    }
+    let root = [PathBuf::from("/tmp"), std::env::temp_dir()]
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .find(|root| target.starts_with(root))?;
+    let bytes = crate::private_files::read(&root, &target, limit).ok()?;
+    Some((crate::workspace_read_api::media_type(path), bytes))
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -201,6 +274,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/threads/{id}/export", get(export))
 }
 
+struct TempUploadGuard(Option<PathBuf>);
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn upload(
     State(s): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -208,7 +290,16 @@ async fn upload(
     mut form: Multipart,
 ) -> Result<Json<Value>, Failure> {
     load(&s, &id)?;
-    let mut file = None;
+    let upload_dir = root(&s).map_err(internal)?;
+    std::fs::create_dir_all(&upload_dir).map_err(|_| internal("Could not create upload directory"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&upload_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| internal("Could not protect upload directory"))?;
+    }
+    let mut temp_guard = TempUploadGuard(None);
+    let mut file: Option<(String, String, u64, String)> = None;
     let mut command = String::new();
     let mut key = String::new();
     while let Some(mut field) = form.next_field().await.map_err(|_| {
@@ -238,7 +329,18 @@ async fn upload(
                     .content_type()
                     .unwrap_or("application/octet-stream")
                     .to_ascii_lowercase();
-                let mut bytes = Vec::new();
+                let temp_path = upload_dir.join(format!(".{}.partial", uuid::Uuid::new_v4()));
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut temp_file = options.open(&temp_path).map_err(internal)?;
+                temp_guard.0 = Some(temp_path);
+                let mut hasher = Sha256::new();
+                let mut total_size = 0u64;
                 while let Some(chunk) = field.chunk().await.map_err(|_| {
                     fail(
                         StatusCode::BAD_REQUEST,
@@ -246,15 +348,26 @@ async fn upload(
                         "Upload was interrupted or is too large",
                     )
                 })? {
-                    bytes.extend_from_slice(&chunk);
+                    total_size = total_size.saturating_add(chunk.len() as u64);
+                    if total_size > MAX_UPLOAD_BYTES {
+                        return Err(fail(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "conversation.upload.too_large",
+                            "Upload exceeds 512 MiB limit",
+                        ));
+                    }
+                    hasher.update(&chunk);
+                    temp_file.write_all(&chunk).map_err(internal)?;
                 }
-                if bytes.is_empty() {
+                if total_size == 0 {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
                         "conversation.upload.empty",
                         "Empty files cannot be attached",
                     ));
                 }
+                temp_file.sync_all().map_err(internal)?;
+                let digest = format!("{:x}", hasher.finalize());
                 file = Some((
                     if name.trim().is_empty() {
                         "upload".into()
@@ -262,7 +375,8 @@ async fn upload(
                         name
                     },
                     media,
-                    bytes,
+                    total_size,
+                    digest,
                 ));
             }
             "command_id" | "idempotency_key" => {
@@ -296,7 +410,7 @@ async fn upload(
             }
         }
     }
-    let (name, media, bytes) = file.ok_or_else(|| {
+    let (name, media, total_size, digest) = file.ok_or_else(|| {
         fail(
             StatusCode::BAD_REQUEST,
             "conversation.upload.empty",
@@ -320,7 +434,7 @@ async fn upload(
             "Invalid attachment kind",
         ));
     }
-    let request = json!({"name":name,"media_type":media,"kind":kind,"size":bytes.len()});
+    let request = json!({"name":name,"media_type":media,"kind":kind,"size":total_size,"sha256":digest});
     let _guard = s.chat.active.lock().await;
     let mut thread = load(&s, &id)?;
     if let Some(old) = thread["upload_commands"].as_array().and_then(|rows| {
@@ -328,7 +442,7 @@ async fn upload(
             .find(|r| r["command_id"] == command || r["idempotency_key"] == key)
     }) {
         if old["request"]["name"] != name || old["request"]["media_type"] != media
-            || old["request"]["kind"] != kind {
+            || old["request"]["kind"] != kind || old["request"]["size"] != total_size {
             return Err(fail(
                 StatusCode::CONFLICT,
                 "conversation.upload.conflict",
@@ -336,9 +450,9 @@ async fn upload(
             ));
         }
         let old_ref = old["response"]["receipt"]["output"]["artifact_id"].as_str().unwrap_or("");
-        let (_, existing) = read_attachment(&s, &thread, old_ref)
+        let (old_meta, _, _, _) = open_verified_attachment(&s, &thread, old_ref)
             .map_err(|e| fail(StatusCode::CONFLICT, "conversation.upload.incomplete", &e))?;
-        if existing != bytes {
+        if old_meta["sha256"].as_str() != Some(digest.as_str()) {
             return Err(fail(StatusCode::CONFLICT,"conversation.upload.conflict",
                 "Upload command was already used for different content"));
         }
@@ -347,14 +461,30 @@ async fn upload(
         return Ok(Json(response));
     }
     let artifact_id = uuid::Uuid::new_v4().to_string();
-    persist(&s, &artifact_id, &bytes).map_err(internal)?;
+    let target = upload_dir.join(&artifact_id);
+    if let Some(temp_path) = temp_guard.0.take() {
+        if let Err(err) = std::fs::rename(&temp_path, &target) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(internal(err));
+        }
+        std::fs::File::open(&upload_dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(internal)?;
+        s.store
+            .put(
+                "attachment_integrity",
+                &artifact_id,
+                &json!({"sha256":digest,"size":total_size,"basis":"upload"}),
+            )
+            .map_err(internal)?;
+    }
     if !thread["artifacts"].is_array() {
         thread["artifacts"] = json!([]);
     }
     let seq = thread["event_seq"].as_u64().unwrap_or(0) + 1;
     thread["event_seq"] = json!(seq);
-    thread["artifacts"].as_array_mut().unwrap().push(json!({"artifact_id":artifact_id,"name":name,"media_type":media,"size":bytes.len(),"kind":kind,"event_id":uuid::Uuid::new_v4().to_string(),"stream_seq":seq,"created_at":chrono::Utc::now().to_rfc3339(),"turn_id":null}));
-    let response = json!({"receipt":{"command_id":command,"command_type":"conversation.artifact.attach","state":"completed","aggregate":{"type":"thread","id":id},"output":{"artifact_id":artifact_id,"name":name,"media_type":media,"size":bytes.len(),"kind":kind},"deduplicated":false}});
+    thread["artifacts"].as_array_mut().unwrap().push(json!({"artifact_id":artifact_id,"name":name,"media_type":media,"size":total_size,"sha256":digest,"kind":kind,"event_id":uuid::Uuid::new_v4().to_string(),"stream_seq":seq,"created_at":chrono::Utc::now().to_rfc3339(),"turn_id":null}));
+    let response = json!({"receipt":{"command_id":command,"command_type":"conversation.artifact.attach","state":"completed","aggregate":{"type":"thread","id":id},"output":{"artifact_id":artifact_id,"name":name,"media_type":media,"size":total_size,"kind":kind},"deduplicated":false}});
     if !thread["upload_commands"].is_array() {
         thread["upload_commands"] = json!([]);
     }
@@ -394,7 +524,7 @@ fn disposition(name: &str, download: bool) -> String {
         encoded
     )
 }
-fn raw(meta: &Value, bytes: Vec<u8>, download: bool, image: bool) -> Response {
+fn raw_with_body(meta: &Value, body: Body, download: bool, image: bool) -> Response {
     let media = meta["media_type"]
         .as_str()
         .unwrap_or("application/octet-stream");
@@ -414,7 +544,7 @@ fn raw(meta: &Value, bytes: Vec<u8>, download: bool, image: bool) -> Response {
     } else {
         "application/octet-stream"
     };
-    let mut response = bytes.into_response();
+    let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -439,11 +569,16 @@ fn raw(meta: &Value, bytes: Vec<u8>, download: bool, image: bool) -> Response {
     }
     response
 }
+fn raw(meta: &Value, bytes: Vec<u8>, download: bool, image: bool) -> Response {
+    raw_with_body(meta, Body::from(bytes), download, image)
+}
 async fn artifact(
     State(s): State<Arc<AppState>>,
     Path((id, sha)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, Failure> {
+    use std::io::{Seek, SeekFrom};
+    use tokio::io::AsyncReadExt;
     let thread = load(&s, &id)?;
     if legacy_digest(&sha) && attachment_metadata(&thread, &sha).is_none() {
         return Err(fail(
@@ -452,11 +587,26 @@ async fn artifact(
             "Legacy attachment has no usable artifact reference; select the original file again",
         ));
     }
-    let (meta, bytes) = read_attachment(&s, &thread, &sha)
+    let (meta, _path, mut file, _len) = open_verified_attachment(&s, &thread, &sha)
         .map_err(|e| fail(StatusCode::NOT_FOUND, "conversation.artifact.not_found", &e))?;
-    Ok(raw(
+    file.seek(SeekFrom::Start(0)).map_err(internal)?;
+    let async_file = tokio::fs::File::from_std(file);
+    let stream = futures_util::stream::unfold(
+        (async_file, vec![0u8; 64 * 1024]),
+        |(mut file, mut buf)| async move {
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<_, std::io::Error>(chunk), (file, buf)))
+                }
+                Err(err) => Some((Err(err), (file, buf))),
+            }
+        },
+    );
+    Ok(raw_with_body(
         &meta,
-        bytes,
+        Body::from_stream(stream),
         q.get("download").is_some_and(|v| v == "true" || v == "1"),
         false,
     ))

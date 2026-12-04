@@ -18,11 +18,55 @@
   opacity: 0;
   transform: scale(var(--icon-swap-start-scale));
 }
-@media (prefers-reduced-motion: reduce) {
-  .t-icon-swap .t-icon { transition: none !important; }
+.t-icon-swap[data-variant="theme"] .t-icon {
+  transition:
+    opacity   var(--theme-toggle-in-fade-dur) var(--ui-ease-out),
+    transform var(--theme-toggle-in-dur) var(--ui-ease-spring);
 }
-html[data-motion="reduce"] .t-icon-swap .t-icon {
+.t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="a"],
+.t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="b"] {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+.t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="a"] {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.72);
+  transition:
+    opacity   var(--theme-toggle-out-fade-dur) var(--ui-ease-out),
+    transform var(--theme-toggle-out-dur) var(--ui-ease-out);
+}
+.t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="b"] {
+  opacity: 0;
+  transform: rotate(90deg) scale(0.72);
+  transition:
+    opacity   var(--theme-toggle-out-fade-dur) var(--ui-ease-out),
+    transform var(--theme-toggle-out-dur) var(--ui-ease-out);
+}
+html.theme-revealing::view-transition-old(root),
+html.theme-revealing::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html.theme-revealing::view-transition-new(root) {
+  animation: muteki-theme-reveal var(--theme-toggle-in-dur) var(--ui-ease-spring) both;
+}
+@keyframes muteki-theme-reveal {
+  from { clip-path: circle(var(--theme-reveal-from, 0px) at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%)); }
+  to { clip-path: circle(var(--theme-reveal-to, 150vmax) at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .t-icon-swap .t-icon,
+  .t-icon-swap[data-variant="theme"] .t-icon { transition: none !important; }
+  .t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="a"],
+  .t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="b"] { transform: none; }
+}
+html[data-motion="reduce"] .t-icon-swap .t-icon,
+html[data-motion="reduce"] .t-icon-swap[data-variant="theme"] .t-icon {
   transition: none !important;
+}
+html[data-motion="reduce"] .t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="a"],
+html[data-motion="reduce"] .t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="b"] {
+  transform: none;
 }
 
 [data-slot="dialog-backdrop"],

@@ -327,6 +327,31 @@ fn run_title_of(s: &AppState, run: &Value) -> String {
     run_id.to_owned()
 }
 
+fn src_allowed_task_ids(s: &AppState, thread_id: &str) -> Option<HashSet<String>> {
+    if thread_id.is_empty() || !crate::control::is_src_scoped_caller(s, thread_id) {
+        return None;
+    }
+    match crate::runs::src_api::resolve_authorized_src_caller(s, thread_id) {
+        Ok(Some(found)) => Some(
+            crate::runs::src_api::same_src_project_task_ids(&s.store, &found.task)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+        ),
+        Ok(None) | Err(_) => Some(HashSet::new()),
+    }
+}
+
+fn run_allowed_for_thread(s: &AppState, thread_id: &str, run: &Value) -> bool {
+    match src_allowed_task_ids(s, thread_id) {
+        None => true,
+        Some(ids) => run["src_task_id"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|tid| !tid.is_empty() && ids.contains(tid)),
+    }
+}
+
 fn run_mention_rows(s: &AppState, limit: usize) -> Vec<Value> {
     let Ok(runs) = crate::runs::list_runs(s, false) else {
         return Vec::new();
@@ -780,10 +805,11 @@ fn git_listed_files(root: &Path) -> Result<Option<Vec<String>>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    const MAX_GIT_LIST_BYTES: usize = 16 * 1024 * 1024;
+    let stdout = child.stdout.take().expect("piped stdout");
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut buffer).map(|_| buffer)
+        std::io::Read::read_to_end(&mut std::io::Read::take(stdout, (MAX_GIT_LIST_BYTES + 1) as u64), &mut buffer).map(|_| buffer)
     });
     let deadline = Instant::now() + GIT_LIST_TIMEOUT;
     let status = loop {
@@ -798,6 +824,9 @@ fn git_listed_files(root: &Path) -> Result<Option<Vec<String>>, String> {
         }
     };
     let output = reader.join().map_err(|_| "git ls-files reader panicked".to_string())?.map_err(|e| e.to_string())?;
+    if output.len() > MAX_GIT_LIST_BYTES {
+        return Err("git ls-files 输出超过 16 MiB 上限".into());
+    }
     let listed = status.success().then(|| {
         let mut rows: Vec<String> = output
             .split(|byte| *byte == 0)
@@ -808,7 +837,15 @@ fn git_listed_files(root: &Path) -> Result<Option<Vec<String>>, String> {
         rows.dedup();
         rows
     });
-    git_cache().lock().unwrap().insert(key, (Instant::now(), listed.clone()));
+    let mut cache = git_cache().lock().unwrap();
+    cache.retain(|_, (at, _)| at.elapsed() < GIT_LIST_CACHE);
+    while cache.len() >= 64 {
+        let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+    cache.insert(key, (Instant::now(), listed.clone()));
     Ok(listed)
 }
 
@@ -1297,16 +1334,24 @@ pub fn catalog(s: &AppState, request: &CatalogRequest<'_>, errors: &mut Vec<Valu
         }
         "@" => {
             let mut rows = Vec::new();
+            let caller_src_scoped = !request.current_thread_id.is_empty()
+                && crate::control::is_src_scoped_caller(s, request.current_thread_id);
             if capabilities::collab_enabled(s) {
-                let threads = if !request.current_thread_id.is_empty()
-                    && crate::control::effective(s, request.current_thread_id)
-                        .map(|(grant, _)| !matches!(grant.scope, crate::control::Scope::Project))
-                        .unwrap_or(false)
-                {
-                    thread_summaries(s, "", errors)
-                } else {
-                    thread_summaries(s, request.project_id, errors)
-                };
+                let mut threads = thread_summaries(s, "", errors);
+                if !request.current_thread_id.is_empty() {
+                    let ancestors =
+                        crate::control::ancestor_restrictions(s, request.current_thread_id)
+                            .unwrap_or_default();
+                    threads.retain(|doc| {
+                        let tid = text(&doc["thread"], "thread_id");
+                        !ancestors.contains(tid)
+                            && crate::control::src_isolation_allows(
+                                s,
+                                request.current_thread_id,
+                                tid,
+                            )
+                    });
+                }
                 rows.extend(
                     thread_items(&threads, request.current_thread_id, Some(THREAD_LIMIT))
                         .into_iter()
@@ -1325,8 +1370,10 @@ pub fn catalog(s: &AppState, request: &CatalogRequest<'_>, errors: &mut Vec<Valu
                         }),
                 );
             }
-            rows.extend(run_mention_rows(s, THREAD_LIMIT));
-            rows.extend(competition_mention_rows(s, THREAD_LIMIT));
+            if !caller_src_scoped {
+                rows.extend(run_mention_rows(s, THREAD_LIMIT));
+                rows.extend(competition_mention_rows(s, THREAD_LIMIT));
+            }
             rows.extend(managed_plugin_rows(s, engine));
             rows.extend(discover_files(s, request.workspace_root, &query, FILE_LIMIT, errors));
             if !query.is_empty() {
@@ -1739,10 +1786,21 @@ pub fn resolve(s: &AppState, engine: &str, workspace_root: &str, doc: &Value, re
             extras.insert(text(&row, "id").to_owned(), row);
         }
     }
+    let ancestors = if current.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        crate::control::ancestor_restrictions(s, &current).unwrap_or_default()
+    };
+    let caller_src_scoped = !current.is_empty() && crate::control::is_src_scoped_caller(s, &current);
     let threads: HashMap<String, ThreadRef> = if requested.contains("thread") {
         let summaries = thread_summaries(s, "", &mut ignored);
         thread_items(&summaries, "", None)
             .into_iter()
+            .filter(|item| {
+                current.is_empty()
+                    || (!ancestors.contains(&item.thread_id)
+                        && crate::control::src_isolation_allows(s, &current, &item.thread_id))
+            })
             .map(|item| (text(&item.row, "id").to_owned(), item))
             .collect()
     } else {
@@ -1758,6 +1816,11 @@ pub fn resolve(s: &AppState, engine: &str, workspace_root: &str, doc: &Value, re
         };
         if thread_id.is_empty() || thread_id == current {
             find(doc)
+        } else if !current.is_empty()
+            && (ancestors.contains(thread_id)
+                || !crate::control::src_isolation_allows(s, &current, thread_id))
+        {
+            None
         } else {
             find(&s.store.get("conversation_threads", thread_id).ok().flatten()?)
         }
@@ -1902,7 +1965,14 @@ pub fn resolve(s: &AppState, engine: &str, workspace_root: &str, doc: &Value, re
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            if let Some(reference) = run_reference(s, &run_id) {
+            if (!caller_src_scoped
+                || s.store
+                    .get("runs", &run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run_allowed_for_thread(s, &current, &run)))
+                && let Some(reference) = run_reference(s, &run_id)
+            {
                 if !current.is_empty() {
                     capabilities::wake_thread_platform(&s.store, &current)?;
                 }
@@ -1911,7 +1981,9 @@ pub fn resolve(s: &AppState, engine: &str, workspace_root: &str, doc: &Value, re
                 continue;
             }
         }
-        if text(raw, "kind") == "competition" || item_id.starts_with("competition:") {
+        if !caller_src_scoped
+            && (text(raw, "kind") == "competition" || item_id.starts_with("competition:"))
+        {
             let comp_id = Some(text(raw, "competition_id"))
                 .filter(|v| !v.is_empty())
                 .or_else(|| item_id.strip_prefix("competition:"))

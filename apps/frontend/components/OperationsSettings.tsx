@@ -490,7 +490,7 @@ export function OperationsSettings() {
     return (
       <main className="operations-settings">
         <div className="operations-loading" aria-busy="true">
-          <Icon name="refresh" size={18} />
+          <Icon name="refresh" size={16} />
           <strong>正在读取服务、回执、outbox 和恢复状态…</strong>
         </div>
       </main>
@@ -501,7 +501,7 @@ export function OperationsSettings() {
     <main className="operations-settings">
       <header className="operations-settings-toolbar">
         <span className="operations-updated">
-          <Icon name="clock" size={13} />
+          <Icon name="clock" size={14} />
           {overview ? `更新 ${formatClock(overview.generated_at)}` : "尚未读取"}
           {overview ? ` · 运行 ${formatDuration(metrics.uptime_seconds)}` : ""}
         </span>
@@ -519,7 +519,7 @@ export function OperationsSettings() {
 
       {feedback ? (
         <div className={`operations-feedback ${feedback.kind === "ok" ? "success" : "error"}`} role={feedback.kind === "ok" ? "status" : "alert"}>
-          <Icon name={feedback.kind === "ok" ? "check" : "alert"} size={15} />
+          <Icon name={feedback.kind === "ok" ? "check" : "alert"} size={16} />
           {feedback.text}
         </div>
       ) : null}

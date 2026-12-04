@@ -3,8 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
+import Link, { useRouter } from "@/lib/navigation";
 import { Button, Select, Tabs, TabsList, TabsTrigger } from "@muteki/ui";
 import { useCompetition } from "@/lib/useCompetition";
 import { toplineStats } from "@/lib/competition-events";

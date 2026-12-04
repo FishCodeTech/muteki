@@ -166,4 +166,9 @@
   --icon-swap-blur: var(--blur-small);
   --icon-swap-start-scale: 0.9;
   --icon-swap-ease: var(--cx-ease-out);
+
+  --theme-toggle-in-dur: 280ms;
+  --theme-toggle-in-fade-dur: 220ms;
+  --theme-toggle-out-dur: 220ms;
+  --theme-toggle-out-fade-dur: 180ms;
 }

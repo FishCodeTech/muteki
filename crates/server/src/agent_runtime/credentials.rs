@@ -79,11 +79,14 @@ pub fn failover_unpinned_credential(store: &Store, engine: &str, current_id: &st
     let rows = store.list("credential_accounts").ok()?;
     let guard = quota_cooldowns().lock().unwrap();
     for row in rows {
-        if row["disabled"] == true || row["enabled"] == false {
+        if row["disabled"] == true
+            || row["enabled"] == false
+            || !crate::compat::account_present(&row, None)
+            || matches!(row["status"].as_str(), Some("failed" | "missing"))
+        {
             continue;
         }
-        let matches_engine = row["engine"].as_str() == Some(engine)
-            || row["details"]["target_engine"].as_str() == Some(engine);
+        let matches_engine = crate::compat::account_engine(&row) == engine.to_ascii_lowercase();
         if !matches_engine {
             continue;
         }
@@ -320,41 +323,146 @@ pub(crate) fn pi_compaction_settings(context_window: Option<u64>) -> Value {
     })
 }
 
+fn canonical_model_family(model: &str) -> String {
+    let trimmed = model.trim();
+    let without_provider = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let without_tag = without_provider.split(':').next().unwrap_or(without_provider);
+    without_tag.to_ascii_lowercase()
+}
+
+fn known_model_capabilities(model: &str) -> Option<Value> {
+    let family = canonical_model_family(model);
+    let known = match family.as_str() {
+        "kimi-k3" => Some((1_024_000_u64, 65_536_u64, vec!["text", "image"])),
+        "glm-5.3" => Some((1_024_000_u64, 65_536_u64, vec!["text"])),
+        "deepseek-v4.1-flash" => Some((1_024_000_u64, 393_216_u64, vec!["text", "image"])),
+        "deepseek-v4-flash" | "deepseek-v4-pro" => Some((1_024_000_u64, 393_216_u64, vec!["text"])),
+        _ => None,
+    };
+    known.map(|(context_window, max_output_tokens, input)| {
+        json!({
+            "context_window": context_window,
+            "max_output_tokens": max_output_tokens,
+            "input": input
+        })
+    })
+}
+
+fn lookup_normalized_capability(raw: &Value, model: &str) -> Result<Option<Value>, RuntimeError> {
+    let mut normalized = normalize_model_capabilities(raw)?;
+    if let Some(exact) = normalized.remove(model) {
+        return Ok(Some(exact));
+    }
+    let family = canonical_model_family(model);
+    if !family.is_empty()
+        && let Some(key) = normalized
+            .keys()
+            .find(|candidate| canonical_model_family(candidate) == family)
+            .cloned()
+    {
+        return Ok(normalized.remove(&key));
+    }
+    Ok(None)
+}
+
+fn catalog_model_capabilities(store: &Store, account_id: &str, model_id: &str) -> Value {
+    let cred_id = format!("account:{account_id}");
+    let mut out = serde_json::Map::new();
+    let family = canonical_model_family(model_id);
+    let catalogs = store.list("model_catalogs").ok().unwrap_or_default();
+    let mut matched: Option<&Value> = None;
+    for catalog in &catalogs {
+        if catalog["credential_id"] != cred_id {
+            continue;
+        }
+        let entries = catalog["discovered_models"].as_array().into_iter().flatten();
+        for entry in entries {
+            let entry_id = entry["id"].as_str().unwrap_or("");
+            if entry_id == model_id || entry_id.strip_prefix("muteki/") == Some(model_id) {
+                matched = Some(entry);
+                break;
+            }
+            if matched.is_none() && !family.is_empty() && canonical_model_family(entry_id) == family {
+                matched = Some(entry);
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
+    }
+    let Some(entry) = matched else {
+        return Value::Null;
+    };
+    if let Some(window) = entry["context_window"]
+        .as_u64()
+        .or_else(|| entry["contextWindow"].as_u64())
+        .filter(|v| *v > 0)
+    {
+        out.insert("context_window".into(), json!(window));
+    }
+    if let Some(max_out) = entry["max_output_tokens"]
+        .as_u64()
+        .or_else(|| entry["maxTokens"].as_u64())
+        .filter(|v| *v > 0)
+    {
+        out.insert("max_output_tokens".into(), json!(max_out));
+    }
+    if let Some(supported) = entry["reasoning"]["supported"]
+        .as_bool()
+        .or_else(|| entry["reasoning"].as_bool())
+    {
+        out.insert("reasoning".into(), json!(supported));
+    }
+    if let Some(inputs) = entry["input"].as_array().filter(|arr| !arr.is_empty()) {
+        out.insert("input".into(), Value::Array(inputs.clone()));
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
+}
+
+fn merge_capability_layers(layers: &[Value]) -> Value {
+    let mut merged = serde_json::Map::new();
+    for layer in layers {
+        let Some(obj) = layer.as_object() else {
+            continue;
+        };
+        for (k, v) in obj {
+            if !merged.contains_key(k) && !v.is_null() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if merged.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(merged)
+    }
+}
+
 pub(crate) fn pi_model_capabilities(base: Option<&Path>, row: &Value, model: &str) -> Result<Value, RuntimeError> {
     let imported = match base {
         Some(base) => optional_json(&base.join("MODEL_CAPABILITIES.json"), "MODEL_CAPABILITIES.json")?,
         None => None,
     };
     let explicit_row = match row.get("model_capabilities").filter(|value| !value.is_null()) {
-        Some(value) => normalize_model_capabilities(value)?.remove(model),
+        Some(value) => lookup_normalized_capability(value, model)?,
         None => None,
     };
     if let Some(capabilities) = explicit_row {
         return Ok(capabilities);
     }
     let explicit_imported = match imported.as_ref() {
-        Some(value) => normalize_model_capabilities(value)?.remove(model),
+        Some(value) => lookup_normalized_capability(value, model)?,
         None => None,
     };
     if let Some(capabilities) = explicit_imported {
         return Ok(capabilities);
     }
-    let endpoint = text(row, "base_url").or_else(|| file(base, "BASE_URL"));
-    if matches!(endpoint.as_deref().map(|url| url.trim_end_matches('/')),
-        Some("https://ark.cn-beijing.volces.com/api/plan"
-            | "https://ark.cn-beijing.volces.com/api/plan/v3"
-            | "https://qianfan.baidubce.com/v2/tokenplan/personal"))
-    {
-        let known = match model {
-            "kimi-k3" => Some((65_536, vec!["text", "image"])),
-            "glm-5.3" => Some((65_536, vec!["text"])),
-            "deepseek-v4.1-flash" => Some((393_216, vec!["text", "image"])),
-            "deepseek-v4-flash" | "deepseek-v4-pro" => Some((393_216, vec!["text"])),
-            _ => None,
-        };
-        if let Some((max_output_tokens, input)) = known {
-            return Ok(json!({"context_window":1_024_000,"max_output_tokens":max_output_tokens,"input":input}));
-        }
+    if let Some(known) = known_model_capabilities(model) {
+        return Ok(known);
     }
     let generated = match base {
         Some(base) => optional_json(&base.join("pi-agent/models.json"), "existing Pi model metadata")?,
@@ -378,6 +486,41 @@ pub(crate) fn pi_model_capabilities(base: Option<&Path>, row: &Value, model: &st
     Ok(Value::Null)
 }
 
+pub fn pi_model_capabilities_with_catalog(
+    store: &Store,
+    account_id: &str,
+    base: Option<&Path>,
+    row: &Value,
+    model: &str,
+) -> Result<Value, RuntimeError> {
+    let imported = match base {
+        Some(base) => optional_json(&base.join("MODEL_CAPABILITIES.json"), "MODEL_CAPABILITIES.json")?,
+        None => None,
+    };
+    let explicit_row = match row.get("model_capabilities").filter(|value| !value.is_null()) {
+        Some(value) => lookup_normalized_capability(value, model)?,
+        None => None,
+    };
+    let explicit_imported = match imported.as_ref() {
+        Some(value) => lookup_normalized_capability(value, model)?,
+        None => None,
+    };
+    let catalog = catalog_model_capabilities(store, account_id, model);
+    let known = known_model_capabilities(model).unwrap_or(Value::Null);
+    let fallback = if explicit_row.is_none() && explicit_imported.is_none() && catalog.is_null() && known.is_null() {
+        pi_model_capabilities(base, row, model)?
+    } else {
+        Value::Null
+    };
+    Ok(merge_capability_layers(&[
+        explicit_row.unwrap_or(Value::Null),
+        explicit_imported.unwrap_or(Value::Null),
+        catalog,
+        known,
+        fallback,
+    ]))
+}
+
 pub(crate) fn runtime_model_image_input(
     store: &Store,
     state_dir: &Path,
@@ -394,7 +537,7 @@ pub(crate) fn runtime_model_image_input(
     {
         let base = crate::account_material::base(state_dir,account_id,&row).ok()?;
         let base = base.is_dir().then_some(base);
-        if let Ok(caps) = pi_model_capabilities(base.as_deref(), &row, model_id)
+        if let Ok(caps) = pi_model_capabilities_with_catalog(store, account_id, base.as_deref(), &row, model_id)
             && let Some(inputs) = caps["input"].as_array()
             && !inputs.is_empty()
         {
@@ -419,6 +562,7 @@ pub(crate) fn runtime_model_image_input(
 }
 
 fn pi_account_env(
+    store: &Store,
     state_dir: &Path,
     account_id: &str,
     row: &Value,
@@ -449,7 +593,7 @@ fn pi_account_env(
                 RuntimeError::new("credential.model_required", "Pi 自定义端点必须指定模型 ID")
             })?;
         let model_id = selected.strip_prefix("muteki/").unwrap_or(&selected);
-        let capabilities = pi_model_capabilities(base, row, model_id)?;
+        let capabilities = pi_model_capabilities_with_catalog(store, account_id, base, row, model_id)?;
         let mut definition = json!({
             "id":model_id,
             "input":capabilities["input"].as_array().cloned().unwrap_or_else(||vec![json!("text")]),
@@ -530,7 +674,7 @@ fn account_profile(state_dir: &Path, id: &str, engine: &str, model: &str) -> Res
     Ok(profile)
 }
 
-fn omp_account_env(state_dir: &Path, id: &str, row: &Value, base: Option<&Path>,
+fn omp_account_env(store: &Store, state_dir: &Path, id: &str, row: &Value, base: Option<&Path>,
     secret: Option<&str>, base_url: Option<&str>, model: Option<&str>) -> Result<Vec<(String,String)>, RuntimeError> {
     let mut env = Vec::new();
     if let Some(base_url) = base_url {
@@ -540,7 +684,7 @@ fn omp_account_env(state_dir: &Path, id: &str, row: &Value, base: Option<&Path>,
             return Err(RuntimeError::new("credential.model_required", "OMP 自定义端点必须指定模型 ID"));
         }
         let model_id = selected.strip_prefix("muteki/").unwrap_or(&selected);
-        let capabilities = pi_model_capabilities(base,row,model_id)?;
+        let capabilities = pi_model_capabilities_with_catalog(store, id, base, row, model_id)?;
         let mut config = format!("providers:\n  muteki:\n    baseUrl: {}\n    api: openai-completions\n    apiKey: {}\n    models:\n      - id: {}\n",
             json!(base_url),json!(api_key),json!(model_id));
         for (source,target) in [("context_window","contextWindow"),("max_output_tokens","maxTokens")] {
@@ -578,6 +722,29 @@ pub fn account(store: &Store, id: &str) -> Option<Value> {
     })
 }
 
+fn check_host_login_status(
+    engine: &EngineDescriptor,
+    status: &str,
+    env: Vec<(String, String)>,
+) -> Result<Resolved, RuntimeError> {
+    let id = engine.engine();
+    let guidance = &engine.login.guidance_command;
+    match status {
+        host_login::DISABLED => Err(RuntimeError::new(
+            "host_discovery_disabled",
+            "此服务未提供宿主登录发现；请选择已登记凭据",
+        )),
+        host_login::ABSENT => Err(RuntimeError::new(
+            "credential.host_login_missing",
+            format!("宿主 {id} 登录态不可用；请先在本机执行 {guidance}"),
+        )),
+        _ => Ok(Resolved {
+            credential_id: format!("system:{id}"),
+            env,
+        }),
+    }
+}
+
 async fn system(engine: &EngineDescriptor) -> Result<Resolved, RuntimeError> {
     let id = engine.engine();
     let mut env = Vec::new();
@@ -595,25 +762,7 @@ async fn system(engine: &EngineDescriptor) -> Result<Resolved, RuntimeError> {
     }
     let detected = host_login::detect(id, true).await;
     let status = if detected != host_login::DISABLED && !env.is_empty() { host_login::PRESENT } else { detected };
-    let guidance = &engine.login.guidance_command;
-    match status {
-        host_login::DISABLED => Err(RuntimeError::new(
-            "host_discovery_disabled",
-            "此服务未提供宿主登录发现；请选择已登记凭据",
-        )),
-        host_login::ABSENT => Err(RuntimeError::new(
-            "credential.host_login_missing",
-            format!("宿主 {id} 登录态不可用；请先在本机执行 {guidance}"),
-        )),
-        host_login::UNKNOWN if engine.login.system_login_only => Err(RuntimeError::new(
-            "credential.host_login_missing",
-            format!("请先在本机执行 {guidance}"),
-        )),
-        _ => Ok(Resolved {
-            credential_id: format!("system:{id}"),
-            env,
-        }),
-    }
+    check_host_login_status(engine, status, env)
 }
 
 pub async fn resolve(
@@ -657,10 +806,10 @@ pub async fn resolve(
     let mut set = |key: &str, value: String| env.push((key.to_owned(), value));
     match name {
         "pi" => {
-            env.extend(pi_account_env(state_dir, &id, &row, base, secret.as_deref(), base_url.as_deref(), model)?);
+            env.extend(pi_account_env(store, state_dir, &id, &row, base, secret.as_deref(), base_url.as_deref(), model)?);
         }
         "omp" => {
-            env.extend(omp_account_env(state_dir, &id, &row, base, secret.as_deref(), base_url.as_deref(), model)?);
+            env.extend(omp_account_env(store, state_dir, &id, &row, base, secret.as_deref(), base_url.as_deref(), model)?);
         }
         "claude" => match &secret {
             Some(secret) => {
@@ -779,7 +928,7 @@ pub async fn resolve(
             if let Some(secret) = &secret {
                 let selected = account_model(model, &row, base, "kimi-for-coding");
                 let selected = selected.strip_prefix("kimi-code/").unwrap_or(&selected);
-                let capabilities = pi_model_capabilities(base, &row, selected)?;
+                let capabilities = pi_model_capabilities_with_catalog(store, &id, base, &row, selected)?;
                 let provider_type = if text(&row, "provider").as_deref() == Some("kimi") { "kimi" }
                     else if base_url.is_some() { "openai" } else { "kimi" };
                 set("KIMI_MODEL_API_KEY", secret.clone());
@@ -991,6 +1140,28 @@ mod tests {
     fn only_host_variable_references_are_resolved() {
         assert!(env_refs(&json!({"A":"env:PATH"})).unwrap()[0].1.len() > 0);
         assert_eq!(env_refs(&json!({"A":"secret://x"})).unwrap_err().code, "capability.unsupported");
+    }
+
+    #[test]
+    fn system_login_only_allows_unknown_and_rejects_absent_or_disabled() {
+        let agy = find("agy").unwrap();
+        assert!(agy.login.system_login_only);
+        assert_eq!(
+            check_host_login_status(agy, host_login::ABSENT, Vec::new()).unwrap_err().code,
+            "credential.host_login_missing"
+        );
+        assert_eq!(
+            check_host_login_status(agy, host_login::DISABLED, Vec::new()).unwrap_err().code,
+            "host_discovery_disabled"
+        );
+        assert_eq!(
+            check_host_login_status(agy, host_login::UNKNOWN, Vec::new()).unwrap().credential_id,
+            "system:agy"
+        );
+        assert_eq!(
+            check_host_login_status(agy, host_login::PRESENT, Vec::new()).unwrap().credential_id,
+            "system:agy"
+        );
     }
 
     #[test]

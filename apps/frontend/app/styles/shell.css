@@ -1,5 +1,6 @@
 
-.shell { display: flex; height: 100vh; overflow: hidden; background: var(--bg); }
+.shell { display: flex; height: 100vh; height: 100dvh; overflow: hidden; background: var(--bg); }
+.desktop-window .shell { height: 100%; }
 
 .rail { width: var(--rail-width, 264px); flex: none; position: relative; background: var(--bg2); border-right: 1px solid var(--border);
   transition: width 240ms var(--cx-ease-drawer); overflow: visible; }

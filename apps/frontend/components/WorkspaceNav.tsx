@@ -1,8 +1,8 @@
 "use client";
 
-import Link, { useLinkStatus } from "next/link";
-import { usePathname, useRouter } from "next/navigation";
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import Link, { useLinkStatus, usePathname, useRouter, useSearchParams } from "@/lib/navigation";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { WorkspaceBoundary } from "@/components/WorkspaceBoundary";
 import { ConversationChromeContext, type ConversationChrome } from "@/components/conversationChrome";
 import { Icon, Menu, MenuItem, MenuLabel, MenuSeparator } from "@muteki/ui";
@@ -13,8 +13,10 @@ import {
   type ThemeMode,
 } from "@/lib/palette-engine";
 import { setThemePreference } from "@/lib/themePreference";
-import { isMacPlatform, matchesBinding, shortcutBinding } from "@/lib/shortcutBindings";
+import { revealThemeChange } from "@/lib/themeTransition";
+import { isMacPlatform, matchesBinding, shortcutBinding, useShortcutBindings } from "@/lib/shortcutBindings";
 import { useWorkspaceOverview, type WorkspaceOverview } from "@/lib/workspace-overview";
+import { DEFAULT_WORKSPACE_KINDS } from "@/lib/workspace-kinds";
 import { useMediaQuery } from "@/lib/useMediaQuery";
 import {
   clampRailWidth,
@@ -25,6 +27,7 @@ import {
 } from "@/lib/railSizing";
 import {
   isConversationLayoutPath,
+  isSrcConversationPath,
   workspaceFrameContentId,
   workspaceSkipTargetId,
 } from "@/lib/workspaceSkipTarget";
@@ -80,7 +83,7 @@ function RailSettingsMenu({ solveOnly }: { solveOnly: boolean }) {
   return (
     <Menu ariaLabel={title} placement="right" trigger={(
       <button type="button" className="workspace-rail-control" data-workspace-action="settings" aria-haspopup="menu" aria-label={en ? "Open settings" : "打开设置"} title={title}>
-        <Icon name="gear" size={19} />
+        <Icon name="gear" size={20} />
       </button>
     )}>
       {!solveOnly && <>{general}<MenuSeparator /></>}
@@ -97,6 +100,10 @@ function RailSettingsMenu({ solveOnly }: { solveOnly: boolean }) {
   );
 }
 
+function isConversationSearchPath(pathname: string): boolean {
+  return pathname === "/chat" || pathname.startsWith("/chat/") || isSrcConversationPath(pathname);
+}
+
 function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
   overview: WorkspaceOverview;
   sidebarToggle: ReactNode;
@@ -105,7 +112,10 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
   const pathname = usePathname();
   const desktop = useDesktopChrome();
   const solveOnly = useSolveOnlyMode();
-  const kinds = overview.kinds.map(kind => ({ ...kind, icon: kind.aggregateType === "thread" ? "messages" as const : iconOf(kind) }));
+  const shortcuts = useShortcutBindings();
+  const searchesConversations = isConversationSearchPath(pathname);
+  const sourceKinds = overview.kinds.length > 0 || (overview.hasRefreshed && !overview.error) ? overview.kinds : DEFAULT_WORKSPACE_KINDS;
+  const kinds = sourceKinds.map(kind => ({ ...kind, icon: kind.aggregateType === "thread" ? "messages" as const : iconOf(kind) }));
   const desktopKinds = DESKTOP_RAIL_ENTRIES.map(entry => ({ ...entry, id: kinds.find(kind => kind.route === entry.route)?.id || entry.id }));
   const visibleKinds = (desktop?.native ? [...desktopKinds, ...kinds.filter(kind => !DESKTOP_RAIL_ENTRIES.some(entry => entry.route === kind.route))] : kinds)
     .filter((kind) => desktop?.native || !solveOnly || kind.aggregateType === "run")
@@ -136,10 +146,13 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
     return () => observer.disconnect();
   }, []);
 
-  const toggleTheme = () => {
-    const next: ThemeMode = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    setThemePreference(next);
+  const toggleTheme = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const button = event.currentTarget;
+    revealThemeChange(() => {
+      const next: ThemeMode = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      flushSync(() => setTheme(next));
+      setThemePreference(next);
+    }, button.querySelector(".t-icon-swap") ?? button);
   };
   const themeLabel = theme === "dark" ? "切换到亮色模式" : "切换到暗色模式";
 
@@ -148,7 +161,7 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
       <div className="workspace-rail-main">
         {!desktop?.native && <Tooltip content="首页" placement="right">
           <Link href="/" className="workspace-rail-control" aria-label="首页" aria-current={pathname === "/" ? "page" : undefined}>
-            <Icon name="home" size={19} />
+            <Icon name="home" size={20} />
             <RailNavigationPending />
           </Link>
         </Tooltip>}
@@ -163,7 +176,7 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
               <Tooltip key={item.id} content={item.title} placement="right">
                 <Link href={item.route} className="workspace-rail-control" aria-label={item.title} aria-current={active ? "page" : undefined}
                   onPointerEnter={() => preloadRetainedWorkspace(item.route)} onFocus={() => preloadRetainedWorkspace(item.route)}>
-                  <Icon name={item.icon} size={19} />
+                  <Icon name={item.icon} size={20} />
                   <strong className="sr-only">{item.title}</strong>
                   {attention > 0 ? <b className="workspace-rail-badge" data-workspace-badge="" aria-label={`${attention} 项待处理`}>{attention}</b> : null}
                   <RailNavigationPending />
@@ -174,29 +187,29 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
         </nav>
         {desktop?.native || !solveOnly ? <Tooltip content="全局用量" placement="right">
           <Link href="/usage" className="workspace-rail-control" data-workspace-action="usage" aria-label="全局用量" aria-current={pathname === "/usage" ? "page" : undefined}>
-            <Icon name="chartCombined" size={19} />
+            <Icon name="chartCombined" size={20} />
             <RailNavigationPending />
           </Link>
         </Tooltip> : null}
         <div className="workspace-rail-divider" />
-        <Tooltip content="全局搜索" placement="right">
-          <button type="button" className="workspace-rail-control" data-workspace-action="search" aria-label="打开全局搜索" onClick={onOpenSearch}><Icon name="search" size={19} /></button>
+        <Tooltip content={searchesConversations ? "搜索对话" : "全局搜索"} shortcut={shortcuts.search} placement="right">
+          <button type="button" className="workspace-rail-control" data-workspace-action="search" aria-label={searchesConversations ? "搜索对话" : "打开全局搜索"} onClick={onOpenSearch}><Icon name="search" size={20} /></button>
         </Tooltip>
-        {!desktop?.native && sidebarToggle}
+        {(!desktop?.native || desktop.platform === "android") && sidebarToggle}
       </div>
       <div className="workspace-rail-bottom">
         {desktop?.native && <Tooltip content="刷新当前页面" placement="right">
-          <button type="button" className="workspace-rail-control" aria-label="刷新当前页面" onClick={() => window.dispatchEvent(new Event("muteki:reload"))}><Icon name="refresh" size={19} /></button>
+          <button type="button" className="workspace-rail-control" aria-label="刷新当前页面" onClick={() => window.dispatchEvent(new Event("muteki:reload"))}><Icon name="refresh" size={20} /></button>
         </Tooltip>}
         <Tooltip content={themeLabel} placement="right">
           <button type="button" className="workspace-rail-control" data-workspace-action="theme" aria-label={themeLabel} onClick={toggleTheme}>
-            <MotionIcon active={theme === "light"} from="sun" to="moon" size={19} />
+            <MotionIcon active={theme === "light"} from="sun" to="moon" size={20} variant="theme" />
           </button>
         </Tooltip>
         <RailSettingsMenu key={pathname} solveOnly={solveOnly} />
         {desktop?.native && <>
-          <Tooltip content="服务连接" placement="right"><button type="button" className="workspace-rail-control" aria-label="服务连接" onClick={desktop.configure}><Icon name="plug" size={19} /></button></Tooltip>
-          <Tooltip content="桌面端说明" placement="right"><button type="button" className="workspace-rail-control" aria-label="桌面端说明" onClick={desktop.help}><Icon name="help" size={19} /></button></Tooltip>
+          <Tooltip content="服务连接" placement="right"><button type="button" className="workspace-rail-control" aria-label="服务连接" onClick={desktop.configure}><Icon name="plug" size={20} /></button></Tooltip>
+          <Tooltip content="桌面端说明" placement="right"><button type="button" className="workspace-rail-control" aria-label="桌面端说明" onClick={desktop.help}><Icon name="help" size={20} /></button></Tooltip>
         </>}
       </div>
     </aside>
@@ -205,49 +218,63 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
 
 export function WorkspaceFrame({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
   const desktop = useDesktopChrome();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchLoaded, setSearchLoaded] = useState(false);
+  const shortcuts = useShortcutBindings();
   useEffect(() => { if (searchOpen) setSearchLoaded(true); }, [searchOpen]);
   useEffect(() => setSearchOpen(false), [pathname]);
+  const conversationSearch = isConversationSearchPath(pathname);
+  const openSearch = useCallback(() => {
+    if (conversationSearch) window.dispatchEvent(new CustomEvent("muteki:command", { detail: { name: "search" } }));
+    else setSearchOpen(true);
+  }, [conversationSearch]);
   useEffect(() => {
     const localRunPalette = pathname.startsWith("/run/") || pathname === "/ctf" || pathname === "/pentest";
     if (localRunPalette) return;
     const onKey = (event: KeyboardEvent) => {
       if (matchesBinding(event, shortcutBinding("search"), isMacPlatform())) {
         event.preventDefault();
-        setSearchOpen((value) => !value);
+        if (conversationSearch) window.dispatchEvent(new CustomEvent("muteki:command", { detail: { name: "search" } }));
+        else setSearchOpen((value) => !value);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pathname]);
+  }, [pathname, conversationSearch]);
   const compactScreen = useMediaQuery("(max-width: 768px)");
   const solveOnly = useSolveOnlyMode();
   const conversationLayout = isConversationLayoutPath(pathname);
   const detachedRunSideChat = /^\/run\/[^/]+\/side\/[^/]+\/?$/.test(pathname)
-    && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("popout") === "1";
+    && searchParams.get("popout") === "1";
   const overview = useWorkspaceOverview(
     conversationLayout ? 60000 : 10000,
     desktop?.native ? false : solveOnly,
     !detachedRunSideChat && !isLocalPreviewPath(pathname) && (!isDesktopRemote() || pathname === "/"),
   );
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [sidebarWidth, setSidebarWidthState] = useState(RAIL_WIDTH_DEFAULT);
-  const [sidebarPreferencesReady, setSidebarPreferencesReady] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(CONVERSATION_SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [sidebarWidth, setSidebarWidthState] = useState(() => {
+    if (typeof window === "undefined") return RAIL_WIDTH_DEFAULT;
+    try {
+      const storedWidth = Number(window.localStorage.getItem(RAIL_WIDTH_STORAGE_KEY) ?? window.localStorage.getItem(CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY));
+      if (Number.isFinite(storedWidth) && storedWidth > 0) return clampRailWidth(storedWidth);
+    } catch {
+    }
+    return RAIL_WIDTH_DEFAULT;
+  });
+  const [sidebarPreferencesReady, setSidebarPreferencesReady] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   useEffect(() => {
-    try {
-      setSidebarCollapsed(window.localStorage.getItem(CONVERSATION_SIDEBAR_COLLAPSED_STORAGE_KEY) === "1");
-      const storedWidth = Number(window.localStorage.getItem(RAIL_WIDTH_STORAGE_KEY) ?? window.localStorage.getItem(CONVERSATION_SIDEBAR_WIDTH_STORAGE_KEY));
-      if (Number.isFinite(storedWidth) && storedWidth > 0) {
-        setSidebarWidthState(clampRailWidth(storedWidth));
-      }
-    } catch {
-    } finally {
-      setSidebarPreferencesReady(true);
-    }
+    setSidebarPreferencesReady(true);
   }, []);
 
   useEffect(() => {
@@ -326,19 +353,20 @@ export function WorkspaceFrame({ children }: { children: ReactNode }) {
       <div
         className="workspace-frame"
         data-solve-only={solveOnly ? "true" : undefined}
+        data-run-side-popout={detachedRunSideChat ? "true" : undefined}
         data-conversation-layout={conversationLayout ? "true" : undefined}
         data-conversation-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
         style={{ "--conv-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
       >
         <a className="skip-link" href={`#${skipTargetId}`}>跳到主要内容</a>
-        <WorkspaceNav overview={overview} onOpenSearch={() => setSearchOpen(true)} sidebarToggle={conversationLayout ? (
-          <Tooltip content={sidebarLabel} placement="right">
+        {!detachedRunSideChat ? <WorkspaceNav overview={overview} onOpenSearch={openSearch} sidebarToggle={conversationLayout ? (
+          <Tooltip content={sidebarLabel} shortcut={shortcuts.toggleSidebar} placement="right">
             <button type="button" className="workspace-rail-control workspace-rail-sidebar-toggle" data-workspace-action="sidebar"
               aria-label={sidebarLabel} aria-expanded={sidebarExpanded} aria-controls={conversationSidebarId} onClick={toggleConversationSidebar}>
-              <Icon name="panelLeft" size={19} />
+              <Icon name="panelLeft" size={20} />
             </button>
           </Tooltip>
-        ) : null} />
+        ) : null} /> : null}
         <div id={frameContentId} tabIndex={frameContentId ? -1 : undefined} className="workspace-frame-content" data-workspace-path={pathname}>
           <RetainedWorkspaces />
           <WorkspaceBoundary name={pathname.startsWith("/pentest") ? "渗透" : pathname.startsWith("/ctf") || pathname.startsWith("/competitions") ? "CTF" : "工作区"} resetKey={pathname}>{isCtfWorkbenchPath(pathname) ? (

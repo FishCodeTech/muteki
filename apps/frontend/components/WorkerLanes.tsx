@@ -9,11 +9,11 @@ import type { SwarmDigest } from "@/lib/events";
 import { useT } from "@/lib/i18n";
 import { useWorkerSpawnPending } from "@/lib/useRun";
 import { providerWorkerEngines, readyCatalog, useProviderDescriptors } from "@/lib/providerDescriptors";
-import { workerColor, workerEngine, workerEngineKey, toWorkerIdentity, workerDisplayName, workerGeneration } from "@/lib/workers";
-import { compactLaneStatus, laneActivityDetail, laneStatusKind, laneStatusTone, rosterGroup } from "@/lib/workerLanePresentation";
+import { workerColor, workerEngine, toWorkerIdentity, workerDisplayName, workerGeneration } from "@/lib/workers";
+import { compactLaneStatus, laneActivityDetail, laneStatusBot, laneStatusKind, laneStatusTone, rosterGroup } from "@/lib/workerLanePresentation";
 import type { RosterGroup } from "@/lib/workerLanePresentation";
 import { Icon } from "@muteki/ui";
-import { EngineLogo } from "@/components/EngineLogo";
+import { AgentBot } from "@muteki/ui/agent";
 import { WorkerPromptButton } from "@/components/WorkerPromptButton";
 
 
@@ -145,6 +145,7 @@ export function WorkerLanes({
     const statusKind = laneStatusKind(lane, online);
     const statusLabel = compactLaneStatus(lane, online, t);
     const statusTone = laneStatusTone(statusKind);
+    const botState = laneStatusBot(statusKind);
     const rawStatus = (lane.statusReason || lane.status || "").trim();
     const rawStatusHint = rawStatus && !/^tool:/i.test(rawStatus) && rawStatus !== statusLabel
       ? rawStatus
@@ -152,7 +153,6 @@ export function WorkerLanes({
     const display = workerDisplayName(id, toWorkerIdentity(id, lane), siblings);
     const generation = workerGeneration(id);
     const isReview = isReviewWorkerLane(lane);
-    const engineKey = workerEngineKey(id, lane.engine);
     const isVerifier = isVerifierWorkerLane(lane);
     const focused = focusWorker?.id === id;
     const openTimeline = () => onOpenSpeakerTimeline?.(id);
@@ -184,9 +184,12 @@ export function WorkerLanes({
               }}
             >
               <span className="wlane-avatar" aria-hidden="true">
-                {engineKey
-                  ? <EngineLogo engine={engineKey} size={14} />
-                  : display.initial}
+                <AgentBot
+                  color={color}
+                  state={botState}
+                  size={18}
+                  live={running && online && botState !== "idle" && botState !== "done"}
+                />
               </span>
               <span className="wlane-id">
                 <span className="wlane-name">{display.title}</span>
@@ -249,7 +252,7 @@ export function WorkerLanes({
               aria-label={t("collab.action.viewOnMap")}
               onClick={() => onOpenAgent(id)}
             >
-              <Icon name="network" size={13} />
+              <Icon name="network" size={14} />
             </Button>
           ) : null}
           {running && online ? (
@@ -261,7 +264,7 @@ export function WorkerLanes({
               aria-label={t("worker.killTitle")}
               onClick={() => onKillWorker(id)}
             >
-              <Icon name="x" size={13} />
+              <Icon name="x" size={14} />
             </Button>
           ) : onOpenAgent ? null : <span />}
         </div>
@@ -284,7 +287,7 @@ export function WorkerLanes({
         {onToggle ? (
           <Button variant="unstyled" type="button" className="wlane-grp-h" onClick={onToggle} aria-expanded={open}>
             <b>{label}</b>
-            <Icon name={open ? "chevronDown" : "chevronRight"} size={13} />
+            <Icon name={open ? "chevronDown" : "chevronRight"} size={14} />
             <span className="wlane-grp-n">{ids.length}</span>
           </Button>
         ) : (
@@ -326,10 +329,10 @@ export function WorkerLanes({
       </div>
 
       {allIds.length === 0 ? (
-        <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="grid" size={26} /></span><span className="panel-empty-title">{t("wlane.empty")}</span><span className="panel-empty-hint">{t("wlane.emptyHint")}</span></div>
+        <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="grid" size={24} /></span><span className="panel-empty-title">{t("wlane.empty")}</span><span className="panel-empty-hint">{t("wlane.emptyHint")}</span></div>
       ) : onlyAnomaly ? (
         grouped.issue.length === 0 ? (
-          <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="alert" size={26} /></span><span className="panel-empty-title">{t("wlane.anomalyEmpty")}</span><span className="panel-empty-hint">{t("wlane.anomalyEmptyHint")}</span></div>
+          <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="alert" size={24} /></span><span className="panel-empty-title">{t("wlane.anomalyEmpty")}</span><span className="panel-empty-hint">{t("wlane.anomalyEmptyHint")}</span></div>
         ) : (
           <div className="wlane-roster">{grouped.issue.map(renderRow)}</div>
         )

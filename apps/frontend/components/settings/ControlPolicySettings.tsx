@@ -690,7 +690,29 @@ export function SourceControlSettings() {
             {!policy ? <Button variant="secondary" size="sm" onClick={() => void refresh()}>重试</Button> : null}
           </div>
         ) : null}
-        {!policy && !error ? <SettingsEmpty>正在读取代码平台…</SettingsEmpty> : null}
+        {!policy && !error ? (
+          <div className="min-h-[136px] border-b border-cx-border-subtle px-5 py-4 last:border-b-0 sm:min-h-[76px]" role="status" aria-label="正在读取代码平台">
+            <div className="flex flex-wrap items-start gap-3">
+              <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-cx-hover text-cx-fg-2">
+                <Icon name="gitBranch" size={16} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="min-w-0 truncate text-cx-sm font-medium text-cx-fg">github.com</span>
+                  <Badge tone="neutral">GitHub</Badge>
+                </div>
+                <div className="mt-1 flex items-start gap-1.5 text-cx-sm leading-5 text-cx-fg-3">
+                  <StatusDot tone="neutral" className="mt-[7px]" />
+                  <span className="min-w-0 break-words">正在读取代码平台…</span>
+                </div>
+              </div>
+              <div className="ml-auto flex shrink-0 items-center gap-2">
+                <Button variant="secondary" size="sm" disabled>改用访问令牌</Button>
+                <Switch ariaLabel="代码平台加载中" checked={false} disabled onCheckedChange={() => {}} />
+              </div>
+            </div>
+          </div>
+        ) : null}
         {policy && names.length === 0 ? <SettingsEmpty>还没有代码平台。登录 gh、glab、tea 或 az 后会自动出现，也可以手动添加。</SettingsEmpty> : null}
         {names.map((name) => {
           const status = statuses[name];
@@ -699,7 +721,7 @@ export function SourceControlSettings() {
           const open = editing === name;
           const connected = Boolean(status?.source) && !status?.problem;
           return (
-            <div key={name} className="border-b border-cx-border-subtle px-5 py-4 last:border-b-0">
+            <div key={name} className="min-h-[136px] border-b border-cx-border-subtle px-5 py-4 last:border-b-0 sm:min-h-[76px]">
               <div className="flex flex-wrap items-start gap-3">
                 <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-cx-hover text-cx-fg-2">
                   <Icon name="gitBranch" size={16} />

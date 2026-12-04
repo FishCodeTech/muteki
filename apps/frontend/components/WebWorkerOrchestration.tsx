@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { usePathname, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "@/lib/navigation";
 import { WorkerOrchestration } from "./WorkerOrchestration";
 
 export function WebWorkerOrchestration({ defaultReturnTo = "/" }: { defaultReturnTo?: string }) {

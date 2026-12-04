@@ -32,7 +32,7 @@ if (processes().some(command => command.trim().startsWith(`${destination}/Conten
 if (build) run(process.execPath, [path.join(root, 'scripts/package-macos.mjs'), profileArg || '--profile=local']);
 if (run('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier', path.join(source, 'Contents/Info.plist')], true).trim() !== 'tech.fishcode.muteki.desktop') throw new Error('Unexpected Muteki bundle identity.');
 await access(path.join(source, 'Contents/MacOS/muteki-server'));
-await access(path.join(source, 'Contents/Resources/frontend-build-id'));
+await access(path.join(source, 'Contents/Resources/frontend/index.html'));
 run('/usr/bin/codesign', ['--verify', '--deep', '--strict', source]);
 if (processes().some(command => command.trim().startsWith(`${destination}/Contents/`))) throw new Error('Quit the installed Muteki and its services before replacement.');
 let hadPrevious = false;

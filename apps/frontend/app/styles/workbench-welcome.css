@@ -89,3 +89,26 @@
 @container conversation (max-width: 760px) {
   .convo:has(.welcome) .convo-top { min-height: var(--workbench-welcome-compact-header-height); }
 }
+
+@media (max-width: 640px) {
+  .workbench-welcome-content {
+    padding-inline: 12px;
+  }
+  .conversation-home-content {
+    padding-top: clamp(16px, 6dvh, 44px);
+    padding-bottom: max(2rem, calc(1rem + env(safe-area-inset-bottom, 0px)));
+  }
+  .conversation-home-content > .workbench-welcome-intro {
+    margin-bottom: 24px;
+  }
+  .workbench-welcome-title {
+    font-size: 22px;
+    line-height: 30px;
+    min-block-size: auto;
+  }
+  .workbench-welcome-subtitle {
+    font-size: 14px;
+    line-height: 20px;
+    min-block-size: auto;
+  }
+}

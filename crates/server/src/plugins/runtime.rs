@@ -17,6 +17,9 @@ const DISCOVERY_DEADLINE: Duration = Duration::from_secs(12);
 const RETRY_AFTER: Duration = Duration::from_secs(15);
 const MCP_CIRCUIT_THRESHOLD: u32 = 3;
 const MCP_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(600);
+const MAX_CATALOG_KEYS: usize = 64;
+const MAX_WORKER_SLOTS: usize = 64;
+const CATALOG_IDLE_TTL: Duration = Duration::from_secs(1800);
 
 type Identity = (String, String, String);
 type Slot = Arc<AsyncMutex<Option<Arc<Client>>>>;
@@ -49,6 +52,7 @@ pub struct Runtime {
     health: Mutex<HashMap<Identity, Health>>,
     prepare: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     circuits: Mutex<HashMap<String, CircuitState>>,
+    last_used: Mutex<HashMap<String, Instant>>,
 }
 
 impl Runtime {
@@ -138,9 +142,20 @@ impl Runtime {
         cause_code: Option<&str>,
     ) {
         let mut guard = self.circuits.lock().unwrap();
+        let now_i = Instant::now();
+        guard.retain(|_, st| st.open_until.is_none_or(|until| until > now_i));
         if ok {
             guard.remove(ckey);
         } else {
+            if !guard.contains_key(ckey) && guard.len() >= 512 {
+                let oldest = guard
+                    .iter()
+                    .min_by_key(|(_, st)| (st.open_until.is_some(), st.failures))
+                    .map(|(k, _)| k.clone());
+                if let Some(evict) = oldest {
+                    guard.remove(&evict);
+                }
+            }
             let entry = guard.entry(ckey.to_owned()).or_insert_with(|| CircuitState {
                 package_id: package_id.to_owned(),
                 server: server.to_owned(),
@@ -233,6 +248,7 @@ impl Runtime {
         self.server_tools.lock().unwrap().clear();
         self.health.lock().unwrap().clear();
         self.prepare.lock().unwrap().clear();
+        self.last_used.lock().unwrap().clear();
         self.workers.lock().unwrap().retain(|key, _| active.contains(key.split('|').next().unwrap_or("")));
     }
 
@@ -244,10 +260,68 @@ impl Runtime {
         self.tools.lock().unwrap().retain(|key, _| !owned(key));
         self.errors.lock().unwrap().retain(|key, _| !owned(key));
         self.prepare.lock().unwrap().retain(|key, _| !owned(key));
+        self.last_used.lock().unwrap().retain(|key, _| !owned(key));
         self.server_tools.lock().unwrap().retain(|identity, _| !owned(&identity.0));
         self.health.lock().unwrap().retain(|identity, _| !owned(&identity.0));
         let suffix = format!("|{scope}");
         self.workers.lock().unwrap().retain(|key, _| !key.ends_with(&suffix));
+        self.circuits.lock().unwrap().retain(|_, st| st.scope != scope);
+    }
+
+    fn touch_and_prune_catalog(&self, keep_key: &str) {
+        let now_i = Instant::now();
+        let evicted: HashSet<String> = {
+            let mut used = self.last_used.lock().unwrap();
+            used.insert(keep_key.to_owned(), now_i);
+            let mut drop_keys = HashSet::new();
+            for (k, at) in used.iter() {
+                if k != keep_key && now_i.saturating_duration_since(*at) > CATALOG_IDLE_TTL {
+                    drop_keys.insert(k.clone());
+                }
+            }
+            for k in &drop_keys {
+                used.remove(k);
+            }
+            if used.len() > MAX_CATALOG_KEYS {
+                let mut candidates: Vec<(String, Instant)> = used
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != keep_key)
+                    .map(|(k, at)| (k.clone(), *at))
+                    .collect();
+                candidates.sort_by_key(|(_, at)| *at);
+                let excess = used.len().saturating_sub(MAX_CATALOG_KEYS);
+                for (k, _) in candidates.into_iter().take(excess) {
+                    used.remove(&k);
+                    drop_keys.insert(k);
+                }
+            }
+            drop_keys
+        };
+        if !evicted.is_empty() {
+            self.tools.lock().unwrap().retain(|k, _| !evicted.contains(k));
+            self.errors.lock().unwrap().retain(|k, _| !evicted.contains(k));
+            self.prepare
+                .lock()
+                .unwrap()
+                .retain(|k, lock| !evicted.contains(k) || Arc::strong_count(lock) > 1);
+            self.server_tools
+                .lock()
+                .unwrap()
+                .retain(|identity, _| !evicted.contains(&identity.0));
+            self.health
+                .lock()
+                .unwrap()
+                .retain(|identity, _| !evicted.contains(&identity.0));
+        }
+        let mut workers = self.workers.lock().unwrap();
+        if workers.len() > MAX_WORKER_SLOTS {
+            workers.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .map_or(true, |guard| guard.as_ref().is_some_and(|c| c.is_alive()))
+            });
+        }
     }
 
     pub async fn close(&self) {
@@ -411,14 +485,35 @@ pub async fn prepare_tools(registry: &Arc<Registry>, engine: &str, mode: &str, s
             }
         }
     }
-    let tools: Vec<Value> = selected
+    let mut tools: Vec<Value> = selected
         .iter()
         .flat_map(|(record, server, _)| {
-            server_tools.get(&(key.clone(), record["id"].as_str().unwrap_or("").to_owned(), server.clone())).cloned().unwrap_or_default()
+            let mut per_server = server_tools
+                .get(&(
+                    key.clone(),
+                    record["id"].as_str().unwrap_or("").to_owned(),
+                    server.clone(),
+                ))
+                .cloned()
+                .unwrap_or_default();
+            per_server.sort_by(|a, b| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            });
+            per_server
         })
         .collect();
+    tools.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
     runtime.tools.lock().unwrap().insert(key.clone(), tools.clone());
-    runtime.errors.lock().unwrap().insert(key, failures);
+    runtime.errors.lock().unwrap().insert(key.clone(), failures);
+    runtime.touch_and_prune_catalog(&key);
     if mode == "chat" {
         let mut diagnostics = registry.diagnostics.lock().unwrap();
         for (record, _, _) in &selected {

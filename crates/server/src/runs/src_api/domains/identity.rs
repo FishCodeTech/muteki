@@ -1050,6 +1050,24 @@ fn save_sealed_jar(
     Ok(meta_payload)
 }
 
+fn parse_flexible_cookies(body: &Value) -> Api<Vec<Value>> {
+    if let Some(arr) = body["cookies"].as_array() {
+        return Ok(arr.clone());
+    }
+    if let Some(arr) = body["cookies_json"].as_array() {
+        return Ok(arr.clone());
+    }
+    if let Some(raw) = body["cookies_json"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|_| Error::invalid("cookies_json must be a JSON array of cookie objects"))?;
+        let arr = parsed
+            .as_array()
+            .ok_or_else(|| Error::invalid("cookies_json must parse to a JSON array"))?;
+        return Ok(arr.clone());
+    }
+    Ok(Vec::new())
+}
+
 pub(super) fn import_session(s: &AppState, id: &str, body: &Value) -> Api<Value> {
     let context_id = require(body, "context_id")?;
     if matches!(context_id, "default" | "anonymous") {
@@ -1059,31 +1077,63 @@ pub(super) fn import_session(s: &AppState, id: &str, body: &Value) -> Api<Value>
         ensure(s, id, &json!({ "context_id": context_id, "account_ref": context_id }))?;
     }
     let mut jar = load_sealed_jar(s, id, context_id)?;
-    let domain = body["domain"].as_str().unwrap_or("");
+    let incoming_cookies = parse_flexible_cookies(body)?;
+    let inferred_domain = body["domain"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            body["url"]
+                .as_str()
+                .and_then(|raw| crate::runs::src_api::parse_url(raw).ok())
+                .and_then(|u| u.host_str().map(str::to_owned))
+        })
+        .or_else(|| {
+            incoming_cookies
+                .iter()
+                .find_map(|c| c["domain"].as_str().map(str::trim).filter(|v| !v.is_empty()))
+                .map(|d| d.trim_start_matches('.').to_owned())
+        })
+        .unwrap_or_default();
+    let domain = inferred_domain.as_str();
     if domain.trim().is_empty() { return Err(Error::invalid("session domain is required")); }
     jar["header_domain"] = json!(domain.trim().to_ascii_lowercase());
     let mut cookies = jar["cookies"].as_array().cloned().unwrap_or_default();
-    if let Some(raw_cookie) = body["raw_cookie_header"].as_str().filter(|v| !v.trim().is_empty()) {
+    if let Some(raw_cookie) = body["raw_cookie_header"]
+        .as_str()
+        .or_else(|| body["cookie_string"].as_str())
+        .filter(|v| !v.trim().is_empty())
+    {
         for nc in parse_cookie_header(raw_cookie, domain) {
             let n = nc["name"].as_str().unwrap_or("");
             cookies.retain(|c| !(c["name"] == n && c["domain"] == nc["domain"]));
             cookies.push(nc);
         }
     }
-    for c in body["cookies"].as_array().into_iter().flatten() {
+    for c in &incoming_cookies {
         let Some(name) = c["name"].as_str().filter(|v| !v.is_empty()) else { continue };
         let Some(val) = c["value"].as_str() else { continue };
         let c_dom = c["domain"].as_str().unwrap_or(domain);
-        cookies.retain(|existing| !(existing["name"] == name && existing["domain"] == c_dom));
+        let exp = if !c["expires_at"].is_null() {
+            c["expires_at"].clone()
+        } else if let Some(sec) = c["expirationDate"].as_f64().filter(|v| v.is_finite()) {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(sec.round() as i64, 0)
+                .map(|dt| Value::String(dt.to_rfc3339()))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        cookies.retain(|existing| !(existing["name"] == name && existing["domain"] == c_dom.trim_start_matches('.')));
         cookies.push(json!({
             "name": name,
             "value": val,
-            "host_only": c["host_only"].as_bool().unwrap_or(!c_dom.starts_with('.')),
+            "host_only": c["host_only"].as_bool().or_else(|| c["hostOnly"].as_bool()).unwrap_or(!c_dom.starts_with('.')),
             "domain": c_dom.trim_start_matches('.'),
             "path": c["path"].as_str().unwrap_or("/"),
             "secure": c["secure"] == true,
-            "http_only": c["http_only"] == true,
-            "expires_at": c["expires_at"],
+            "http_only": c["http_only"] == true || c["httpOnly"] == true,
+            "expires_at": exp,
         }));
     }
     let mut hdr_map = jar["headers"].as_object().cloned().unwrap_or_default();

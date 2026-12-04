@@ -392,7 +392,7 @@ export function RunSignalsStrip({
                   >
                     <div className={`flex items-center gap-1.5 ${sig.key === "cost" ? "shrink-0" : "min-w-0"}`}>
                       <div className={`size-4.5 rounded flex items-center justify-center shrink-0 ${sig.iconBoxTone}`}>
-                        <Icon name={sig.icon} size={11} />
+                        <Icon name={sig.icon} size={12} />
                       </div>
                       <span className={sig.key === "cost" ? "sr-only" : "text-cx-2xs font-medium text-cx-fg-2 group-hover:text-cx-fg truncate transition-colors"}>
                         {sig.label}
@@ -407,7 +407,7 @@ export function RunSignalsStrip({
                       </div>
                       <Icon
                         name={isOpen ? "chevronDown" : "chevronRight"}
-                        size={10}
+                        size={12}
                         className={`shrink-0 text-cx-fg-4 group-hover:text-cx-fg transition-[color,transform] ${
                           isOpen ? "text-accent" : "[@media(hover:hover)_and_(pointer:fine)]:group-hover:translate-x-0.5"
                         }`}
@@ -557,7 +557,7 @@ export function RunSignalsStrip({
                         className="h-6 px-2 text-cx-2xs font-medium text-accent hover:text-accent hover:bg-accent/10 rounded-md transition-colors flex items-center gap-1"
                       >
                         <span>{target.label}</span>
-                        <Icon name="chevronRight" size={11} />
+                        <Icon name="chevronRight" size={12} />
                       </Button>
                     </div>
                   </div>

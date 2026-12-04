@@ -234,7 +234,7 @@ export const FileHeader = memo(function FileHeader({
           aria-keyshortcuts="Shift+F10"
           onClick={() => ctx.onToggleFile(file.key)}
         >
-          <Icon name="chevronRight" size={13} className={cn("transition-transform duration-150", !collapsed && "rotate-90")} />
+          <Icon name="chevronRight" size={14} className={cn("transition-transform duration-150", !collapsed && "rotate-90")} />
           <StatusLetter status={meta.status} />
         </button>
         <button
@@ -246,7 +246,7 @@ export const FileHeader = memo(function FileHeader({
           {meta.old_path ? (
             <>
               <span className="min-w-0 shrink truncate text-cx-fg-4 line-through decoration-cx-fg-4/40">{meta.old_path}</span>
-              <Icon name="arrowRight" size={11} className="shrink-0 self-center text-cx-fg-4" />
+              <Icon name="arrowRight" size={12} className="shrink-0 self-center text-cx-fg-4" />
             </>
           ) : null}
           <span className="flex min-w-0 items-baseline">
@@ -295,7 +295,7 @@ export const HunkRow = memo(function HunkRow({ hunk, hidden }: { hunk: DiffHunk;
         {hunk.context ? <span className="min-w-0 truncate text-cx-fg-3">{hunk.context}</span> : null}
         {hidden > 0 ? (
           <span className="ml-auto flex shrink-0 items-center gap-1 font-cx-sans text-cx-xs text-cx-fg-4">
-            <Icon name="foldVertical" size={11} />
+            <Icon name="foldVertical" size={12} />
             {hidden} 行未变更
           </span>
         ) : null}
@@ -309,7 +309,7 @@ export const FoldRow = memo(function FoldRow({ id, count, ctx }: { id: string; c
   return (
     <div className="cx-diff-fold">
       <span className="cx-diff-sticky-x flex h-full items-center gap-1.5 px-3">
-        <Icon name="unfoldVertical" size={13} />
+        <Icon name="unfoldVertical" size={14} />
         <span className="min-w-0 flex-1 truncate">{count} 行未修改</span>
         {stepped ? (
           <>
@@ -376,7 +376,7 @@ export const NoticeRow = memo(function NoticeRow({ notice, file, ctx }: { notice
         <div className="cx-diff-notice is-raw">
           <div className="cx-diff-sticky-x px-4 py-2.5">
             <p className="mb-2 flex items-center gap-1.5 font-cx-sans text-cx-xs text-cx-fg-3">
-              <Icon name="info" size={13} />
+              <Icon name="info" size={14} />
               无法解析此补丁，显示原始内容
             </p>
             <pre className="cx-scroll m-0 max-h-[480px] overflow-auto whitespace-pre font-cx-mono text-cx-xs leading-5 text-cx-fg-2">
@@ -415,7 +415,7 @@ function lineTokens(tokens: FileTokens | undefined, line: DiffLine, side: DiffSi
 
 function EofMark({ line }: { line: DiffLine }) {
   if (!line.noNewline) return null;
-  return <span className="cx-diff-eof" title="文件末尾没有换行符" aria-label="文件末尾没有换行符"><Icon name="circleDashed" size={10} /></span>;
+  return <span className="cx-diff-eof" title="文件末尾没有换行符" aria-label="文件末尾没有换行符"><Icon name="circleDashed" size={12} /></span>;
 }
 
 export const LineRow = memo(function LineRow({
@@ -555,7 +555,7 @@ export const CommentRow = memo(function CommentRow({ annotations, ctx }: { annot
         {annotations.map((annotation) => (
           <div key={annotation.id} className={cn("cx-diff-comment-card", annotation.stale && "is-stale")}>
             <span className="mt-[1px] grid size-5 shrink-0 place-items-center rounded-full bg-cx-accent-soft text-cx-accent">
-              <Icon name="messageCircle" size={11} />
+              <Icon name="messageCircle" size={12} />
             </span>
             <div className="min-w-0 flex-1">
               <p className="flex items-center gap-1.5 text-cx-xs text-cx-fg-4">

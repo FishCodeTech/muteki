@@ -35,22 +35,35 @@ pub struct Listener {
     acceptor: TlsAcceptor,
     pending: FuturesUnordered<Handshake>,
     pending_by_ip: HashMap<std::net::IpAddr, usize>,
+    max_pending: usize,
+    max_per_ip: usize,
 }
 impl Listener {
     pub async fn bind(address: SocketAddr, cert: &Path, key: &Path) -> anyhow::Result<Self> {
+        Self::bind_with_limits(address, cert, key, 32, 4).await
+    }
+    pub async fn bind_with_limits(
+        address: SocketAddr,
+        cert: &Path,
+        key: &Path,
+        max_pending: usize,
+        max_per_ip: usize,
+    ) -> anyhow::Result<Self> {
         let certificates = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key)?;
-        Self::bind_certified(address, certificates, key).await
+        Self::bind_certified(address, certificates, key, max_pending, max_per_ip).await
     }
     pub async fn bind_pem(address: SocketAddr, cert: &str, key: &str) -> anyhow::Result<Self> {
         let certificates = CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_slice(key.as_bytes())?;
-        Self::bind_certified(address, certificates, key).await
+        Self::bind_certified(address, certificates, key, 32, 4).await
     }
     async fn bind_certified(
         address: SocketAddr,
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
+        max_pending: usize,
+        max_per_ip: usize,
     ) -> anyhow::Result<Self> {
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -64,6 +77,8 @@ impl Listener {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             pending: FuturesUnordered::new(),
             pending_by_ip: HashMap::new(),
+            max_pending,
+            max_per_ip,
         })
     }
 }
@@ -85,7 +100,7 @@ impl axum::serve::Listener for Listener {
                 next=self.tcp.accept()=>match next {
                     Ok((stream,address))=>{
                         let ip = address.ip();
-                        if self.pending.len() >= 32 || self.pending_by_ip.get(&ip).copied().unwrap_or(0) >= 4 {
+                        if self.pending.len() >= self.max_pending || self.pending_by_ip.get(&ip).copied().unwrap_or(0) >= self.max_per_ip {
                             drop(stream);
                             continue;
                         }

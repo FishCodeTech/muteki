@@ -66,7 +66,7 @@ export function ChatVisualization({ threadId, messageId, path, title, inlineHtml
   const [contentRevision, setContentRevision] = useState("");
   const [nativeUrl, setNativeUrl] = useState("");
   const [nativeError, setNativeError] = useState("");
-  const native = Boolean(desktopChatBridge());
+  const native = Boolean(desktopChatBridge()?.createVisualization && desktopChatBridge()?.releaseVisualization);
   const scope = conversationStorageScope();
   const currentDocument = useRef({ documentNonce, threadId, path, scope });
   currentDocument.current = { documentNonce, threadId, path, scope };

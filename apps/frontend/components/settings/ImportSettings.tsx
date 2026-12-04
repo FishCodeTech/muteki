@@ -20,7 +20,7 @@ export default function ImportSettings() {
     <section className="cx-settings-data flex flex-col gap-6" aria-label="历史会话导入">
       <SettingsSection>
         <SettingsRow
-          leading={<span className="cx-import-icon"><Icon name="download" size={18} /></span>}
+          leading={<span className="cx-import-icon"><Icon name="download" size={16} /></span>}
           title="从服务宿主导入历史会话"
           description="选择当前服务可访问的 Claude 或 Codex 历史目录，预览可导入的会话，再决定导入哪些内容。"
           control={<button type="button" className="cx-data-btn is-primary" onClick={() => setOpen(true)}>选择历史会话</button>}

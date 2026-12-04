@@ -6,6 +6,7 @@ export type SidebarGroupMode = "project" | "list";
 export interface NavItem {
   id: string;
   label: string;
+  title?: string;
   subtitle?: string;
   href?: string;
   status?: string;
@@ -32,7 +33,6 @@ export interface NavItem {
   agentsTotal?: number;
   woke?: boolean;
   snoozedUntil?: number;
-  settled?: boolean;
   followUp?: boolean;
   followUpNote?: string;
   parked?: boolean;
@@ -41,12 +41,13 @@ export interface NavItem {
   worktree?: boolean;
   onRename?: () => void;
   onRenameCommit?: (title: string) => void;
-  onSettle?: () => void;
   onSnooze?: (until: number | null) => void;
   onNewInProject?: () => void;
   onFilterProject?: () => void;
   onFork?: () => void;
   onArchive?: () => void;
+  onUnarchive?: () => void;
+  onShare?: () => void;
   onDelete?: () => void;
   onPin?: () => void;
   onMarkReadToggle?: () => void;
@@ -57,6 +58,8 @@ export interface NavItem {
   onMergeWorktree?: () => void;
   onRegenerateTitle?: () => void;
   onMoveToProject?: (projectId: string) => void;
+  moveProjects?: { id: string; name: string; path?: string }[];
+  moveBlockedReason?: string;
   onMoveUp?: () => void;
   onMoveDown?: () => void;
 }
@@ -66,12 +69,13 @@ export interface NavSection {
   title: string;
   subtitle?: string;
   items: NavItem[];
-  kind?: "section" | "folder" | "pinned" | "activity" | "archived" | "time" | "snoozed" | "settled";
+  kind?: "section" | "folder" | "pinned" | "activity" | "archived" | "time" | "snoozed";
   previewLimit?: number;
   pageSize?: number;
   pageStep?: number;
   defaultCollapsed?: boolean;
   emptyLabel?: string;
+  empty?: boolean;
   running?: boolean;
   sortMode?: SidebarSortMode;
   onSortChange?: (mode: SidebarSortMode) => void;
@@ -84,16 +88,6 @@ export interface NavSection {
   onReorderItems?: (sourceId: string, targetId: string) => void;
   onReorderSection?: (sourceId: string, targetId: string) => void;
   onAcceptItem?: (itemId: string, beforeId: string | null) => void;
-}
-
-export interface SidebarBodyHit {
-  threadId: string;
-  messageId: string;
-  title: string;
-  snippet: string;
-  role: string;
-  archived?: boolean;
-  superseded?: boolean;
 }
 
 export interface SidebarActivityOptions {
@@ -123,7 +117,6 @@ export interface SidebarProjectFilter {
 
 export interface SidebarBulkActions {
   pin: (ids: string[]) => void;
-  settle: (ids: string[]) => void;
   snooze: (ids: string[], until: number) => void;
   archive?: (ids: string[]) => void;
 }
@@ -161,23 +154,12 @@ export interface SidebarNavProps {
   onCreateFolder?: () => void;
   onDeleteEmptyFolders?: () => void;
   emptyFolderCount?: number;
-  searchQuery?: string;
-  onSearchChange?: (q: string) => void;
+  onOpenSearch?: () => void;
   sortMode?: SidebarSortMode;
   onSortChange?: (mode: SidebarSortMode) => void;
   groupMode?: SidebarGroupMode;
   onGroupChange?: (mode: SidebarGroupMode) => void;
   collapsed?: boolean;
   className?: string;
-  bodyHits?: SidebarBodyHit[];
-  bodyHitsLoading?: boolean;
-  bodyHitsLoadingMore?: boolean;
-  bodyHitsError?: string;
-  bodyHitsHasMore?: boolean;
-  onLoadMoreBodyHits?: () => void;
-  onRetryBodyHits?: () => void;
-  includeSuperseded?: boolean;
-  onIncludeSupersededChange?: (value: boolean) => void;
-  onSelectBodyHit?: (hit: { threadId: string; messageId: string }) => void;
   loading?: boolean;
 }

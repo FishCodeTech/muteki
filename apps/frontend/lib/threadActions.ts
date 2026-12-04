@@ -131,18 +131,31 @@ export async function regenerateThreadTitle(threadId: string): Promise<string> {
   return title;
 }
 
-export async function moveThreadToProject(threadId: string, projectId: string): Promise<{ project_name?: string; changed: boolean }> {
+export interface ThreadMoveResult {
+  thread_id: string;
+  project_id: string;
+  project_name?: string;
+  workspace_id?: string | null;
+  cwd?: string;
+  from_project_id?: string | null;
+  moved_from_projects?: string[];
+  changed: boolean;
+}
+
+export async function moveThreadToProject(threadId: string, projectId: string): Promise<ThreadMoveResult> {
   const res = await apiFetch(`/api/threads/${encodeURIComponent(threadId)}/move`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ project_id: projectId }),
   });
   if (!res.ok) throw await failureOf(res, "移动对话失败");
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("muteki:thread-patched", { detail: { threadId, patch: { project_id: projectId } } }));
+  const result = await res.json() as ThreadMoveResult;
+  if (result.changed && typeof window !== "undefined") {
+    const patch = result.workspace_id ? { project_id: projectId, workspace_id: result.workspace_id } : { project_id: projectId };
+    window.dispatchEvent(new CustomEvent("muteki:thread-patched", { detail: { threadId, patch } }));
     window.dispatchEvent(new Event("muteki:threads-changed"));
   }
-  return await res.json() as { project_name?: string; changed: boolean };
+  return result;
 }
 
 export type ThreadExportFormat = "markdown" | "jsonl";

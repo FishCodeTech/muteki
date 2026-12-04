@@ -482,7 +482,7 @@ export function MessageBubbleCollapsible({
         <span>{currentOpen ? lessLabel : moreLabel}</span>
         <Icon
           name="chevronDown"
-          size={13}
+          size={14}
           className={cn("transition-transform duration-150 ease-cx-out", currentOpen && "rotate-180")}
         />
       </button>

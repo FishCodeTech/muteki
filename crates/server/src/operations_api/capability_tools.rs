@@ -21,11 +21,22 @@ pub(super) async fn invoke(state: &Arc<AppState>, token: &str, binding: &Value, 
         let owner = binding["thread_id"].as_str().unwrap_or("");
         let task = crate::runs::src_api::task_for_thread(state,owner).map_err(|(status,body)|(status,Json(body)))?;
         if let Some(run_id) = arguments["run_id"].as_str().filter(|value| !value.is_empty()) {
-            let task_id = task["task_id"].as_str().unwrap_or("");
-            let runs = crate::runs::src_api::query_projection(state,task_id,"src.run.list",&json!({}))
-                .map_err(|(status,body)|(status,Json(body)))?;
-            if !runs.as_array().into_iter().flatten().any(|row| row["run_id"] == run_id && row["destroyed_at"].is_null()) {
-                return Err(fail(StatusCode::FORBIDDEN,"task_binding_invalid","Run does not belong to the calling SRC Task"));
+            let allowed_task_ids = crate::runs::src_api::same_src_project_task_ids(&state.store, &task)
+                .map_err(|error| (
+                    error.status,
+                    Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                ))?;
+            let mut allowed = false;
+            for tid in allowed_task_ids {
+                let runs = crate::runs::src_api::query_projection(state, &tid, "src.run.list", &json!({}))
+                    .map_err(|(status,body)|(status,Json(body)))?;
+                if runs.as_array().into_iter().flatten().any(|row| row["run_id"] == run_id && row["destroyed_at"].is_null()) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if !allowed {
+                return Err(fail(StatusCode::FORBIDDEN,"task_binding_invalid","Run does not belong to the calling SRC Project"));
             }
         }
     }

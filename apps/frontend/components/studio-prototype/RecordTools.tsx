@@ -304,7 +304,7 @@ export function FilterChips({ chips, onClear }: { chips: FilterChip[]; onClear: 
           className="inline-flex h-[32px] max-w-[260px] items-center gap-1 rounded-lg bg-cx-accent-soft px-2.5 text-cx-sm text-cx-fg outline-none hover:bg-cx-active focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
         >
           <span className="min-w-0 truncate">{chip.label}</span>
-          <Icon name="x" size={13} className="shrink-0 text-cx-fg-3" />
+          <Icon name="x" size={14} className="shrink-0 text-cx-fg-3" />
         </button>
       ))}
       {chips.length > 1 ? <Button size="sm" variant="ghost" onClick={onClear}>清除筛选</Button> : null}

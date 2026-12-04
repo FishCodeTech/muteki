@@ -119,6 +119,38 @@ impl Registry {
             None
         }
     }
+
+    fn remove_thread(&self, tid: &str) {
+        if let Some((_, handle)) = self.dispatch.lock().unwrap().remove(tid) {
+            handle.abort();
+        }
+        self.rewinds.lock().unwrap().remove(tid);
+        self.starts.lock().unwrap().remove(tid);
+        self.refresh.lock().unwrap().remove(tid);
+        self.revisions.lock().unwrap().remove(tid);
+    }
+
+    fn prune_closed_thread(&self, tid: &str) {
+        {
+            let mut dispatch = self.dispatch.lock().unwrap();
+            if dispatch.get(tid).is_some_and(|(_, handle)| handle.is_finished()) {
+                dispatch.remove(tid);
+            }
+        }
+        self.rewinds.lock().unwrap().remove(tid);
+        self.refresh.lock().unwrap().remove(tid);
+        self.revisions.lock().unwrap().remove(tid);
+        {
+            let mut starts = self.starts.lock().unwrap();
+            if starts.get(tid).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+                starts.remove(tid);
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_thread_state(s: &AppState, tid: &str) {
+    s.native.remove_thread(tid);
 }
 
 pub(crate) fn turn_starting(s: &AppState, tid: &str, doc: &Value) -> bool {
@@ -423,14 +455,19 @@ pub(crate) fn needs_recovery(epoch: &str, v: &Value) -> bool {
     session.is_object() && session["open"] == true && session["epoch"] != epoch
 }
 
+pub(crate) fn mark_session_closed(v: &mut Value, reason: &str) {
+    v["native_session"]["open"] = json!(false);
+    v["native_session"]["close_reason"] = json!(reason);
+    translate::clear_background_tasks(v);
+}
+
 /// Settle what an earlier process left: its session is gone, so nothing it
 /// asked can be answered any more.
 pub fn recover(epoch: &str, v: &mut Value) -> Option<Value> {
     if !needs_recovery(epoch, v) {
         return None;
     }
-    v["native_session"]["open"] = json!(false);
-    v["native_session"]["close_reason"] = json!("server_restarted");
+    mark_session_closed(v, "server_restarted");
     let tools=v["tools"].as_array().cloned().unwrap_or_default();
     if let Some(agents)=v["thread"]["state"]["agents"]["agents"].as_array_mut(){
         for node in agents.iter_mut().filter(|node|matches!(node["status"].as_str(),Some("pending"|"running"|"waiting"))){
@@ -452,8 +489,6 @@ pub fn recover(epoch: &str, v: &mut Value) -> Option<Value> {
             node["recovered_at"]=json!(chrono::Utc::now().to_rfc3339());
         }
     }
-    v["thread"]["state"]["background_tasks"]=json!(0);
-    v["native_session"]["background_tasks"]=json!(0);
     translate::unconfirm_schedules(v, "server_restarted");
     translate::expire_pending(v, EXPIRED_AT_RESTART, false);
     if !v["pending_steers"].is_null() {
@@ -533,6 +568,17 @@ fn admit_chat_instance(s: &AppState, plan: &TurnPlan) -> Result<(), RuntimeError
         "runtime.instance.disabled",
         format!("Runtime 实例 {}:{} 未添加或已停用，请在设置的 Agents 中添加并启用", plan.adapter_id, plan.instance_id),
     ))
+}
+
+fn instance_binary(s: &AppState, plan: &TurnPlan) -> Result<Option<PathBuf>, RuntimeError> {
+    let row = crate::runtime_api::instance(&s.store, &plan.adapter_id, &plan.instance_id).unwrap_or(Value::Null);
+    if row["enabled"] == false {
+        return Err(RuntimeError::new(
+            "runtime.instance.disabled",
+            format!("Runtime 实例 {}:{} 已停用", plan.adapter_id, plan.instance_id),
+        ));
+    }
+    Ok(field(&row, "binary_path").map(PathBuf::from))
 }
 
 /// The configured instance's launch settings with the credential's
@@ -662,6 +708,7 @@ pub(crate) async fn prompt_model(s: &Arc<AppState>, runtime: &Value,prompt: &str
         fork: false,
         instructions: None,
         mcp_servers: Vec::new(),
+        extra_roots: Vec::new(),
     };
     let turn = async {
         let (session, events) = s.agents.start(request).await?;
@@ -776,8 +823,15 @@ pub(crate) async fn prompt_model(s: &Arc<AppState>, runtime: &Value,prompt: &str
     result
 }
 
-/// The workspace root, or a private scratch directory for a thread that has none.
-pub(crate) fn session_cwd(s: &AppState, v: &Value, tid: &str) -> Result<PathBuf, RuntimeError> {
+pub(crate) fn conversation_dir_name(tid: &str) -> String {
+    if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        tid.to_owned()
+    } else {
+        format!("{:x}", Sha256::digest(tid.as_bytes()))
+    }
+}
+
+pub(crate) fn session_cwd_path(s: &AppState, v: &Value, tid: &str) -> Result<PathBuf, RuntimeError> {
     if let Some(cwd) = v["runtime"]["cwd"].as_str() { return Ok(PathBuf::from(cwd)); }
     if let Some(cwd) = v["thread"]["side_chat"]["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
         return Ok(PathBuf::from(cwd));
@@ -795,12 +849,20 @@ pub(crate) fn session_cwd(s: &AppState, v: &Value, tid: &str) -> Result<PathBuf,
             return Ok(PathBuf::from(root));
         }
     }
-    let name = if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        tid.to_owned()
-    } else {
-        format!("{:x}", Sha256::digest(tid.as_bytes()))
-    };
-    let dir = state_dir(s).join("conversations").join(name);
+    let base = state_dir(s);
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    let dir = base.join("conversations").join(conversation_dir_name(tid));
+    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// The workspace root, or a private scratch directory for a thread that has none.
+pub(crate) fn session_cwd(s: &AppState, v: &Value, tid: &str) -> Result<PathBuf, RuntimeError> {
+    let dir = session_cwd_path(s, v, tid)?;
+    let conv_root = state_dir(s).join("conversations");
+    let conv_root_canon = std::fs::canonicalize(&conv_root).unwrap_or(conv_root);
+    if !dir.starts_with(&conv_root_canon) {
+        return Ok(dir);
+    }
     std::fs::create_dir_all(&dir)
         .map_err(|e| RuntimeError::new("runtime.io_error", format!("无法创建对话目录：{e}")))?;
     #[cfg(unix)]
@@ -856,11 +918,11 @@ async fn ensure_session(
     let live = s.agents.get(tid).await;
     if !fresh && let Some(live) = &live && live.cwd == cwd && same_session(s, tid, live, plan) {
         if let Some(mode) = policy_mode {
-            let config = instance_config(s, plan).await?;
+            let binary = instance_binary(s, plan)?;
             if let Err(err) = crate::agent_runtime::version_policy::verify_local_engine(
                 s,
                 &plan.adapter_id,
-                config.binary.as_deref(),
+                binary.as_deref(),
                 Some(mode),
             )
             .await
@@ -959,11 +1021,12 @@ async fn ensure_session(
             "Read-only SRC side-chat assistant. Answer strictly from supplied conversation context; tools are disabled.".to_owned()
         }),
         mcp_servers: Vec::new(),
+        extra_roots: crate::thread_move::previous_roots(s, &doc, &cwd),
     };
     if tools_disabled { request.extra_args = tool_restrictions; }
     let thread_cap_rev = crate::capabilities::session_capability_revision(s, tid, &plan.adapter_id);
     let template_cap_rev = crate::capabilities::session_capability_revision(s, "", &plan.adapter_id);
-    let warm = if tools_disabled || src_bound || ctf_bound || resumed || thread_cap_rev != template_cap_rev {
+    let warm = if tools_disabled || src_bound || ctf_bound || resumed || !request.extra_roots.is_empty() || thread_cap_rev != template_cap_rev {
         None
     } else {
         s.native.take_warm(&warm_key(s, plan, &cwd))
@@ -1050,6 +1113,7 @@ async fn ensure_session(
         translate::expire_pending(&mut v, EXPIRED_AT_REBUILD, false);
         if native_fork {v["native_fork"]["consumed"]=json!(true);}
         let side_supplement = native_fork && (v["side_chat_inherited"].as_array().is_some_and(|rows| rows.iter().any(|m| m["fork_supplement"] == true)) || chat::run_side::owned_by_run(&v["thread"]));
+        let gateway_attached = s.capability_gateway.token_digest(tid).is_some();
         v["native_session"] = json!({
             "agent_session_id": agent_session_id, "engine": session.engine,
             "adapter_id": session.adapter_id, "instance_id": session.instance_id,
@@ -1061,6 +1125,7 @@ async fn ensure_session(
             "lineage_id": lineage, "open": true, "resumed": resumed, "resume": established_resume,
             "provider_session_id":established_provider,
             "application_instructions":session.application_instructions,
+            "mcp_attached": gateway_attached,
             "handoff_pending": !resumed || side_supplement, "handoff_supplement_only": side_supplement, "binary_source": session.binary_source,
             "started_at": now(),"src_task_id":s.conversation_policy.binding(s,tid)?,
         });
@@ -1079,8 +1144,7 @@ async fn ensure_session(
         {
             s.capability_gateway.release(tid);
             s.agents.close(tid).await;
-            v["native_session"]["open"] = json!(false);
-            v["native_session"]["close_reason"] = json!("capability_grant_failed");
+            mark_session_closed(&mut v, "capability_grant_failed");
             chat::save(s,tid,&mut v).map_err(unavailable)?;
             let _ = ledger::ended(&s.store,tid,"capability_grant_failed");
             return Err(RuntimeError::new("capability.grant.issue_failed",error.1.0.to_string()));
@@ -1295,6 +1359,7 @@ pub async fn prewarm(s: &Arc<AppState>, runtime: &Value, cwd: PathBuf) -> Result
             fork: false,
             instructions,
             mcp_servers,
+            extra_roots: Vec::new(),
         })
         .await?;
     let replaced = s.native.warm.lock().unwrap().insert(key.clone(), Warm { pool_key: pool_key.clone(), session, events });
@@ -1380,8 +1445,7 @@ async fn reload_thread_capabilities_inner(s: &Arc<AppState>, tid: &str, revoke_a
         let _guard = s.chat.active.lock().await;
         if let Ok(mut v) = chat::load(s, tid) {
             if v["native_session"].is_object() {
-                v["native_session"]["open"] = json!(false);
-                v["native_session"]["close_reason"] = json!("capability_binding_changed");
+                mark_session_closed(&mut v, "capability_binding_changed");
             }
             let _ = chat::save(s, tid, &mut v);
         }
@@ -1560,7 +1624,9 @@ async fn deliver(s: &Arc<AppState>, tid: &str, turn: &str, plan: &TurnPlan) -> R
             .map_err(|e| RuntimeError::new("conversation.attachment_unavailable", e))?;
         let native_command=row["runtime_invocation"].is_object()&&row["runtime_invocation"]["operation"]==false;
         if native_command{user_text=row["runtime_invocation"]["arguments"].as_str().unwrap_or("").to_owned();}
-        let (mut attachments, mut delivery) = crate::attachment_delivery::prepare(&session.cwd,files,plan.image_input)
+        let effective_image_input = plan.image_input
+            && crate::agent_runtime::credentials::runtime_model_image_input(&s.store, &state_dir(s), &v["runtime"]) != Some(false);
+        let (mut attachments, mut delivery) = crate::attachment_delivery::prepare(&session.cwd, files, effective_image_input)
             .map_err(|e| RuntimeError::new("conversation.attachment_invalid", e))?;
         let mut text = user_text;
         if let Some(part) = &session.application_instructions {
@@ -1609,6 +1675,9 @@ async fn deliver(s: &Arc<AppState>, tid: &str, turn: &str, plan: &TurnPlan) -> R
                 handoff_meta = meta;
             }
             v["native_session"]["handoff_pending"] = json!(false);
+            if let Some(obj) = v["native_session"].as_object_mut() {
+                obj.remove("src_context_sha256");
+            }
         } else if chat::run_side::owned_by_run(&v["thread"]) {
             if let Some((block, meta)) = chat::run_side::incremental_delta(s, &mut v).map_err(
                 |(_, Json(err))| {
@@ -1620,6 +1689,14 @@ async fn deliver(s: &Arc<AppState>, tid: &str, turn: &str, plan: &TurnPlan) -> R
                     )
                 },
             )? {
+                text = format!("{block}\n\n{text}");
+                delivery.insert(0, meta);
+            }
+        }
+        if v["thread"]["mode"] == "src" {
+            if let Some((block, meta)) =
+                crate::runs::src_api::src_turn_context_delta(s, tid, &mut v["native_session"])
+            {
                 text = format!("{block}\n\n{text}");
                 delivery.insert(0, meta);
             }
@@ -1636,7 +1713,7 @@ async fn deliver(s: &Arc<AppState>, tid: &str, turn: &str, plan: &TurnPlan) -> R
             row["agent_session_id"] = session_id;
             row["native_lineage_id"] = lineage;
             row["session_resolution"] = json!(if handoff_meta.is_null() { resolution.label() } else { "structured_handoff" });
-            row["handoff"] = handoff_meta;
+            row["handoff"] = handoff_meta.clone();
             row["context_delivery"] = json!(
                 delivery
                     .iter()
@@ -1649,8 +1726,30 @@ async fn deliver(s: &Arc<AppState>, tid: &str, turn: &str, plan: &TurnPlan) -> R
                     })
                     .collect::<Vec<_>>()
             );
+            let ref_ctx = row["reference_context"].as_array().cloned().unwrap_or_default();
+            let ledger_parts: Vec<Value> = delivery
+                .iter()
+                .map(|part| {
+                    let mut entry = part.clone();
+                    if !handoff_meta.is_null()
+                        && entry.get("key") == handoff_meta.get("key")
+                        && entry.get("text") == handoff_meta.get("text")
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.remove("text");
+                        obj.insert("handoff_ref".into(), json!(true));
+                    } else if let Some(idx) = ref_ctx.iter().position(|r| {
+                        r.get("key") == entry.get("key") && r.get("text") == entry.get("text")
+                    }) && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.remove("text");
+                        obj.insert("reference_context_ref".into(), json!(idx));
+                    }
+                    entry
+                })
+                .collect();
             row["context_ledger"] = json!({"thread_id":tid,"turn_id":turn,"user_text":row["text"],
-                "delivery_status":"request_prepared","parts":delivery});
+                "delivery_status":"request_prepared","parts":ledger_parts});
         }
         chat::save(s, tid, &mut v).map_err(unavailable)?;
         Some((delivery_id, text, attachments))
@@ -1849,6 +1948,8 @@ fn requeue_steer(s: &AppState, tid: &str, v: &mut Value, request_id: &str, steer
     item["position"] = json!(0);
     item["status"] = json!("queued");
     item["updated_at"] = json!(now());
+    if !item["attachments"].is_array() { item["attachments"] = json!([]); }
+    if !item["capability_refs"].is_array() { item["capability_refs"] = json!([]); }
     v["queue"].as_array_mut().unwrap().insert(0, item.clone());
     if !v["native_steer_fallbacks"].is_object() { v["native_steer_fallbacks"] = json!({}); }
     v["native_steer_fallbacks"][request_id] = json!(queue_id);
@@ -1874,8 +1975,30 @@ fn finish_turn(
     let turn = v["thread"]["state"]["running_turn_id"].as_str()?.to_owned();
     requeue_unconsumed_steers(s, tid, v, &turn);
     if status == "failed" {
+        let prev_error = v["thread"]["state"]["last_error"].clone();
+        let prev_code = prev_error["code"].as_str().unwrap_or("");
+        let runtime_code: &'static str = match prev_code {
+            "provider.policy_refused" | "refusal" | "content_filter" | "policy_refused" | "ProviderRefusal" => "provider.policy_refused",
+            "runtime.provider_error" => "runtime.provider_error",
+            "permission_mode_switch" => "permission_mode_switch",
+            "runtime.tool_completion_missing" => "runtime.tool_completion_missing",
+            _ => "runtime.turn_failed",
+        };
         let message = error.unwrap_or_else(|| "Runtime 报告本轮失败".to_owned());
-        fail_running(s, tid, v, &turn, &RuntimeError::new("runtime.turn_failed", message));
+        fail_running(s, tid, v, &turn, &RuntimeError::new(runtime_code, message));
+        if runtime_code == "provider.policy_refused" {
+            let enrichment = json!({
+                "code": "provider.policy_refused",
+                "category": "provider_refusal",
+                "upstream_code": prev_code,
+                "retryable": false,
+                "message": v["thread"]["state"]["last_error"]["message"],
+            });
+            v["thread"]["state"]["last_error"] = enrichment.clone();
+            if let Some(row) = turn_mut(v, &turn) {
+                row["error"] = enrichment;
+            }
+        }
     } else {
         chat::finish_value(v, &json!(turn), status, None);
     }
@@ -1937,7 +2060,6 @@ fn event_boundary(event:&AgentEvent)->bool{
 /// Only a successful SQLite commit promotes the translator and releases effects.
 /// A failed batch stays owned by the pump; retrying it never replays a provider tool.
 struct CommittedNativeBatch {
-    document: Value,
     translator: Translator,
     controls: Vec<(String, Result<Value, RuntimeError>)>,
     commands: Vec<SessionCommand>,
@@ -1946,10 +2068,363 @@ struct CommittedNativeBatch {
     completed: bool,
     quota_check: Option<String>,
     computer_ended: Vec<String>,
+    ended_turns: Vec<String>,
+    ctf_binding: Option<Value>,
+    visuals: Option<(Vec<Value>, crate::plugins::VisualContext)>,
 }
 
-/// Extract the provider's returned bytes before the generic tool projection
-/// can turn the whole image into a tool title. The original event stays in the audit log.
+fn unwrap_origin_meta(mut event: &AgentEvent) -> (Option<&str>, Option<&str>, &AgentEvent) {
+    let mut turn = None;
+    let mut origin = None;
+    while let AgentEvent::Origin {
+        turn_id,
+        agent_id,
+        event: inner,
+    } = event
+    {
+        if turn.is_none() && !turn_id.is_empty() {
+            turn = Some(turn_id.as_str());
+        }
+        if origin.is_none() {
+            origin = agent_id.as_deref();
+        }
+        event = inner;
+    }
+    (turn, origin, event)
+}
+
+fn unwrap_origin_agent(event: &AgentEvent) -> (Option<&str>, &AgentEvent) {
+    let (_, origin, inner) = unwrap_origin_meta(event);
+    (origin, inner)
+}
+
+fn unwrap_origin_mut(mut event: &mut AgentEvent) -> &mut AgentEvent {
+    while let AgentEvent::Origin { event: inner, .. } = event {
+        event = inner;
+    }
+    event
+}
+
+fn is_coalescable_stream_event(event: &AgentEvent) -> bool {
+    match unwrap_origin_agent(event).1 {
+        AgentEvent::Delta { .. }
+        | AgentEvent::ItemUpdated(_)
+        | AgentEvent::TokenUsage(_)
+        | AgentEvent::UsageDetail { .. } => true,
+        AgentEvent::NativeAgentUpdate { patch } => !matches!(
+            patch["status"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "declined")
+        ),
+        _ => false,
+    }
+}
+
+fn collapsible_item_update_key(event: &AgentEvent) -> Option<(Option<String>, Option<String>, String)> {
+    let (turn, origin, inner) = unwrap_origin_meta(event);
+    let AgentEvent::ItemUpdated(item) = inner else {
+        return None;
+    };
+    if item.id.is_empty() {
+        return None;
+    }
+    let safe = match &item.content {
+        ItemContent::ToolCall { image_reads, status, .. } => {
+            image_reads.is_empty() && *status == agent::ItemStatus::InProgress
+        }
+        ItemContent::CommandExecution { status, .. } => *status == agent::ItemStatus::InProgress,
+        ItemContent::AssistantMessage { .. } | ItemContent::Reasoning { .. } => true,
+        _ => false,
+    };
+    safe.then(|| (turn.map(str::to_owned), origin.map(str::to_owned), item.id.clone()))
+}
+
+fn merge_token_usage(earlier: &agent::TokenUsage, later: &mut agent::TokenUsage) {
+    if later.turn_processed_tokens.is_none() {
+        later.turn_processed_tokens = earlier.turn_processed_tokens;
+    }
+    if later.input_tokens.is_none() {
+        later.input_tokens = earlier.input_tokens;
+    }
+    if later.cached_input_tokens.is_none() {
+        later.cached_input_tokens = earlier.cached_input_tokens;
+    }
+    if later.cache_write_tokens.is_none() {
+        later.cache_write_tokens = earlier.cache_write_tokens;
+    }
+    if later.reasoning_tokens.is_none() {
+        later.reasoning_tokens = earlier.reasoning_tokens;
+    }
+    if later.output_tokens.is_none() {
+        later.output_tokens = earlier.output_tokens;
+    }
+    if later.used_tokens.is_none() {
+        later.used_tokens = earlier.used_tokens;
+    }
+    if later.context_window.is_none() {
+        later.context_window = earlier.context_window;
+    }
+    if later.total_processed_tokens.is_none() {
+        later.total_processed_tokens = earlier.total_processed_tokens;
+    }
+    if later.cost_usd.is_none() {
+        later.cost_usd = earlier.cost_usd;
+    }
+    if later.duration_ms.is_none() {
+        later.duration_ms = earlier.duration_ms;
+    }
+}
+
+fn delta_key(event: &AgentEvent) -> Option<(Option<&str>, Option<&str>, &str, agent::DeltaKind)> {
+    let (turn, origin, inner) = unwrap_origin_meta(event);
+    match inner {
+        AgentEvent::Delta { item_id, kind, .. } => Some((turn, origin, item_id.as_str(), *kind)),
+        _ => None,
+    }
+}
+
+fn coalesce_commit_batch(batch: &[AgentEvent]) -> Vec<AgentEvent> {
+    let mut events: Vec<Option<AgentEvent>> = batch.iter().cloned().map(Some).collect();
+    let mut seen_items: HashMap<(Option<String>, Option<String>, String), usize> = HashMap::new();
+    let mut seen_agents: HashMap<(Option<String>, Option<String>, String), usize> = HashMap::new();
+    let mut seen_usage: HashMap<(Option<String>, Option<String>), usize> = HashMap::new();
+    let mut seen_usage_detail: HashMap<(Option<String>, Option<String>, String, String), usize> =
+        HashMap::new();
+
+    for idx in 0..events.len() {
+        if let Some(key) = events[idx].as_ref().and_then(collapsible_item_update_key) {
+            if let Some(prev) = seen_items.insert(key, idx) {
+                events[prev] = None;
+            }
+            continue;
+        }
+        let meta = events[idx].as_ref().map(|ev| {
+            let (turn, origin, inner) = unwrap_origin_meta(ev);
+            let turn = turn.map(str::to_owned);
+            let origin = origin.map(str::to_owned);
+            match inner {
+                AgentEvent::ItemCompleted(item) => (
+                    turn,
+                    origin,
+                    Some(item.id.clone()),
+                    None,
+                    None::<(String, String)>,
+                    4u8,
+                ),
+                AgentEvent::NativeAgentUpdate { patch } => (
+                    turn,
+                    origin,
+                    patch["agent_id"].as_str().map(str::to_owned),
+                    patch["status"].as_str().map(str::to_owned),
+                    None::<(String, String)>,
+                    0u8,
+                ),
+                AgentEvent::TokenUsage(_) => (turn, origin, None, None, None, 1u8),
+                AgentEvent::UsageDetail { scope, usage_id, .. } => (
+                    turn,
+                    origin,
+                    None,
+                    None,
+                    Some((scope.clone(), usage_id.clone())),
+                    2u8,
+                ),
+                _ => (turn, origin, None, None, None, 3u8),
+            }
+        });
+        let Some((turn, origin, agent_id, status, detail_key, tag)) = meta else {
+            continue;
+        };
+        match tag {
+            4 => {
+                if let Some(item_id) = agent_id {
+                    seen_items.remove(&(turn, origin, item_id));
+                }
+            }
+            0 => {
+                if let Some(agent_id) = agent_id {
+                    let key = (turn, origin, agent_id);
+                    if let Some(&prev_idx) = seen_agents.get(&key) {
+                        let prev_status = events[prev_idx].as_ref().and_then(|ev| {
+                            match unwrap_origin_meta(ev).2 {
+                                AgentEvent::NativeAgentUpdate { patch } => {
+                                    patch["status"].as_str().map(str::to_owned)
+                                }
+                                _ => None,
+                            }
+                        });
+                        if prev_status == status || status.is_none() {
+                            if let Some(prev_ev) = events[prev_idx].take()
+                                && let AgentEvent::NativeAgentUpdate { patch: prev_patch } =
+                                    unwrap_origin_meta(&prev_ev).2
+                                && let Some(prev_map) = prev_patch.as_object()
+                                && let Some(curr_ev) = events[idx].as_mut()
+                                && let AgentEvent::NativeAgentUpdate { patch: curr_patch } =
+                                    unwrap_origin_mut(curr_ev)
+                                && let Some(curr_map) = curr_patch.as_object()
+                            {
+                                let mut merged = prev_map.clone();
+                                for (k, v) in curr_map {
+                                    merged.insert(k.clone(), v.clone());
+                                }
+                                *curr_patch = Value::Object(merged);
+                            }
+                        }
+                    }
+                    seen_agents.insert(key, idx);
+                }
+            }
+            1 => {
+                let key = (turn, origin);
+                if let Some(prev_idx) = seen_usage.insert(key, idx)
+                    && let Some(prev_ev) = events[prev_idx].take()
+                    && let AgentEvent::TokenUsage(prev_usage) = unwrap_origin_meta(&prev_ev).2
+                    && let Some(curr_ev) = events[idx].as_mut()
+                    && let AgentEvent::TokenUsage(curr_usage) = unwrap_origin_mut(curr_ev)
+                {
+                    merge_token_usage(prev_usage, curr_usage);
+                }
+            }
+            2 => {
+                if let Some((scope, usage_id)) = detail_key {
+                    let key = (turn, origin, scope, usage_id);
+                    if let Some(prev_idx) = seen_usage_detail.insert(key, idx) {
+                        events[prev_idx] = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<AgentEvent> = Vec::with_capacity(events.len());
+    for ev in events.into_iter().flatten() {
+        let can_merge = out.last().is_some_and(|prev| {
+            matches!((delta_key(prev), delta_key(&ev)), (Some(a), Some(b)) if a == b)
+        });
+        if can_merge {
+            let chunk = match unwrap_origin_meta(&ev).2 {
+                AgentEvent::Delta { text, .. } => text.as_str(),
+                _ => "",
+            };
+            if let Some(prev) = out.last_mut()
+                && let AgentEvent::Delta { text, .. } = unwrap_origin_mut(prev)
+            {
+                text.push_str(chunk);
+            }
+        } else {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+struct CompactionJob {
+    state: Arc<AppState>,
+    tid: String,
+    turn_id: String,
+    run_after: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct CompactionQueue {
+    tx: tokio::sync::mpsc::Sender<CompactionJob>,
+    pending: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+}
+
+const COMPACTION_QUEUE_CAPACITY: usize = 256;
+
+fn spawn_compaction_queue() -> CompactionQueue {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<CompactionJob>(COMPACTION_QUEUE_CAPACITY);
+    let pending = Arc::new(Mutex::new(std::collections::HashSet::<(String, String)>::new()));
+    let worker_pending = pending.clone();
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            let now = tokio::time::Instant::now();
+            if job.run_after > now {
+                tokio::time::sleep_until(job.run_after).await;
+            }
+            worker_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(job.tid.clone(), job.turn_id.clone()));
+            let still_running = job
+                .state
+                .store
+                .read_committed("conversation_threads", &job.tid)
+                .ok()
+                .flatten()
+                .and_then(|doc| {
+                    doc["thread"]["state"]["running_turn_id"]
+                        .as_str()
+                        .map(|running| running == job.turn_id)
+                })
+                .unwrap_or(false);
+            if still_running {
+                continue;
+            }
+            let state = job.state;
+            let tid = job.tid;
+            let turn_id = job.turn_id;
+            let _ = tokio::task::spawn_blocking(move || {
+                state.store.compact_turn_events(&tid, &turn_id)
+            })
+            .await;
+        }
+    });
+    CompactionQueue { tx, pending }
+}
+
+fn compaction_queue() -> CompactionQueue {
+    static QUEUE: std::sync::OnceLock<Mutex<Option<CompactionQueue>>> = std::sync::OnceLock::new();
+    let slot = QUEUE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|q| q.tx.is_closed()) {
+        *guard = Some(spawn_compaction_queue());
+    }
+    guard.as_ref().unwrap().clone()
+}
+
+pub(crate) fn spawn_turn_compaction(s: Arc<AppState>, tid: String, turn_id: String) {
+    if tid.is_empty() || turn_id.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let key = (tid.clone(), turn_id.clone());
+    let mut job = CompactionJob {
+        state: s,
+        tid,
+        turn_id,
+        run_after: tokio::time::Instant::now() + Duration::from_secs(3),
+    };
+    for attempt in 0..2 {
+        let queue = compaction_queue();
+        {
+            let mut pending = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.insert(key.clone()) {
+                return;
+            }
+        }
+        match queue.tx.try_send(job) {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) if attempt == 0 => {
+                queue
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                job = returned;
+            }
+            Err(err) => {
+                queue
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                tracing::warn!(%err, "Turn compaction queue unavailable; deferring compaction");
+                return;
+            }
+        }
+    }
+}
+
 fn project_image_generation(
     s: &AppState, doc: &Value, event: &mut AgentEvent,
 ) -> Result<Option<Value>, Failure> {
@@ -2011,7 +2486,9 @@ fn commit_native_batch(
 ) -> Result<Option<CommittedNativeBatch>, Failure> {
     let agent_session_id = translator.identity().agent_session_id.clone();
     s.store.document_scope(|| {
-        let Some(_) = s.store.get(chat::COLLECTION, tid).map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.event_commit_failed", &error.to_string()))? else { return Ok(None) };
+        if !s.store.conversation_exists(tid).map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.event_commit_failed", &error.to_string()))? {
+            return Ok(None);
+        }
         let mut v = chat::load(s, tid)?;
         if v["native_session"]["agent_session_id"] != translator.identity().agent_session_id.as_str() { return Ok(None) }
         let mut translator = translator.clone();
@@ -2022,7 +2499,8 @@ fn commit_native_batch(
         let mut completed = false;
         let mut quota_check = None;
         let mut computer_ended = Vec::new();
-            for mut event in batch.iter().cloned() {
+        let mut ended_turns = Vec::new();
+            for mut event in coalesce_commit_batch(batch) {
                 if let Err(error)=s.conversation_policy.observe(&s,&tid,&mut v,&session,&event){
                     tracing::error!(code=error.code,message=%error.message,"SRC native policy event failed");
                     let mut current=&event;while let AgentEvent::Origin{event,..}=current{current=event;}
@@ -2038,7 +2516,7 @@ fn commit_native_batch(
                     }
                 }
                 let files = crate::tool_resources::native(&mut event);
-                let saved = files.save(s)
+                let saved = files.save(s, &v)
                     .map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.tool_file_store_failed", &error))?;
                 let owner_turn = v["thread"]["state"]["running_turn_id"].clone();
                 if let Some(item) = crate::tool_resources::native_item(&mut event)
@@ -2052,8 +2530,8 @@ fn commit_native_batch(
                     chat::emit(s, tid, &mut v, "core.runtime.warning", warning);
                 }
                 let crate::tool_resources::SavedFiles { mut resources, artifacts, .. } = saved;
-                let canonical = serde_json::to_value(&event).map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.event_serialize_failed", &error.to_string()))?;
                 let mut generated = project_image_generation(s, &v, &mut event)?;
+                let canonical = serde_json::to_value(&event).map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.event_serialize_failed", &error.to_string()))?;
                 if let Some(meta) = &generated {
                     resources.as_array_mut().unwrap().push(json!({
                         "kind":"artifact","artifact_id":meta["artifact_id"],"name":meta["name"],"media_type":meta["media_type"]
@@ -2111,6 +2589,7 @@ fn commit_native_batch(
                         if v["thread"]["state"]["running_turn_id"] != turn_id.as_str() { continue; }
                         if let Some(turn) = v["thread"]["state"]["running_turn_id"].as_str() {
                             computer_ended.push(turn.to_owned());
+                            ended_turns.push(turn.to_owned());
                         }
                         completed = status == "completed";
                         if status == "failed" && session.engine == "codex" {
@@ -2125,8 +2604,7 @@ fn commit_native_batch(
                         settled.push((checkpoint_id, result));
                     }
                     Outcome::SessionClosed { reason, resume_available } => {
-                        v["native_session"]["open"] = json!(false);
-                        v["native_session"]["close_reason"] = json!(reason.clone().unwrap_or_else(|| "session_closed".into()));
+                        mark_session_closed(&mut v, reason.as_deref().unwrap_or("session_closed"));
                         v["native_session"]["resume_available"] = json!(resume_available);
                         if let Some(turn) = v["thread"]["state"]["running_turn_id"].as_str().map(str::to_owned)
                             && v["turns"].as_array().into_iter().flatten().any(|row| row["turn_id"] == turn.as_str() && row["agent_session_id"] == agent_session_id.as_str())
@@ -2134,6 +2612,7 @@ fn commit_native_batch(
                             let message = reason.unwrap_or_else(|| "Runtime 会话已关闭".into());
                             requeue_unconsumed_steers(&s, &tid, &mut v, &turn);
                             fail_running(&s, &tid, &mut v, &turn, &RuntimeError::new("runtime.session_closed", message));
+                            ended_turns.push(turn.clone());
                             computer_ended.push(turn);
                         }
                     }
@@ -2149,10 +2628,17 @@ fn commit_native_batch(
             control_receipts::stage(s,tid,request,result).map_err(|message|code(StatusCode::INTERNAL_SERVER_ERROR,"runtime.control_commit_failed",&message))?;
         }
         chat::save(s, tid, &mut v)?;
-        Ok(Some(CommittedNativeBatch { document: v, translator, controls,
+        let ctf_binding = v["ctf_binding"].is_object().then(|| v["ctf_binding"].clone());
+        let visuals = completed.then(|| (chat::current_messages(&v), crate::plugins::visual_context(s, tid, &v)));
+        Ok(Some(CommittedNativeBatch { translator, controls,
             commands: effects.commands, next, rewinds: settled, completed,
-            quota_check, computer_ended }))
+            quota_check, computer_ended, ended_turns, ctf_binding, visuals }))
     }).map_err(|error| code(StatusCode::INTERNAL_SERVER_ERROR, "runtime.event_commit_failed", &error.to_string()))?
+}
+
+fn transient_commit_error(error: &Failure) -> bool {
+    let msg = error.1 .0["error"]["message"].as_str().unwrap_or("");
+    msg.contains("database is locked") || msg.contains("database is busy") || msg.contains("SQLITE_BUSY")
 }
 
 async fn pump(
@@ -2162,13 +2648,23 @@ async fn pump(
     let agent_session_id = translator.identity().agent_session_id.clone();
     let mut reported: Option<(Option<String>, Option<Value>)> = None;
     let mut startup_events = std::collections::VecDeque::from(startup_events);
-    loop {
+    let mut cmd_delivery: Option<tokio::task::JoinHandle<()>> = None;
+    'pump: loop {
         let first = match startup_events.pop_front() { Some(event) => event,
             None => match events.recv().await { Ok(event) => event, Err(_) => break } };
         let mut batch = vec![first];
+        let coalesce_deadline = is_coalescable_stream_event(&batch[0])
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(60));
         while batch.len() < EVENT_BATCH && !batch.last().is_some_and(event_boundary) {
             match startup_events.pop_front().map(Ok).unwrap_or_else(|| events.try_recv()) {
-                Ok(event) => batch.push(event), Err(_) => break,
+                Ok(event) => batch.push(event),
+                Err(_) => match coalesce_deadline {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, events.recv()).await {
+                        Ok(Ok(event)) => batch.push(event),
+                        _ => break,
+                    },
+                    None => break,
+                },
             }
         }
         let mut attempts = 0u64;
@@ -2183,6 +2679,12 @@ async fn pump(
                 Ok(None) => return,
                 Err(error) => {
                     attempts += 1;
+                    let transient = transient_commit_error(&error);
+                    if (!transient && attempts >= 12) || attempts >= 60 {
+                        tracing::error!(thread_id=%tid, attempts, ?error,
+                            "Native event batch aborted after repeated commit failures");
+                        break 'pump;
+                    }
                     tracing::error!(thread_id=%tid, attempts, ?error,
                         "Native event batch remains pending; no effects were released");
                     tokio::time::sleep(Duration::from_millis(100 * attempts.min(50))).await;
@@ -2192,38 +2694,54 @@ async fn pump(
         translator = committed.translator;
         for event in &batch {
             session.observe(event);
-            if committed.document["ctf_binding"].is_object() {
-                s.conversation_run_bridge.observe(&s, &tid, &committed.document["ctf_binding"], event);
+            if let Some(ctf_binding) = &committed.ctf_binding {
+                s.conversation_run_bridge.observe(&s, &tid, ctf_binding, event);
             }
         }
         for (request, result) in committed.controls {
             control_receipts::settle(&s, &tid, &request, result).await;
         }
         for turn in committed.computer_ended { s.computer.finish_turn(&tid, &turn).await; }
-        if committed.completed {
+        for ended_turn in committed.ended_turns {
+            spawn_turn_compaction(s.clone(), tid.clone(), ended_turn);
+        }
+        if committed.completed
+            && let Some((messages, visual_ctx)) = committed.visuals
+        {
             crate::runs::src_api::sync_src_session_files_after_turn(&s, &tid, &session.cwd);
-            publish_visuals(&s, &tid, chat::current_messages(&committed.document),
-                crate::plugins::visual_context(&s, &tid, &committed.document)).await;
+            publish_visuals(&s, &tid, messages, visual_ctx).await;
         }
         if let Some(turn) = committed.quota_check {
             tokio::spawn(crate::quota_resume::hold_from_limits(s.clone(), tid.clone(), turn, session.credential_id.clone()));
         }
-        for mut command in committed.commands {
-            if let SessionCommand::RespondApproval { request_id, decision } = &command {
-                if let Err(error) = s.conversation_policy.prepare_delivery(&s, &tid, request_id, decision) {
-                    tracing::warn!(%error, "SRC automatic native delivery rejected");
-                    command = SessionCommand::RespondApproval { request_id: request_id.clone(), decision: agent::ApprovalDecision::Cancel };
+        if !committed.commands.is_empty() {
+            let prev = cmd_delivery.take();
+            let s = s.clone();
+            let tid = tid.clone();
+            let session = session.clone();
+            let commands = committed.commands;
+            cmd_delivery = Some(tokio::spawn(async move {
+                if let Some(prev) = prev {
+                    let _ = prev.await;
                 }
-            }
-            let approval = match &command { SessionCommand::RespondApproval { request_id, .. } => Some(request_id.clone()), _ => None };
-            if let Err(error) = session.send(command).await {
-                if let Some(request) = approval {
-                    if let Err(failure) = s.conversation_policy.delivery_failed(&s, &tid, &request) {
-                        tracing::warn!(code=failure.code, "SRC automatic delivery receipt could not settle");
+                for mut command in commands {
+                    if let SessionCommand::RespondApproval { request_id, decision } = &command {
+                        if let Err(error) = s.conversation_policy.prepare_delivery(&s, &tid, request_id, decision) {
+                            tracing::warn!(%error, "SRC automatic native delivery rejected");
+                            command = SessionCommand::RespondApproval { request_id: request_id.clone(), decision: agent::ApprovalDecision::Cancel };
+                        }
+                    }
+                    let approval = match &command { SessionCommand::RespondApproval { request_id, .. } => Some(request_id.clone()), _ => None };
+                    if let Err(error) = session.send(command).await {
+                        if let Some(request) = approval {
+                            if let Err(failure) = s.conversation_policy.delivery_failed(&s, &tid, &request) {
+                                tracing::warn!(code=failure.code, "SRC automatic delivery receipt could not settle");
+                            }
+                        }
+                        tracing::warn!(%error, "Could not deliver an automatic approval");
                     }
                 }
-                tracing::warn!(%error, "Could not deliver an automatic approval");
-            }
+            }));
         }
         for (checkpoint, result) in committed.rewinds {
             let mut waiters = s.native.rewinds.lock().unwrap();
@@ -2273,14 +2791,13 @@ async fn closed(s: &Arc<AppState>, tid: &str, session: &Arc<Session>, agent_sess
     let reason = session.close_reason().unwrap_or_else(|| "session_closed".into());
     let _ = ledger::ended(&s.store, tid, &reason);
     s.capability_gateway.release(tid);
-    s.native.rewinds.lock().unwrap().remove(tid);
+    s.native.prune_closed_thread(tid);
     let _guard = s.chat.active.lock().await;
     let Ok(mut v) = chat::load(s, tid) else { return };
     if v["native_session"]["agent_session_id"] != agent_session_id || v["native_session"]["open"] != true {
         return;
     }
-    v["native_session"]["open"] = json!(false);
-    v["native_session"]["close_reason"] = json!(reason);
+    mark_session_closed(&mut v, &reason);
     translate::expire_pending(&mut v, "Runtime 会话已关闭，待审请求已过期", false);
     chat::emit(s, tid, &mut v, "core.session.closed", json!({"reason":reason,"agent_session_id":agent_session_id}));
     let mut ended_turn = None;
@@ -2310,6 +2827,11 @@ pub fn close(s: &Arc<AppState>, tid: &str, reason: &'static str) -> Post {
             let _ = ledger::ended(&s.store, &tid, reason);
         }
         s.capability_gateway.release(&tid);
+        if matches!(reason, "thread_deleted" | "thread_archived") {
+            remove_thread_state(&s, &tid);
+        } else {
+            s.native.prune_closed_thread(&tid);
+        }
     })
 }
 
@@ -2386,8 +2908,7 @@ pub async fn interrupt(s: &Arc<AppState>, tid: &str, v: &mut Value, payload: &Va
             }
             chat::finish_value(&mut v, &json!(turn), "interrupted", Some("Runtime 未确认中断；本轮已在本地结束"));
             v["native_rebuild"] = json!({"reason":"interrupt_unconfirmed","turn_id":turn});
-            v["native_session"]["open"] = json!(false);
-            v["native_session"]["close_reason"] = json!("interrupt_unconfirmed");
+            mark_session_closed(&mut v, "interrupt_unconfirmed");
             translate::expire_pending(&mut v, "回合已结束，待审请求已过期", true);
             if chat::queue_len(&v) > 0 {
                 chat::pause_queue(&mut v, "turn_interrupted");
@@ -2395,7 +2916,10 @@ pub async fn interrupt(s: &Arc<AppState>, tid: &str, v: &mut Value, payload: &Va
             chat::emit(&s, &tid, &mut v, "core.turn.interrupted", json!({"turn_id":turn,"status":"interrupted","phase":"runtime_unconfirmed"}));
             let saved = chat::save(&s, &tid, &mut v).is_ok();
             drop(_guard);
-            if saved { s.computer.finish_turn(&tid, &turn).await; }
+            if saved {
+                s.computer.finish_turn(&tid, &turn).await;
+                spawn_turn_compaction(s.clone(), tid.clone(), turn.clone());
+            }
             let _ = s.agents.close(&tid).await;
         })),
     ))
@@ -2453,7 +2977,9 @@ pub async fn steer(
         return Err(code(StatusCode::BAD_REQUEST, "conversation.turn.text_required", "引导消息不能为空"));
     }
     let reference_context = json!(references.parts());
-    let (attachments, delivery) = crate::attachment_delivery::prepare(&session.cwd, files, plan.image_input)
+    let effective_image_input = plan.image_input
+        && crate::agent_runtime::credentials::runtime_model_image_input(&s.store, &state_dir(s), &v["runtime"]) != Some(false);
+    let (attachments, delivery) = crate::attachment_delivery::prepare(&session.cwd, files, effective_image_input)
         .map_err(|error| code(StatusCode::BAD_REQUEST, "conversation.attachment_invalid", &error))?;
     session.validate_steer_attachments(&attachments).map_err(|error| failure(&error))?;
     let mut wire_text = text.clone();
@@ -2623,7 +3149,14 @@ pub async fn control_rewind(
         (checkpoint, target, rx)
     };
     let result = match session.send(SessionCommand::Rewind { checkpoint_id: checkpoint, mode }).await {
-        Ok(()) => rx.await.unwrap_or_else(|_| Err(agent::RewindFailure::new(agent::RewindFailureReason::ProcessGone, Some("The provider closed before confirming rewind.".into())))),
+        Ok(()) => match tokio::time::timeout(REWIND_CONFIRM, rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err(agent::RewindFailure::new(agent::RewindFailureReason::ProcessGone, Some("The provider closed before confirming rewind.".into()))),
+            Err(_) => {
+                s.native.rewinds.lock().unwrap().remove(&id);
+                Err(agent::RewindFailure::new(agent::RewindFailureReason::Other, Some("Timed out waiting for provider rewind confirmation.".into())))
+            }
+        },
         Err(error) => { s.native.rewinds.lock().unwrap().remove(&id); Err(agent::RewindFailure::new(agent::RewindFailureReason::Other, Some(error.to_string()))) },
     };
     let _guard = s.chat.active.lock().await;
@@ -2666,14 +3199,22 @@ pub async fn stop_background_task(s: &Arc<AppState>, tid: &str, body: &Value, ke
         if agent["cancel_supported"] != true {
             return Err(code(StatusCode::CONFLICT, "runtime.native_cancel_unsupported", "The provider has not exposed cancellation for this native agent"));
         }
-    } else if !matches!(session.engine.as_str(), "claude" | "codex")
+    } else if session.adapter_id != "droid.rpc" && !matches!(session.engine.as_str(), "claude" | "codex")
         && !(task_id.is_none() && v["thread"]["state"]["agents"]["agents"].as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["cancel_supported"] == true)))
     {
         return Err(code(StatusCode::CONFLICT, "runtime.background_stop_unsupported", "The provider has not exposed cancellation for this background work"));
     }
-    session.send(SessionCommand::StopBackgroundTask { task_id: task_id.clone() })
-        .await.map_err(|error| failure(&error))?;
+    if session.adapter_id == "droid.rpc" && task_id.is_none() {
+        let tasks = v["native_session"]["background_task_list"].as_array().into_iter().flatten();
+        for id in tasks.filter_map(|task| task["id"].as_str()) {
+            session.send(SessionCommand::StopBackgroundTask { task_id: Some(id.to_owned()) })
+                .await.map_err(|error| failure(&error))?;
+        }
+    } else {
+        session.send(SessionCommand::StopBackgroundTask { task_id: task_id.clone() })
+            .await.map_err(|error| failure(&error))?;
+    }
     if let Some(id) = task_id.as_deref()
         && let Some(agent) = v["thread"]["state"]["agents"]["agents"].as_array_mut()
             .and_then(|rows| rows.iter_mut().find(|row| row["agent_id"] == id))
@@ -2978,6 +3519,110 @@ mod tests {
         assert_eq!(v["native_session"]["open"], false);
         assert_eq!(v["thread"]["state"]["pending_approvals"]["a"]["status"], "expired");
         assert!(recover("new", &mut v).is_none());
+    }
+
+    #[test]
+    fn coalesce_commit_batch_merges_agent_updates_deltas_and_usage() {
+        let origin_delta = |agent: Option<&str>, item_id: &str, text: &str| AgentEvent::Origin {
+            turn_id: "t1".into(),
+            agent_id: agent.map(str::to_owned),
+            event: Box::new(AgentEvent::Delta {
+                item_id: item_id.into(),
+                kind: agent::DeltaKind::AssistantText,
+                text: text.into(),
+            }),
+        };
+        let agent_patch = |patch: Value| AgentEvent::Origin {
+            turn_id: "t1".into(),
+            agent_id: None,
+            event: Box::new(AgentEvent::NativeAgentUpdate { patch }),
+        };
+        let batch = vec![
+            agent_patch(json!({"agent_id": "c1", "title": "Worker", "status": "running"})),
+            agent_patch(json!({"agent_id": "c1", "status": "running", "activity": "step 1"})),
+            agent_patch(json!({"agent_id": "c1", "activity": "step 2"})),
+            agent_patch(json!({"agent_id": "c1", "status": "completed", "result": "done"})),
+            origin_delta(None, "m1", "Hel"),
+            origin_delta(None, "m1", "lo "),
+            origin_delta(None, "m1", "world"),
+            origin_delta(Some("c1"), "m1", "child"),
+            AgentEvent::TokenUsage(agent::TokenUsage {
+                input_tokens: Some(100),
+                used_tokens: Some(500),
+                ..Default::default()
+            }),
+            AgentEvent::TokenUsage(agent::TokenUsage {
+                used_tokens: Some(700),
+                context_window: Some(100_000),
+                ..Default::default()
+            }),
+            AgentEvent::UsageDetail {
+                scope: "context_window".into(),
+                usage_id: String::new(),
+                usage: json!({"zones": [1]}),
+            },
+            AgentEvent::UsageDetail {
+                scope: "context_window".into(),
+                usage_id: String::new(),
+                usage: json!({"zones": [2]}),
+            },
+        ];
+        let coalesced = coalesce_commit_batch(&batch);
+        assert_eq!(coalesced.len(), 6, "got {coalesced:?}");
+        match unwrap_origin_meta(&coalesced[0]).2 {
+            AgentEvent::NativeAgentUpdate { patch } => {
+                assert_eq!(patch["title"], "Worker");
+                assert_eq!(patch["status"], "running");
+                assert_eq!(patch["activity"], "step 2");
+            }
+            other => panic!("unexpected event[0]: {other:?}"),
+        }
+        match unwrap_origin_meta(&coalesced[1]).2 {
+            AgentEvent::NativeAgentUpdate { patch } => {
+                assert_eq!(patch["status"], "completed");
+                assert_eq!(patch["result"], "done");
+            }
+            other => panic!("unexpected event[1]: {other:?}"),
+        }
+        match unwrap_origin_meta(&coalesced[2]).2 {
+            AgentEvent::Delta { text, .. } => assert_eq!(text, "Hello world"),
+            other => panic!("unexpected event[2]: {other:?}"),
+        }
+        match unwrap_origin_meta(&coalesced[3]).2 {
+            AgentEvent::Delta { text, .. } => assert_eq!(text, "child"),
+            other => panic!("unexpected event[3]: {other:?}"),
+        }
+        match &coalesced[4] {
+            AgentEvent::TokenUsage(u) => {
+                assert_eq!(u.input_tokens, Some(100));
+                assert_eq!(u.used_tokens, Some(700));
+                assert_eq!(u.context_window, Some(100_000));
+            }
+            other => panic!("unexpected event[4]: {other:?}"),
+        }
+        match &coalesced[5] {
+            AgentEvent::UsageDetail { usage, .. } => assert_eq!(usage["zones"], json!([2])),
+            other => panic!("unexpected event[5]: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_queue_respawns_after_tokio_runtime_shutdown() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first_tx = rt1.block_on(async { compaction_queue().tx });
+        assert!(!first_tx.is_closed());
+        drop(rt1);
+        assert!(first_tx.is_closed());
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let second_tx = rt2.block_on(async { compaction_queue().tx });
+        assert!(!second_tx.is_closed());
     }
 }
 

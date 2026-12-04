@@ -19,6 +19,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/threads/search", get(search))
         .route("/api/threads/{id}/turns/{turn}/process", get(process))
         .route("/api/threads/{id}/turns/{turn}/context", get(context))
+        .route("/api/threads/{id}/turns/{turn}/messages", get(turn_messages))
 }
 
 fn fail(status: StatusCode, code: &str, message: &str) -> Error {
@@ -252,7 +253,14 @@ pub(crate) async fn search(State(s): State<Arc<AppState>>, Query(p): Query<Param
         .is_some_and(|v| v == "true" || v == "1");
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
-    for doc in s.store.list("conversation_threads").map_err(database)? {
+    let candidate_ids = s
+        .store
+        .conversation_thread_ids_matching_text(&needle)
+        .map_err(database)?;
+    for tid in candidate_ids {
+        let Some(doc) = s.store.get("conversation_threads", &tid).map_err(database)? else {
+            continue;
+        };
         let thread = &doc["thread"];
         if !include_src && thread["mode"] == "src" {
             continue;
@@ -417,6 +425,39 @@ async fn process(
     ))
 }
 
+async fn turn_messages(
+    State(s): State<Arc<AppState>>,
+    Path((tid, turn_id)): Path<(String, String)>,
+) -> Api {
+    let (doc, turn) = thread_turn(&s, &tid, &turn_id)?;
+    let status = if turn["status"] == "superseded" {
+        turn["original_status"].clone()
+    } else {
+        turn["status"].clone()
+    };
+    let mut assistant: Vec<Value> = crate::chat_core::fold_messages(rows(&doc, "messages"))
+        .into_iter()
+        .filter(|row| row["turn_id"] == turn_id && row["role"] == "assistant")
+        .collect();
+    assistant.sort_by_key(|row| row["stream_seq"].as_i64().unwrap_or(0));
+    let assistant: Vec<Value> = assistant
+        .iter()
+        .map(|row| select(row, &["message_id", "turn_id", "text", "phase", "stream_seq", "created_at"]))
+        .collect();
+    let mut user = select(&turn, &["text", "attachments", "capability_refs", "created_at"]);
+    scrub(&mut user);
+    Ok(Json(json!({
+        "thread_id": tid,
+        "turn_id": turn_id,
+        "kind": turn["kind"],
+        "status": status,
+        "superseded": turn["status"] == "superseded",
+        "retry_of_turn_id": turn["retry_of_turn_id"],
+        "user": user,
+        "assistant": assistant,
+    })))
+}
+
 fn digest(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))[..24].to_owned()
 }
@@ -455,9 +496,29 @@ async fn context(
         .unwrap_or_else(|| rows(&turn, "context_delivery"));
     let parts: Vec<Value> = part_source
         .iter()
-        .map(|part| {
+        .map(|raw_part| {
+            let mut hydrated;
+            let src = if raw_part["handoff_ref"] == true {
+                hydrated = raw_part.clone();
+                if let Some(text) = turn["handoff"].get("text")
+                    && let Some(obj) = hydrated.as_object_mut()
+                {
+                    obj.insert("text".into(), text.clone());
+                }
+                &hydrated
+            } else if let Some(idx) = raw_part["reference_context_ref"].as_u64() {
+                hydrated = raw_part.clone();
+                if let Some(text) = turn["reference_context"].get(idx as usize).and_then(|r| r.get("text"))
+                    && let Some(obj) = hydrated.as_object_mut()
+                {
+                    obj.insert("text".into(), text.clone());
+                }
+                &hydrated
+            } else {
+                raw_part
+            };
             let mut part = select(
-                part,
+                src,
                 &[
                     "key",
                     "kind",

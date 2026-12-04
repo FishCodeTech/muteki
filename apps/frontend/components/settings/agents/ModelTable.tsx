@@ -145,7 +145,7 @@ export function ModelTable({
             aria-label={isDefault ? `${row.model.id} 是新对话默认模型` : `将 ${row.model.id} 设为新对话默认模型`}
             onClick={() => onSetDefault(row.credentialId, row.model.id)}
             className={cn("grid size-7 shrink-0 place-items-center rounded-lg outline-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]", isDefault ? "text-cx-warning" : "text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg")}>
-            <Icon name="star" size={15} filled={isDefault} />
+            <Icon name="star" size={16} filled={isDefault} />
           </button> : null}
           <div className="flex min-w-0 flex-1 basis-48 flex-wrap items-center gap-x-2 gap-y-1">
             <code className="truncate text-cx-xs text-cx-fg" title={row.model.label !== row.model.id ? row.model.label : undefined}>{row.model.id}</code>
@@ -164,7 +164,7 @@ export function ModelTable({
           </div>
           {showPrice ? <button type="button" aria-expanded={editing} aria-label={`${row.model.id} 价格：${view.text}`} onClick={() => onExpandPrice(editing ? "" : key)}
             className={cn("inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1 text-cx-xs outline-none transition-colors hover:bg-cx-hover focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]", TONE_CLASS[view.tone], editing && "bg-cx-hover")}>
-            {view.tone === "warn" ? <Icon name="alert" size={13} className="shrink-0" /> : null}
+            {view.tone === "warn" ? <Icon name="alert" size={14} className="shrink-0" /> : null}
             <span className="cx-tabular truncate">{view.text}</span>
             {view.source ? <span className="shrink-0 rounded bg-cx-hover px-1 text-cx-2xs text-cx-fg-3">{view.source}</span> : null}
             <Icon name="pencil" size={12} className={cn("shrink-0 transition-opacity", editing ? "opacity-50" : "opacity-0 group-hover/model:opacity-50 group-focus-within/model:opacity-50")} />
@@ -178,7 +178,7 @@ export function ModelTable({
   const foldButton = (props: { expanded: boolean; controls: string; onClick: () => void; children: ReactNode }) => (
     <button type="button" aria-expanded={props.expanded} aria-controls={props.controls} onClick={props.onClick}
       className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-cx-xs text-cx-fg-3 outline-none transition-colors hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--cx-focus)]">
-      <Icon name="chevronDown" size={13} className={cn("shrink-0 transition-transform", !props.expanded && "-rotate-90")} />
+      <Icon name="chevronDown" size={14} className={cn("shrink-0 transition-transform", !props.expanded && "-rotate-90")} />
       {props.children}
     </button>
   );
@@ -227,7 +227,7 @@ export function ModelTable({
               className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-cx-border-subtle bg-cx-bg-subtle px-3 py-2.5 last:border-b-0">
               <button type="button" aria-expanded={open} aria-controls={bodyId} disabled={filtering} onClick={() => toggleGroup(group)}
                 className="flex min-w-0 flex-1 basis-56 items-center gap-2 rounded-lg px-1 py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] disabled:cursor-default">
-                <Icon name="chevronDown" size={15} className={cn("shrink-0 text-cx-fg-3 transition-transform", !open && "-rotate-90")} />
+                <Icon name="chevronDown" size={16} className={cn("shrink-0 text-cx-fg-3 transition-transform", !open && "-rotate-90")} />
                 <span className="min-w-0">
                   <span className="flex items-center gap-1.5 text-cx-sm font-medium text-cx-fg">
                     <span className="truncate">{group.name}</span>

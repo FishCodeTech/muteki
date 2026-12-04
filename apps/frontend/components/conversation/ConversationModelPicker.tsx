@@ -31,6 +31,7 @@ import {
   Badge,
   Button,
   Callout,
+  Collapse,
   EmptyState,
   Popover,
   Kbd,
@@ -294,7 +295,7 @@ function ModelVariantSettings({ model, credential, hideComposerParameters, en, f
           onClick={onToggleFavorite}
           className="grid size-6 shrink-0 place-items-center rounded text-cx-fg-3 hover:bg-cx-hover focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
         >
-          <Icon name="star" size={13} className={favorite ? "fill-current text-cx-warning" : undefined} />
+          <Icon name="star" size={14} className={favorite ? "fill-current text-cx-warning" : undefined} />
         </button>
       </div>
       <div className="flex flex-col gap-2">
@@ -771,7 +772,7 @@ function StandardModelPicker({
         {boundCredential ? <span className="text-cx-fg-4">/</span> : null}
         <span className={cn("min-w-0 truncate font-medium", !boundModel && "text-cx-fg-3")}>{triggerText}</span>
       </span>
-      <Icon name="chevronsUpDown" size={13} className="shrink-0 text-cx-fg-4" />
+      <Icon name="chevronsUpDown" size={14} className="shrink-0 text-cx-fg-4" />
     </button>
   ) : (
     <button
@@ -820,7 +821,7 @@ function StandardModelPicker({
           <div role="presentation" className="flex items-center gap-1.5 px-2.5 pb-1 pt-3 text-cx-2xs font-medium text-cx-fg-4">
             <span>未验证</span>
             <Tooltip content={UNVERIFIED_DETAIL}>
-              <span className="inline-flex cursor-help"><Icon name="info" size={11} /></span>
+              <span className="inline-flex cursor-help"><Icon name="info" size={12} /></span>
             </Tooltip>
             <span className="cx-tabular ml-auto">{visibleRows.length - firstUnverifiedIndex}</span>
           </div>
@@ -897,7 +898,7 @@ function StandardModelPicker({
               favorited ? "text-cx-warning" : "text-cx-fg-4/70 hover:text-cx-fg-2",
             )}
           >
-            <Icon name="star" size={13} filled={favorited} />
+            <Icon name="star" size={14} filled={favorited} />
           </button>
           <Icon name="check" size={14} className={cn("shrink-0 text-cx-accent", narrowStacked && "mt-1", selected ? "opacity-100" : "opacity-0")} />
         </div>
@@ -949,7 +950,7 @@ function StandardModelPicker({
       >
         {railTab(
           FAVORITES_TAB,
-          <Icon name="star" size={15} filled={favoriteRows.length > 0} className={favoriteRows.length ? "text-cx-warning" : undefined} />,
+          <Icon name="star" size={16} filled={favoriteRows.length > 0} className={favoriteRows.length ? "text-cx-warning" : undefined} />,
           `收藏 · ${favoriteRows.length} 个模型`,
           `查看收藏模型，共 ${favoriteRows.length} 个`,
         )}
@@ -990,7 +991,7 @@ function StandardModelPicker({
           aria-label={hasUnconfiguredEngines ? "添加或管理 Agent" : "管理 Agent"}
           className="grid size-8 shrink-0 place-items-center rounded-lg text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"
         >
-          <Icon name={hasUnconfiguredEngines ? "plus" : "gear"} size={15} />
+          <Icon name={hasUnconfiguredEngines ? "plus" : "gear"} size={16} />
         </ConversationRouteLink>
       </Tooltip>
     </div>
@@ -1066,7 +1067,7 @@ function StandardModelPicker({
             >
               <StatusDot tone={credentialTone(credential)} className="shrink-0" />
               <span className="truncate">{credential.label}</span>
-              {holdsSelection ? <Icon name="check" size={11} className="shrink-0 text-cx-accent" /> : null}
+              {holdsSelection ? <Icon name="check" size={12} className="shrink-0 text-cx-accent" /> : null}
             </button>
           </Tooltip>
         );
@@ -1099,28 +1100,32 @@ function StandardModelPicker({
     <>
       {rail}
       {searchRow}
-      {endpoints}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {favoriteStatus}
       </div>
-      <div
-        ref={modelListScrollRef}
-        id={listId}
-        role="listbox"
-        data-narrow-stacked={narrowStacked || undefined}
-        aria-label={searching ? "搜索结果" : favoritesMode ? "收藏模型" : activeCredential ? `${engineLabel(activeCredential.engine)} · ${activeCredential.label} 的模型` : "可用模型"}
-        aria-keyshortcuts="Alt+S"
-        className="cx-scroll h-[248px] min-h-32 overflow-y-auto overflow-x-hidden p-1.5"
-      >
-        {visibleRows.length ? visibleRows.map(renderRow) : (
-          <EmptyState
-            compact
-            icon={favoritesMode && !searching ? "star" : "search"}
-            title={emptyTitle}
-            description={favoritesMode && !searching ? "在模型行上点星标或按 Alt+S 收藏常用组合。" : undefined}
-            action={favoritesMode || searching ? undefined : <SettingsLink onNavigate={() => setOpen(false)} />}
-          />
-        )}
+      <div className="flex h-[288px] min-h-[168px] flex-col">
+        <Collapse open={Boolean(endpoints)} stableGeometry enterDuration={0.2} exitDuration={0.16} className="shrink-0">
+          {endpoints}
+        </Collapse>
+        <div
+          ref={modelListScrollRef}
+          id={listId}
+          role="listbox"
+          data-narrow-stacked={narrowStacked || undefined}
+          aria-label={searching ? "搜索结果" : favoritesMode ? "收藏模型" : activeCredential ? `${engineLabel(activeCredential.engine)} · ${activeCredential.label} 的模型` : "可用模型"}
+          aria-keyshortcuts="Alt+S"
+          className="cx-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5"
+        >
+          {visibleRows.length ? visibleRows.map(renderRow) : (
+            <EmptyState
+              compact
+              icon={favoritesMode && !searching ? "star" : "search"}
+              title={emptyTitle}
+              description={favoritesMode && !searching ? "在模型行上点星标或按 Alt+S 收藏常用组合。" : undefined}
+              action={favoritesMode || searching ? undefined : <SettingsLink onNavigate={() => setOpen(false)} />}
+            />
+          )}
+        </div>
       </div>
     </>
   );
@@ -1220,7 +1225,7 @@ function StandardModelPicker({
           >
             <span className="shrink-0 font-medium text-cx-fg-2">Runtime</span>
             <span className={cn("ml-auto min-w-0 truncate", runtimeNeedsAttention ? "text-cx-warning" : "text-cx-fg-3")}>{runtimeValue}</span>
-            {runtimeDisabled ? null : <Icon name="chevronRight" size={13} className="shrink-0 text-cx-fg-4" />}
+            {runtimeDisabled ? null : <Icon name="chevronRight" size={14} className="shrink-0 text-cx-fg-4" />}
           </button>
         )}
         options={runtimeCandidates.map((runtime) => ({

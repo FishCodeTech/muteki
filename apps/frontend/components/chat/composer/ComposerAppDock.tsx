@@ -56,7 +56,7 @@ export function ComposerAppDock({ onPick, onClose }: ComposerAppDockProps) {
       }}
     >
       <div className="flex items-center gap-1.5 pl-1 text-cx-xs text-cx-fg-3">
-        <Icon name="mousePointer" size={13} className="shrink-0 text-cx-fg-4" />
+        <Icon name="mousePointer" size={14} className="shrink-0 text-cx-fg-4" />
         <span className="min-w-0 flex-1 truncate">拖到输入框或点击，指定电脑操控的目标应用</span>
         <IconButton
           icon="refresh"
@@ -125,7 +125,6 @@ function DockApp({ app, onPick }: { app: MacAppItem; onPick: (item: ComposerCapa
       )}
     >
       {app.icon ? (
-        // eslint-disable-next-line @next/next/no-img-element -- data URL rendered by the service host
         <img src={app.icon} alt="" width={36} height={36} draggable={false} className="size-9" />
       ) : (
         <span className="flex size-9 items-center justify-center rounded-lg bg-cx-active text-cx-base font-semibold text-cx-fg-2">

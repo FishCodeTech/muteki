@@ -134,7 +134,7 @@ function HitlCard({
         aria-label={kindLabel}
         title={req.promptZh && req.promptZh !== req.prompt ? req.prompt : undefined}
       >
-        <span className="rv-notice-ico" aria-hidden="true"><Icon name="help" size={13} /></span>
+        <span className="rv-notice-ico" aria-hidden="true"><Icon name="help" size={14} /></span>
         <span className="rv-notice-main">
           <span className="rv-notice-head">
             <b>{kindLabel}</b>
@@ -157,7 +157,7 @@ function HitlCard({
     >
       <div className="hitl-head">
         <span className="hitl-ico" aria-hidden="true">
-          <Icon name={answerRecorded && deliveryPhase === "pending" ? "clock" : "alert"} size={15} />
+          <Icon name={answerRecorded && deliveryPhase === "pending" ? "clock" : "alert"} size={16} />
         </span>
         <span className="hitl-title">{kindLabel}</span>
         {answerRecorded ? (
@@ -170,7 +170,7 @@ function HitlCard({
         <span className="hitl-meta-chips">
           {req.worker && (
             <span className="hitl-meta-chip">
-              <Icon name="cpu" size={11} />
+              <Icon name="cpu" size={12} />
               <span>{req.worker}</span>
             </span>
           )}
@@ -295,7 +295,7 @@ function RecoveringRow({
         </Badge>
         {req.worker && (
           <span className="hitl-meta-chip">
-            <Icon name="cpu" size={11} />
+            <Icon name="cpu" size={12} />
             <span>{req.worker}</span>
           </span>
         )}
@@ -484,7 +484,7 @@ export function HitlDock({
             data-testid="hitl-history-toggle"
             onClick={() => setHistoryOpen((open) => !open)}
           >
-            <Icon name="history" size={13} />
+            <Icon name="history" size={14} />
             <span className="hitl-history-label">{t("hitl.section.history", { n: partition.historyCount })}</span>
             <span className="hitl-history-action">
               {historyOpen ? t("hitl.action.collapse") : t("hitl.action.expand")}
@@ -504,7 +504,7 @@ export function HitlDock({
                       <Badge tone={badge.tone} variant="soft">{t(badge.key)}</Badge>
                       {entry.worker && (
                         <span className="hitl-meta-chip">
-                          <Icon name="cpu" size={11} />
+                          <Icon name="cpu" size={12} />
                           <span>{entry.worker}</span>
                         </span>
                       )}
@@ -550,7 +550,7 @@ export function HitlDock({
           >
             <Icon
               name={partition.recoveringNeedsAttentionCount > 0 ? "alert" : "clock"}
-              size={13}
+              size={14}
               className="hitl-section-ico"
             />
             <span className="hitl-section-title">
@@ -605,7 +605,7 @@ export function HitlDock({
             aria-expanded={pendingOpen}
             onClick={() => setPendingOpen((open) => !open)}
           >
-            <Icon name="alert" size={13} className="hitl-section-ico" />
+            <Icon name="alert" size={14} className="hitl-section-ico" />
             <span className="hitl-section-title">{t("hitl.section.pending", { n: partition.pendingCount })}</span>
             <span className="hitl-section-action">
               {pendingOpen ? t("hitl.action.collapse") : t("hitl.action.expand")}
@@ -685,7 +685,7 @@ export function HitlDock({
                               <Badge tone="warning" variant="outline">{t(item.needKind ? `hitl.kind.${item.needKind}` : "hitl.title")}</Badge>
                               {item.worker && (
                                 <span className="hitl-meta-chip">
-                                  <Icon name="cpu" size={11} />
+                                  <Icon name="cpu" size={12} />
                                   <span>{item.worker}</span>
                                 </span>
                               )}

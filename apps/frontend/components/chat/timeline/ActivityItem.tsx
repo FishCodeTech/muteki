@@ -38,7 +38,7 @@ export function ActivityItem({
       >
         {running ? <Spinner size={13} /> : icon === "dot" ? (
           <span className={cn("size-1.5 rounded-full bg-current", tone === "running" && "cx-pulse-dot")} />
-        ) : <Icon name={icon} size={15} />}
+        ) : <Icon name={icon} size={16} />}
       </span>
       <div className="min-w-0">{children}</div>
     </div>

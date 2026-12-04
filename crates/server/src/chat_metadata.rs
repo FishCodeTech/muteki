@@ -4,24 +4,32 @@ use crate::{AppState,chat,native_chat};
 use axum::{Json,extract::{Path,State}};
 use serde_json::{Value,json};
 use std::{collections::HashMap,sync::{Arc,Mutex}};
+const JOB_QUEUE_CAPACITY: usize = 256;
+
 enum Job { Generate(String,String,u64),Cancel(String) }
-pub struct Service {sender:tokio::sync::mpsc::UnboundedSender<Job>,receiver:Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Job>>>}
+pub struct Service {sender:tokio::sync::mpsc::Sender<Job>,receiver:Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>}
 impl Default for Service {
-    fn default()->Self {let(sender,receiver)=tokio::sync::mpsc::unbounded_channel();Self{sender,receiver:Mutex::new(Some(receiver))}}
+    fn default()->Self {let(sender,receiver)=tokio::sync::mpsc::channel(JOB_QUEUE_CAPACITY);Self{sender,receiver:Mutex::new(Some(receiver))}}
+}
+
+fn enqueue_job(sender: &tokio::sync::mpsc::Sender<Job>, job: Job) {
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = sender.try_send(job) {
+        tracing::debug!("Dropped chat metadata job because queue reached capacity");
+    }
 }
 
 pub(crate) fn observe(state:&AppState,thread_id:&str,doc:&mut Value,event:&str,payload:&Value) {
-    if doc["thread"]["mode"]!="conversation"{return;}
+    if !matches!(doc["thread"]["mode"].as_str(),Some("conversation"|"src")){return;}
     if event=="core.thread.renamed" {
         doc["thread"]["metadata_revision"]=json!(doc["thread"]["metadata_revision"].as_u64().unwrap_or(0)+1);
-        let _=state.metadata.sender.send(Job::Cancel(thread_id.into()));return;
+        enqueue_job(&state.metadata.sender, Job::Cancel(thread_id.into()));return;
     }
     let turn=payload["turn_id"].as_str().unwrap_or("");
     if matches!(event,"core.turn.failed"|"core.turn.interrupted"|"core.turn.retried"|"core.turn.edit_resent") {
         if doc["thread"]["metadata_turn_id"]==turn || payload["superseded_turn_ids"].as_array().into_iter().flatten()
             .any(|id|id==&doc["thread"]["metadata_turn_id"]) || doc["thread"]["metadata_turn_id"]==payload["retry_of_turn_id"] {
             doc["thread"]["metadata_revision"]=json!(doc["thread"]["metadata_revision"].as_u64().unwrap_or(0)+1);
-            let _=state.metadata.sender.send(Job::Cancel(thread_id.into()));
+            enqueue_job(&state.metadata.sender, Job::Cancel(thread_id.into()));
         }
         return;
     }
@@ -32,7 +40,7 @@ pub(crate) fn observe(state:&AppState,thread_id:&str,doc:&mut Value,event:&str,p
     if first.is_none_or(|row|row["turn_id"]!=turn){return;}
     let revision=doc["thread"]["metadata_revision"].as_u64().unwrap_or(0)+1;
     doc["thread"]["metadata_revision"]=json!(revision);doc["thread"]["metadata_turn_id"]=json!(turn);
-    let _=state.metadata.sender.send(Job::Generate(thread_id.into(),turn.into(),revision));
+    enqueue_job(&state.metadata.sender, Job::Generate(thread_id.into(),turn.into(),revision));
 }
 fn eligible(doc:&Value,turn_id:&str,revision:u64)->bool {
     doc["thread"]["title_source"]=="fallback" && doc["thread"]["metadata_turn_id"]==turn_id
@@ -160,7 +168,7 @@ async fn regenerate(State(state):State<Arc<AppState>>,Path(thread_id):Path<Strin
     let (runtime,request,turn_id,revision)={
         let _guard=state.chat.active.lock().await;
         let doc=chat::load(&state,&thread_id)?;
-        if doc["thread"]["mode"]!="conversation"{return Err(chat::fail_code(StatusCode::CONFLICT,"conversation.title.unsupported_thread","只有对话线程可以重新生成标题。"));}
+        if !matches!(doc["thread"]["mode"].as_str(),Some("conversation"|"src")){return Err(chat::fail_code(StatusCode::CONFLICT,"conversation.title.unsupported_thread","只有对话或 SRC 研究线程可以重新生成标题。"));}
         let first=doc["turns"].as_array().into_iter().flatten().find(|row|row["status"]!="superseded" && !row["operation"].is_string()
             && !row["runtime_invocation"].is_object() && (row["text"].as_str().is_some_and(|text|!text.trim().is_empty())
                 || row["attachments"].as_array().is_some_and(|files|!files.is_empty())))

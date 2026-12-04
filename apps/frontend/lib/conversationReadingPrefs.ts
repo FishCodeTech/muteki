@@ -18,9 +18,9 @@ export const DEFAULT_CONVERSATION_READING_PREFS: ConversationReadingPrefs = {
 };
 
 const FONT_SCALE_PX: Record<ConversationFontScale, string> = {
-  sm: "14px",
-  md: "15px",
-  lg: "17px",
+  sm: "13px",
+  md: "14px",
+  lg: "16px",
 };
 
 const CONTENT_WIDTH_PX: Record<ConversationContentWidth, { chat: string; composer: string }> = {

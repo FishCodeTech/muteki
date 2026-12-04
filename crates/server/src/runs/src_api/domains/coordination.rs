@@ -685,11 +685,16 @@ pub(super) fn status(s: &AppState, id: &str) -> Api<Value> {
         .ok()
         .map(|r| r["payload"].clone())
         .unwrap_or_else(|| json!({}));
-    let thread_doc = t["binding"]["thread_id"]
-        .as_str()
-        .or_else(|| t["thread_id"].as_str())
-        .filter(|v| !v.is_empty())
-        .and_then(|tid| chat::load(s, tid).ok());
+    let has_wakeups = !wakeups.is_empty();
+    let thread_doc = if has_wakeups {
+        t["binding"]["thread_id"]
+            .as_str()
+            .or_else(|| t["thread_id"].as_str())
+            .filter(|v| !v.is_empty())
+            .and_then(|tid| chat::load(s, tid).ok())
+    } else {
+        None
+    };
     let (tokens_used, unreported_usage_turns) =
         coordination_usage(s, thread_doc.as_ref(), &wakeups);
     let max_tokens = pol["max_coordination_tokens"].as_u64().unwrap_or(0);
@@ -749,6 +754,93 @@ pub(super) fn status(s: &AppState, id: &str) -> Api<Value> {
     }))
 }
 
+fn redacted_proxy_summary(s: &AppState, id: &str) -> String {
+    let Ok(st) = super::proxy_bridge::status(s, id) else {
+        return "不可用".to_owned();
+    };
+    let ca_sha = st["ca_fingerprint_sha256"].as_str().unwrap_or("");
+    let short_sha = &ca_sha[..ca_sha.len().min(12)];
+    if st["listening"] == true {
+        let host = st["host"].as_str().unwrap_or("127.0.0.1");
+        let port = st["port"].as_u64().unwrap_or(0);
+        let captured = st["in_scope_count"].as_u64().unwrap_or(0);
+        format!("运行中 · http://{host}:{port} (in_scope={captured}, ca={short_sha})")
+    } else if short_sha.is_empty() {
+        "未启动".to_owned()
+    } else {
+        format!("未启动 (ca={short_sha})")
+    }
+}
+
+fn active_identities_summary(s: &AppState, id: &str) -> Vec<String> {
+    let Ok(list) = super::identity::list_contexts(s, id) else {
+        return Vec::new();
+    };
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(12)
+        .filter_map(|item| {
+            let ctx = item["context_id"].as_str().filter(|v| !v.is_empty())?;
+            let role = item["role"].as_str().unwrap_or("-");
+            let status = item["effective_status"]
+                .as_str()
+                .or_else(|| item["status"].as_str())
+                .unwrap_or("unverified");
+            let cookies = item["cookie_count"].as_u64().unwrap_or(0);
+            let hdrs = item["header_names"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            Some(format!(
+                "- {ctx} (role={role}, status={status}, cookies={cookies}, headers=[{hdrs}])"
+            ))
+        })
+        .collect()
+}
+
+fn task_graph_snapshot_lines(s: &AppState, id: &str) -> Vec<String> {
+    let g = super::task_graph::summary_for_snapshot(s, id);
+    let facts_n = g["fact_count"].as_u64().unwrap_or(0);
+    let dead_n = g["dead_end_count"].as_u64().unwrap_or(0);
+    let hyp_n = g["hypothesis_count"].as_u64().unwrap_or(0);
+    let dir_n = g["directive_count"].as_u64().unwrap_or(0);
+    let obs_n = g["observation_count"].as_u64().unwrap_or(0);
+    let mut out = vec![format!(
+        "Task 共享研究图：facts={facts_n}, dead_ends={dead_n}, hypotheses={hyp_n}, directives={dir_n}, passive_observations={obs_n}"
+    )];
+    for f in g["facts"].as_array().into_iter().flatten().rev().take(8) {
+        let seq = f["seq"].as_i64().unwrap_or(0);
+        let text = f["fact"].as_str().or_else(|| f["text"].as_str()).unwrap_or("");
+        if !text.is_empty() {
+            out.push(format!("  - [Fact #{seq}] {text}"));
+        }
+    }
+    for d in g["dead_ends"].as_array().into_iter().flatten().rev().take(6) {
+        let scope = d["tested_scope"].as_str().unwrap_or("");
+        let reason = d["reason"].as_str().unwrap_or("");
+        if !reason.is_empty() {
+            out.push(format!("  - [DeadEnd {scope}] {reason}"));
+        }
+    }
+    out
+}
+
+fn write_file_if_changed(path: &std::path::Path, content: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return;
+    }
+    let _ = std::fs::write(path, content);
+}
+
 pub(crate) fn src_thread_instructions(s: &AppState, tid: &str) -> String {
     match super::super::resolve_authorized_src_caller(s, tid) {
         Ok(Some(caller)) => match caller.delegation.as_ref() {
@@ -764,6 +856,63 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
         return String::new();
     };
     let goal = t["input"]["goal"].as_str().unwrap_or("");
+    let effective_tid = if thread_id.is_empty() {
+        t["binding"]["thread_id"].as_str().unwrap_or("")
+    } else {
+        thread_id
+    };
+    format!(
+        "## Muteki SRC 首席研究协调官（AI-Native Coordinator）契约\n\
+         当前研究项目 Task ID：`{id}`（主协调线程：`{effective_tid}`）\n\
+         研究目标：{}\n\
+         动态上下文说明：授权范围、执行代理地址、身份上下文、Task 共享研究图（Facts/DeadEnds/Hypotheses/Directives）、子线程、后台 Run、待办及项目记忆会在状态变化时通过 `[SRC 动态状态快照]` 无损送达；长期笔记同步落在当前目录 `preferences.md` / `notes.md`。\n\n\
+         ### 核心原则\n\
+         1. **纯协调定位**：禁止在主线程亲自调浏览器/HTTP/Bash 探测，也禁止传 `wait=true` 阻塞等待。遇到具体目标探测、JS 逆向、越权对比或浏览器操作时，用 `muteki_src_todo_save` + `muteki_start_thread(subagent=true, wait=false, delegation_profile=\"scoped_execution\", todo_id=..., message=...)` 并发派发子线程；纯只读审阅用 `delegation_profile=\"readonly_analysis\"`。\n\
+         2. **按攻击面自由拉起手术刀式 Pentest 深挖**：对需要连续 FGS 自主推演与多角色验证的高价值子域、认证入口、状态机或漏洞链路，直接调用 `muteki_pentest_deep_dive`（可传入 `focus_targets`、`exclude_paths`、`identity_contexts`、`seed_exchange_ids`、`seed_fact_seqs`、`budget`；引擎会自动准备执行代理并导入 Task 共享图）。运行中用 `muteki_src_run_intervene` 实时转向（`steer` + `focus_targets`/`exclude_paths`）、暂停或止损。\n\
+         3. **自然语言授权自动解析与最小边界**：用户给出目标、通配符或排除规则时，立即调用 `muteki_renew_src_authorization`。严禁自己编造超出 Task 授权策略的“自限红线”；遇 `provider.policy_refused` 直接改派支持安全研究的安全模型/Provider 继续推进，绝不降级成静态清单敷衍。\n\
+         4. **连续研究图与真实环境证据纪律**：`muteki_src_graph_commit` 与 `muteki_finding_claim_create(status=\"observed\")` 严格要求关联真实捕获工件（`artifact_refs` 或 `exchange_ids`），系统拒绝模型口头自证（`subagent_report`/`muteki_report_result`）；未独立复现禁止晋升 `GREEN`。\n\
+         5. **连续消息四路增量路由**：新独立需求并发新开 `scoped_execution` 子线程；同线追问通过 `muteki_send_message(mode=\"steer\")` 或 `muteki_src_run_intervene` 注入原 owner；改口取消只 `cancel` 受影响线；偏好备注落 `muteki_src_project_memory_save`。\n\
+         6. **工作台联动与收尾**：子线程结束后整合实锤 `exchange_id`/`asset_id`/`finding_id`，及时 `control_thread(op=\"settle\")`；需要展示发现/报告时调用 `muteki_src_report_draft_save` + `muteki_src_workbench_focus`。\n\n\
+         ### 常用能力速查（`muteki-platform` / `muteki-collab`）\n\
+         - **Pentest 深挖与图记忆**：`muteki_pentest_deep_dive`、`muteki_src_run_intervene`、`muteki_src_graph_commit`、`muteki_src_graph_query`\n\
+         - **渐进式披露 10 子域**（`muteki_platform_discover`）：`src-auth` / `src-assets` / `src-findings` / `src-reports` / `src-traffic` / `src-connectors` / `src-monitors` / `src-identity` / `src-research` / `src-workbench`\n\
+         - **编排调度**（`muteki-collab`）：`muteki_start_thread` / `muteki_send_message` / `muteki_control_thread` / `muteki_list_providers` / `muteki_get_settings`",
+        if goal.is_empty() { "（按用户对话确定）" } else { goal },
+    )
+}
+
+pub(crate) fn delegated_worker_instructions(
+    s: &AppState,
+    id: &str,
+    child_tid: &str,
+    delegation: &Value,
+) -> String {
+    if task(s, id).is_err() {
+        return String::new();
+    }
+    let profile = delegation["profile"].as_str().unwrap_or("readonly_analysis");
+    let todo_id = delegation["todo_id"].as_str().unwrap_or("");
+    format!(
+        "## Muteki SRC 委派执行子线程（Scoped Worker）契约\n\
+         当前 Task ID：`{id}` · 子线程 ID：`{child_tid}` · 委派档案：`{profile}` · 绑定待办：`{}`\n\
+         动态状态说明：授权目标范围、本地执行代理状态、可用身份上下文及 Task 共享研究图会在状态变化时通过 `[SRC 动态状态快照]` 送达。\n\n\
+         ### 执行规范\n\
+         1. 只聚焦完成父协调官委派的有界子任务，严禁嵌套派生子线程或越过 Task 授权边界。\n\
+         2. 若档案为 `scoped_execution`，优先使用 AI-Native 攻防原语：\n\
+            - 单步实时 HTTP 探测：`muteki_http_send`（自动注入身份 Jar 与请求签名器，持久化流量与被动观察）\n\
+            - 多身份越权对比：`muteki_identity_diff`（传入 URL 或 `exchange_id` 与多个 `contexts`，自动对比状态码/长度/JSON 字段差异）\n\
+            - 动态签名器与凭据：`muteki_mutator_save`、`muteki_identity_session_import`（支持 `cookie_string` / Chrome JSON 数组 / `url`）\n\
+            - 外部脚本/curl/Python 探测：`scoped_execution` 进程已注入 `$MUTEKI_SRC_PROXY_URL` 与 `$MUTEKI_SRC_PROXY_CA`（通过 `--proxy $MUTEKI_SRC_PROXY_URL --cacert $MUTEKI_SRC_PROXY_CA` 走透明代理；可附带 `X-Muteki-Identity`、`X-Muteki-Mutator`、`X-Muteki-Strict-Scope: 1`）\n\
+            - 浏览器抓包：`chat_browser_logs(kind=\"network\", include_bodies=true)` 会自动入库范围内流量并收割会话至 `browser_live`\n\
+         3. 将确认事实（必带 `exchange_ids` 或 `artifact_refs`）、假设与已排除死胡同及时沉淀到 `muteki_src_graph_commit` 与 `muteki_finding_claim_create`，结束前调用 `muteki_report_result` 汇报真实证据 ID 与结论。",
+        if todo_id.is_empty() { "（未指定）" } else { todo_id },
+    )
+}
+
+fn build_dynamic_src_context_snapshot(s: &AppState, tid: &str) -> Option<String> {
+    let caller = super::super::resolve_authorized_src_caller(s, tid).ok().flatten()?;
+    let id = caller.task_id.as_str();
+    let t = task(s, id).ok()?;
     let targets = policy(s, id)
         .ok()
         .and_then(|p| p["authorized_targets"].as_array().cloned())
@@ -771,6 +920,34 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
         .into_iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect::<Vec<_>>();
+    let memory = super::workbench_records::project_memory_get(s, id)
+        .unwrap_or_else(|_| json!({"preferences": "", "notes": "", "revision": 0}));
+    let pref = memory["preferences"].as_str().unwrap_or("").trim().to_owned();
+    let proxy_line = format!("本地执行代理：{}", redacted_proxy_summary(s, id));
+    let identity_lines = active_identities_summary(s, id);
+    let graph_lines = task_graph_snapshot_lines(s, id);
+
+    if caller.delegation.is_some() {
+        let mut lines = vec!["[SRC 动态状态快照]".to_owned()];
+        lines.push(format!(
+            "已授权目标范围：{}",
+            if targets.is_empty() {
+                "（无主动目标授权）".to_owned()
+            } else {
+                targets.join(", ")
+            }
+        ));
+        lines.push(proxy_line);
+        if !identity_lines.is_empty() {
+            lines.push(format!("已登记身份上下文：\n{}", identity_lines.join("\n")));
+        }
+        lines.extend(graph_lines);
+        if !pref.is_empty() {
+            lines.push(format!("项目偏好：{pref}"));
+        }
+        return Some(lines.join("\n"));
+    }
+
     let runs: Vec<String> = records(s, id, "run_binding")
         .unwrap_or_default()
         .into_iter()
@@ -778,6 +955,23 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
         .filter_map(|r| {
             let rid = r["payload"]["run_id"].as_str()?;
             let target = r["payload"]["target_url"].as_str().unwrap_or("");
+            let iv_focus: Vec<String> = rec(s, id, "run_intervention", rid)
+                .ok()
+                .and_then(|iv| iv["payload"]["focus_targets"].as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let focus_vals: Vec<String> = if !iv_focus.is_empty() {
+                iv_focus
+            } else {
+                r["payload"]["focus_targets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            };
             let state = s
                 .store
                 .get("runs", rid)
@@ -785,13 +979,17 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
                 .flatten()
                 .and_then(|run| run["status"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_owned());
-            Some(format!("{rid} ({state} · {target})"))
+            if focus_vals.is_empty() {
+                Some(format!("{rid} ({state} · {target})"))
+            } else {
+                Some(format!("{rid} ({state} · {target} · focus=[{}])", focus_vals.join(", ")))
+            }
         })
         .collect();
-    let effective_tid = if thread_id.is_empty() {
+    let effective_tid = if tid.is_empty() {
         t["binding"]["thread_id"].as_str().unwrap_or("")
     } else {
-        thread_id
+        tid
     };
     let subagents: Vec<String> = if effective_tid.is_empty() {
         Vec::new()
@@ -816,7 +1014,7 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .unwrap_or("readonly_analysis");
-                Some(format!("{sid} [status={status} · delivery={delivery} · {profile} · todo={todo}]: {title}"))
+                Some(format!("- {sid} [status={status} · delivery={delivery} · {profile} · todo={todo}]: {title}"))
             })
             .collect()
     };
@@ -827,109 +1025,85 @@ pub(crate) fn chief_researcher_instructions(s: &AppState, id: &str, thread_id: &
         .take(12)
         .filter_map(|r| {
             let p = &r["payload"];
-            let tid = p["todo_id"].as_str()?;
+            let todo_id = p["todo_id"].as_str()?;
             let title = p["title"].as_str().unwrap_or("");
             let status = p["status"].as_str().unwrap_or("open");
             let exec = p["executor"]["id"]
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .unwrap_or("unassigned");
-            Some(format!("{tid} ({status} · owner={exec}): {title}"))
+            Some(format!("- {todo_id} ({status} · owner={exec}): {title}"))
         })
         .collect();
-    let memory = super::workbench_records::project_memory_get(s, id)
-        .unwrap_or_else(|_| json!({"preferences": "", "notes": ""}));
-    let pref = memory["preferences"].as_str().unwrap_or("").trim();
-    let notes = memory["notes"].as_str().unwrap_or("").trim();
-    format!(
-        "## Muteki SRC 首席研究协调官（Pure Auto-Planning Coordinator）契约\n\
-         当前研究项目 Task ID：`{id}`（主协调线程：`{effective_tid}`）\n\
-         研究目标：{}\n\
-         当前已授权目标范围：{}\n\
-         活跃或近期委派子线程（Subthreads）：\n{}\n\
-         已关联后台 Run：{}\n\
-         当前未完结待办（Todos）：\n{}\n\
-         项目级长期偏好（preferences）：\n{}\n\
-         项目级长期笔记（notes）：\n{}\n\n\
-         ### 铁律 1：纯协调官定位（主线程严禁亲自下场执行或阻塞等待）\n\
-         - 你是 SRC 主会话协调官。**禁止**在主线程自己跑 Bash/`curl`/Python/`web_fetch` 去探测目标 URL，也**禁止**传 `wait=true` 阻塞等待子线程或 Run。\n\
-         - 主线程只做四件事：**自动解析范围与增量判别 → 维护待办与项目偏好/笔记 → 并行派发/精准转向或止损子线程/Run → 几秒内简明回复用户**。\n\
-         - **自然语言范围自动解析与更新**：当用户在消息中给出目标域名、URL、通配符、排除路径（`excluded_targets`/`exclusions`）或授权备注时，立即提取并在本轮直接调用 `muteki_renew_src_authorization`（传入 `targets`、`excluded_targets`、`notes`、`raw_policy_text` 等；`base_policy_version` 与 `idempotency_key` 均可省略；可按需配合 `muteki_save_src_research_authorization` 与 `muteki_preview_src_policy`），**不要让用户再去填写范围表单**。\n\
-         - 哪怕用户只是随手发一句需求、没提“开子代理”，只要涉及具体目标探测、JS 逆向、浏览器操作、外部 MCP 插件调用或越权/竞态验证，**你必须自动调用 `muteki_src_todo_save` + `muteki_start_thread(subagent=true, wait=false, delegation_profile=\"scoped_execution\", todo_id=..., message=...)` 派发并行子线程执行**（`scoped_execution` 子代理自动拥有 `muteki-browser`、`muteki-computer`、`muteki-packages` MCP 插件及 `muteki_exchange_race_probe`、`muteki_research_graphql_grpc_ingest`、`muteki_identity_session_import` 等主动探测能力）；仅做代码/档案静态分析则派发 `delegation_profile=\"readonly_analysis\"`；若适合重型全站扫描则调用 `muteki_ensure_src_run` + `muteki_start_src_run`。`delegation_profile` 控制子线程工具权限边界，与当前 SRC 编排花名册中的 `role`（决定模型、推理深度与守则）正交，可按需在 `muteki_start_thread` 中同时传入。\n\n\
-         ### 铁律 2：连续消息四路增量路由（每一轮只做增量，绝不推倒重来）\n\
-         用户连续轰炸发来的多条消息会在同一回合内合并送达。请逐句拆解每条新意图，并按以下四类自动并行消化：\n\
-         1. **独立新任务** → 先调 `muteki_src_todo_save` 记待办拿 `todo_id`，立刻为每个独立任务分别调用一次 `muteki_start_thread`（必须设 `subagent=true`、`wait=false`、`delegation_profile=\"scoped_execution\"` 或只读分析设 `\"readonly_analysis\"`、`todo_id` 绑定对应待办、`request_id` 唯一），与已在跑的 worker **并行**推进；有 N 条独立线就立刻并发开 N 个子线程。\n\
-         2. **对同一条线的补充 / 追问 / 细化** → 对照上方 `Subthreads` / `Run` / `Todos` 清单（或调用 `muteki_get_subagents`）定位原 owner，调用 `muteki_send_message(thread_ids=[<owner_thread_id>], request_id=..., text=..., mode=\"steer\")`（若该线已是后台 Run 则调用 `muteki_src_run_intervene(run_id=..., action=\"steer\", note=...)`）将补充要求塞给原 owner，**绝不另起炉灶重复建 worker**。\n\
-         3. **改口 / 否定 / 冲突** → 只对受影响那条线的 owner 调用 `muteki_control_thread(changes=[{{\"thread_id\": <owner_thread_id>, \"op\": \"cancel\"}}])`（或 `\"interrupt\"` 后改派；后台 Run 用 `muteki_src_run_intervene(action=\"stop\")`），**其余无关路线照常继续，绝不全部推倒重来**。\n\
-         4. **无实质任务变化的确认 / 偏好 / 备注** → 安静调用 `muteki_src_project_memory_save`（或在 Repo-less 当前目录编辑 `preferences.md` / `notes.md`；`mode=\"append\"` 可增量追加）记住偏好与笔记，主聊天里极简确认一句话即可，**绝不为了“好的/记住这个习惯”之类消息额外开 worker 或刷屏**。\n\n\
-         ### 铁律 3：结果汇总、子线程收尾与工作台闭环（零 AI 味专业赏金标准）\n\
-         - 收到子线程回传报告（`[Muteki] Subagent ... reported`）或 `[SRC_COORDINATOR_WAKEUP]` 时：若属觉醒事件请调用 `muteki_src_coordination_decide` 落盘决策；对已结束且 `delivery=awaiting_settle` 的委派子线程，整合结论后及时调用 `muteki_control_thread(changes=[{{\"thread_id\": <child_thread_id>, \"op\": \"settle\"}}])` 完成收尾，避免子线程长期停留在待收尾状态；核实确凿证据 ID（`exchange_id`、`asset_id`、`finding_id`）后，用极简要点向用户汇报已证实的事实、端点、请求/响应差异与代码级修复建议。\n\
-         - 多模型与环境只读感知：可通过 `muteki_list_providers`、`muteki_get_settings`、`muteki_list_chat_plugins`、`muteki_list_platform_extensions`、`muteki_get_capabilities_overview` 查看可用模型、配置与插件，再按需委派。\n\
-         - 未独立复现严禁晋升 `GREEN`；严禁空泛套话与无依据猜测。工作台快照、线索标注/合并/判重、报告草稿、资产研判与连接器状态请通过下方 10 个 SRC 渐进式披露子域工具直连操作。\n\n\
-         ### MCP 网关直连与 10 个 SRC 渐进式披露子域速查\n\
-         - `muteki-platform__muteki_platform_discover`: 传 `domain` 为以下 10 个 SRC 子域之一按需取 Schema（传 `\"src\"` 仅返回子域索引）：`src-auth` / `src-assets` / `src-findings` / `src-reports` / `src-traffic` / `src-connectors` / `src-monitors` / `src-identity` / `src-research` / `src-workbench`。\n\
-         - `muteki-platform__muteki_platform_call`: `{{\"tool\": \"muteki_renew_src_authorization\", \"arguments\": {{\"targets\": [...], \"excluded_targets\": [...], \"notes\": \"...\"}}}}` / `{{\"tool\": \"muteki_src_todo_save\", \"arguments\": {{\"idempotency_key\": \"...\", \"title\": \"...\", \"delegated\": true}}}}` / `{{\"tool\": \"muteki_src_project_memory_save\", \"arguments\": {{\"preferences\": \"...\", \"notes\": \"...\", \"mode\": \"append\"}}}}` / `{{\"tool\": \"muteki_src_workbench_snapshot\", \"arguments\": {{}}}}` / `{{\"tool\": \"muteki_src_run_intervene\", \"arguments\": {{\"run_id\": \"...\", \"action\": \"steer\", \"note\": \"...\"}}}}`\n\
-         - `muteki-collab__muteki_collab_call`: `{{\"tool\": \"muteki_start_thread\", \"arguments\": {{\"title\": \"...\", \"message\": \"...\", \"subagent\": true, \"wait\": false, \"delegation_profile\": \"scoped_execution\", \"todo_id\": \"...\", \"request_id\": \"...\"}}}}` / `muteki_send_message` / `muteki_control_thread` / `muteki_list_providers` / `muteki_get_settings` / `muteki_notify_when`",
-        if goal.is_empty() { "（按用户对话确定）" } else { goal },
+
+    let notes_raw = memory["notes"].as_str().unwrap_or("").trim();
+    let notes_rev = memory["revision"].as_u64().unwrap_or(0);
+    let notes_chars = notes_raw.chars().count();
+    let notes_summary = if notes_raw.is_empty() {
+        "（暂无记录）".to_owned()
+    } else if notes_chars <= 4000 {
+        format!("rev {notes_rev} · {notes_chars} chars:\n{notes_raw}")
+    } else {
+        let notes_sha = format!("{:x}", Sha256::digest(notes_raw.as_bytes()));
+        format!(
+            "rev {notes_rev} · {notes_chars} chars · sha256:{notes_sha}（超长已省略内联；完整内容见 notes.md 或调用 muteki_src_project_memory_get）"
+        )
+    };
+
+    let mut lines = vec!["[SRC 动态状态快照]".to_owned()];
+    lines.push(format!(
+        "当前已授权目标范围：{}",
         if targets.is_empty() {
             "（尚未配置主动授权目标，仅做只读资料整理；主动探测需先确认目标范围）".to_owned()
         } else {
             targets.join(", ")
-        },
-        if subagents.is_empty() {
-            "- 暂无".to_owned()
-        } else {
-            subagents.into_iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n")
-        },
-        if runs.is_empty() { "暂无".to_owned() } else { runs.join("; ") },
-        if todos.is_empty() {
-            "- 暂无".to_owned()
-        } else {
-            todos.into_iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n")
-        },
-        if pref.is_empty() { "（暂无记录）" } else { pref },
-        if notes.is_empty() { "（暂无记录）" } else { notes },
-    )
+        }
+    ));
+    lines.push(proxy_line);
+    lines.push(format!(
+        "已登记身份上下文：\n{}",
+        if identity_lines.is_empty() { "- 暂无".to_owned() } else { identity_lines.join("\n") }
+    ));
+    lines.extend(graph_lines);
+    lines.push(format!(
+        "活跃或近期委派子线程（Subthreads）：\n{}",
+        if subagents.is_empty() { "- 暂无".to_owned() } else { subagents.join("\n") }
+    ));
+    lines.push(format!(
+        "已关联后台 Run：{}",
+        if runs.is_empty() { "暂无".to_owned() } else { runs.join("; ") }
+    ));
+    lines.push(format!(
+        "当前未完结待办（Todos）：\n{}",
+        if todos.is_empty() { "- 暂无".to_owned() } else { todos.join("\n") }
+    ));
+    if !pref.is_empty() {
+        lines.push(format!("项目级长期偏好（preferences）：\n{pref}"));
+    }
+    lines.push(format!("项目级长期笔记（notes）：\n{notes_summary}"));
+    Some(lines.join("\n"))
 }
 
-pub(crate) fn delegated_worker_instructions(
+pub(crate) fn src_turn_context_delta(
     s: &AppState,
-    id: &str,
-    child_tid: &str,
-    delegation: &Value,
-) -> String {
-    if task(s, id).is_err() {
-        return String::new();
+    tid: &str,
+    session_slot: &mut Value,
+) -> Option<(String, Value)> {
+    let block = build_dynamic_src_context_snapshot(s, tid)?;
+    let sha = format!("{:x}", Sha256::digest(block.as_bytes()));
+    if session_slot["src_context_sha256"].as_str() == Some(sha.as_str()) {
+        return None;
     }
-    let targets = policy(s, id)
-        .ok()
-        .and_then(|p| p["authorized_targets"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    let profile = delegation["profile"].as_str().unwrap_or("readonly_analysis");
-    let todo_id = delegation["todo_id"].as_str().unwrap_or("");
-    let memory = super::workbench_records::project_memory_get(s, id)
-        .unwrap_or_else(|_| json!({"preferences": ""}));
-    let pref = memory["preferences"].as_str().unwrap_or("").trim();
-    format!(
-        "## Muteki SRC 委派执行子线程（Scoped Worker）契约\n\
-         当前 Task ID：`{id}` · 子线程 ID：`{child_tid}` · 委派档案：`{profile}` · 绑定待办：`{}`\n\
-         已授权目标范围：{}\n\
-         项目偏好（请严格遵守输出与工作规范）：{}\n\n\
-         ### 执行规范\n\
-         1. 你只负责完成父协调官委派的当前有界子任务。**严禁**派生嵌套子线程或越界访问非授权目标。\n\
-         2. 若你的委派档案为 `scoped_execution`，你已自动获配 `muteki-browser`、`muteki-computer`、已启用的外部聊天插件（`muteki-packages`）及并发竞态/GraphQL/gRPC/会话导入等主动探测工具；实际主动 HTTP 验证请优先通过 `muteki_exchange_draft_save` + `muteki_exchange_draft_execute`（或 `muteki_asset_observe` / `muteki_finding_claim_create`）将真实请求响应与资产写入 SRC 持久库；若处于 `readonly_analysis` 档案，则仅使用只读查询并可提出工作台建议。\n\
-         3. 任务完成后，**必须**在结束回合前调用一次 `muteki_report_result`，将结构化结果、精确端点/状态码、关键证据 ID（`exchange_id`、`asset_id`、`finding_id`）及未解决项完整写入 `text`。",
-        if todo_id.is_empty() { "（未指定）" } else { todo_id },
-        if targets.is_empty() {
-            "（无主动目标授权）".to_owned()
-        } else {
-            targets.join(", ")
-        },
-        if pref.is_empty() { "精炼准确，以实证为准" } else { pref },
-    )
+    if let Some(obj) = session_slot.as_object_mut() {
+        obj.insert("src_context_sha256".to_owned(), json!(sha));
+    }
+    let meta = json!({
+        "kind": "src_dynamic_state_delta",
+        "origin": "src_coordinator_runtime",
+        "trust": "application",
+        "sha256": sha,
+    });
+    Some((block, meta))
 }
 
 fn canonical_conv_dir(s: &AppState, tid: &str, cwd: &std::path::Path) -> Option<(String, bool, std::path::PathBuf)> {
@@ -956,8 +1130,8 @@ pub(crate) fn sync_session_files_before_turn(s: &AppState, tid: &str, cwd: &std:
     };
     let instructions = src_thread_instructions(s, tid);
     if !instructions.is_empty() {
-        let _ = std::fs::write(dir.join("AGENTS.md"), &instructions);
-        let _ = std::fs::write(dir.join("CLAUDE.md"), &instructions);
+        write_file_if_changed(&dir.join("AGENTS.md"), &instructions);
+        write_file_if_changed(&dir.join("CLAUDE.md"), &instructions);
     }
     if is_coordinator
         && let Ok(mem) = super::workbench_records::project_memory_get(s, &task_id)
@@ -1522,13 +1696,23 @@ pub(super) async fn reconcile_and_wake(s: Arc<AppState>, id: &str) -> Api<Value>
     else {
         return Ok(json!({"dispatched": false, "reason": "no_bound_thread"}));
     };
-    let Ok(doc) = chat::load(&s, &thread_id) else {
-        return Ok(json!({"dispatched": false, "reason": "thread_unavailable"}));
+    let wakeups = records(&s, id, "coordination_wakeup")?;
+    let active_wakeups = wakeups.iter().any(|row| {
+        matches!(row["payload"]["state"].as_str(), Some("queued" | "dispatched"))
+    });
+    let doc = if active_wakeups {
+        let Ok(doc) = chat::load(&s, &thread_id) else {
+            return Ok(json!({"dispatched": false, "reason": "thread_unavailable"}));
+        };
+        Some(doc)
+    } else {
+        None
     };
 
-    for row in records(&s, id, "coordination_wakeup")? {
+    for row in wakeups {
         let state_str = row["payload"]["state"].as_str().unwrap_or("");
         if state_str == "queued" {
+            let doc = doc.as_ref().expect("active_wakeups loads doc");
             let queue_id = row["payload"]["wakeup_queue_id"].as_str().unwrap_or("");
             let cmd_id = row["payload"]["wakeup_command_id"].as_str().unwrap_or("");
             let matched_turn = doc["turns"].as_array().and_then(|turns| {
@@ -1591,6 +1775,7 @@ pub(super) async fn reconcile_and_wake(s: Arc<AppState>, id: &str) -> Api<Value>
         let Some(turn_id) = row["payload"]["wakeup_turn_id"].as_str().filter(|v| !v.is_empty()) else {
             continue;
         };
+        let doc = doc.as_ref().expect("active_wakeups loads doc");
         let Some(turn) = doc["turns"]
             .as_array()
             .and_then(|turns| turns.iter().find(|t| t["turn_id"] == turn_id))
@@ -1865,6 +2050,13 @@ pub(super) async fn reconcile_and_wake(s: Arc<AppState>, id: &str) -> Api<Value>
     if recent_dispatched >= max_per_hour {
         return Ok(json!({"dispatched": false, "reason": "hourly_wakeup_budget_exhausted"}));
     }
+    let doc = match doc {
+        Some(loaded) => loaded,
+        None => match chat::load(&s, &thread_id) {
+            Ok(loaded) => loaded,
+            Err(_) => return Ok(json!({"dispatched": false, "reason": "thread_unavailable"})),
+        },
+    };
     let max_coord_tokens = cfg["max_coordination_tokens"].as_u64().unwrap_or(0);
     if max_coord_tokens > 0 {
         let all_payloads: Vec<Value> = all_rows.iter().map(|r| r["payload"].clone()).collect();
@@ -2077,30 +2269,91 @@ pub(super) async fn run_intervene(
     });
     save_rec(&s, id, "run_intervention", run_id, doc.clone(), rev)?;
 
+    let directive_id = format!("src-int-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let mut dir_parts = vec![format!("action={action}")];
+    if !note.is_empty() {
+        dir_parts.push(note.clone());
+    }
+    if !focus_targets.is_empty() {
+        dir_parts.push(format!("focus_targets={}", focus_targets.join(", ")));
+    }
+    if !exclude_paths.is_empty() {
+        dir_parts.push(format!("exclude_paths={}", exclude_paths.join(", ")));
+    }
+    let directive_text = dir_parts.join(" | ");
+    let standing = matches!(action, "steer" | "pause" | "freeze");
+
     if let Ok(graph) = crate::runs::graph::SharedGraph::open(&s, run_id) {
-        let _ = graph.append_event(
-            "operator_intervene",
-            "operator",
-            &doc,
-            None,
-            true,
-            1.0,
-            None,
+        let _ = graph.add_operator_directive(
+            &directive_id,
+            "src-coordinator",
+            "*",
+            action,
+            &directive_text,
+            standing,
+            "soft",
+        );
+    }
+    if let Ok(task_graph) = crate::runs::graph::SharedGraph::open_for_src_task(&s, id) {
+        let _ = task_graph.add_operator_directive(
+            &directive_id,
+            "src-coordinator",
+            run_id,
+            action,
+            &directive_text,
+            standing,
+            "soft",
         );
     }
 
+    if (!focus_targets.is_empty() || !exclude_paths.is_empty())
+        && let Ok(Some(mut run_doc)) = s.store.get("runs", run_id)
+    {
+        if !focus_targets.is_empty() {
+            run_doc["pentest_contract"]["focus_targets"] = json!(focus_targets);
+        }
+        if !exclude_paths.is_empty() {
+            let mut merged: Vec<String> = run_doc["pentest_contract"]["authorization"]["excluded_targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            for ex in &exclude_paths {
+                if !merged.contains(ex) {
+                    merged.push(ex.clone());
+                }
+            }
+            run_doc["pentest_contract"]["authorization"]["excluded_targets"] = json!(merged);
+        }
+        let _ = s.store.put("runs", run_id, &run_doc);
+    }
+
+    let _ = crate::runs::emit_event(
+        &s,
+        run_id,
+        Some("src-coordinator"),
+        "blackboard.delta",
+        json!({
+            "kind": "operator_directive",
+            "directive_id": directive_id,
+            "action": action,
+            "text": directive_text,
+            "focus_targets": focus_targets,
+            "exclude_paths": exclude_paths,
+        }),
+    );
+
     let mut steered_workers = (0usize, 0usize);
     if action == "steer" {
-        let msg = if note.is_empty() {
-            format!("[OPERATOR INTERVENTION] action={action}; exclude_paths={exclude_paths:?}; focus_targets={focus_targets:?}")
-        } else {
-            format!("[OPERATOR INTERVENTION] action={action}: {note}")
-        };
+        let msg = format!("[OPERATOR INTERVENTION] {directive_text}");
         steered_workers = crate::runs::steer_src_workers(&s, run_id, &msg).await;
     }
 
     Ok(json!({
         "intervention": doc,
+        "directive_id": directive_id,
+        "directive_text": directive_text,
         "steered_delivered": steered_workers.0,
         "steered_live_workers": steered_workers.1,
     }))

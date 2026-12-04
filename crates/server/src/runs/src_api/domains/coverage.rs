@@ -31,10 +31,9 @@ fn found(s: &AppState, id: &str, kind: &str, key: &str) -> Api<Option<Value>> {
         .find(|v| v["natural_key"] == key))
 }
 fn matching_attempt(s: &AppState, id: &str, identity: &Value) -> Api<Option<Value>> {
-    Ok(s.store.list_inserted(RECORDS).map_err(db)?.into_iter()
-        .map(|stored| stored["values"].clone())
+    Ok(s.store.list_src_live_records_with_rowid(id, "coverage_attempt").map_err(db)?.into_iter()
+        .map(|(_, stored)| stored["values"].clone())
         .find(|row| {
-            if row["task_id"] != id || row["kind"] != "coverage_attempt" { return false; }
             let payload = &row["payload"];
             ["item_id", "exchange_ids", "observation_refs", "execution_receipt_ids",
                 "outcome", "not_applicable_reason"].iter()

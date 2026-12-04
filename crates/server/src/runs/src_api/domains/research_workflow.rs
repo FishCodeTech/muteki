@@ -338,11 +338,8 @@ pub(super) fn precondition_summary(s: &AppState, id: &str) -> Api<Value> {
     let mut optional = Vec::new();
     let mut unknown = Vec::new();
     let mut target_versions = BTreeSet::new();
-    for stored in s.store.list_inserted(RECORDS).map_err(db)? {
+    for (_, stored) in s.store.list_src_live_records_with_rowid(id, "precondition_trial").map_err(db)? {
         let row = &stored["values"];
-        if row["task_id"] != id || row["kind"] != "precondition_trial" {
-            continue;
-        }
         let payload = &row["payload"];
         if let Some(version) = payload["target_version"].as_str() {
             target_versions.insert(version.to_owned());

@@ -68,7 +68,6 @@ export function SourceFavicon({ source, size = 16, className }: { source: Source
     >
       <span className={cn("transition-opacity duration-200", state === "loaded" && "opacity-0")}>{monogram(source.host)}</span>
       {state !== "failed" ? (
-        // eslint-disable-next-line @next/next/no-img-element
         <img
           src={`${source.origin}/favicon.ico`}
           alt=""

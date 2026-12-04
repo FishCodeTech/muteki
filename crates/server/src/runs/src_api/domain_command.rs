@@ -147,6 +147,8 @@ fn result_collection(kind: &str) -> &'static str {
         CREDENTIAL_RESULTS
     } else if coordination_command(kind) {
         COORDINATION_RESULTS
+    } else if task_graph_command(kind) {
+        RESEARCH_OBSERVATION_RESULTS
     } else {
         FINDING_RESULTS
     }
@@ -244,7 +246,11 @@ fn identity_command(kind: &str) -> bool {
             | "src.identity.login_recipe.replay"
             | "src.identity.session.import"
             | "src.identity.session.probe"
+            | "src.identity.diff"
     )
+}
+fn task_graph_command(kind: &str) -> bool {
+    kind == "src.graph.commit"
 }
 fn proxy_bridge_command(kind: &str) -> bool {
     matches!(
@@ -300,7 +306,7 @@ fn retest_command(kind: &str) -> bool {
     )
 }
 fn run_command(kind: &str) -> bool {
-    matches!(kind, "src.run.ensure" | "src.run.start" | "src.run.intervene")
+    matches!(kind, "src.run.ensure" | "src.run.start" | "src.run.deep_dive" | "src.run.intervene")
 }
 fn connector_online_command(kind: &str) -> bool {
     matches!(
@@ -349,6 +355,7 @@ fn exchange_command(kind: &str) -> bool {
             | "src.exchange.draft.execute"
             | "src.exchange.differential_probe"
             | "src.exchange.race_probe"
+            | "src.http.send"
     )
 }
 fn asset_command(kind: &str) -> bool {
@@ -379,6 +386,7 @@ pub(super) fn workbench_record_command(kind: &str) -> bool {
     matches!(kind, "src.workbench.todo.save" | "src.workbench.question.status"
         | "src.workbench.history.record" | "src.workbench.history.revert"
         | "src.workbench.report.draft.save" | "src.workbench.report.draft.discard"
+        | "src.workbench.ui.focus"
         | "src.workbench.suggestion.propose" | "src.workbench.suggestion.resolve"
         | "src.feedback.record" | "src.workbench.asset.importance"
         | "src.workbench.asset.link" | "src.workbench.object.link"
@@ -424,10 +432,13 @@ fn is_external_side_effect_command(kind: &str) -> bool {
         "src.exchange.draft.execute"
             | "src.exchange.differential_probe"
             | "src.exchange.race_probe"
+            | "src.http.send"
+            | "src.identity.diff"
             | "src.connector.query"
             | "src.connector.repository"
             | "src.connector.verify"
             | "src.run.start"
+            | "src.run.deep_dive"
             | "src.retest.dispatch"
             | "src.report.reproduction.auto"
     ) || browser_async_command(kind)
@@ -532,6 +543,7 @@ pub(super) fn supported(kind: &str) -> bool {
         || run_command(kind)
         || credential_command(kind)
         || coordination_command(kind)
+        || task_graph_command(kind)
 }
 
 pub(super) fn agent_allowed(kind: &str) -> bool {
@@ -725,13 +737,35 @@ fn mark_effect_dispatched(s: &AppState, effect_row: &mut Value) -> Api<()> {
 /// effects with a durable result or an attribution marker from the domain commit.
 pub(super) async fn reconcile_once(s: Arc<AppState>, full_scan: bool) -> Api<usize> {
     let mut settled = 0;
-    let pending:HashSet<String>=s.store.list(outbox::collections().0).map_err(db)?
-        .into_iter().filter(|row|row["status"]=="pending")
-        .filter_map(|row|row["command_id"].as_str().map(str::to_owned)).collect();
-    let rows=if full_scan{s.store.list(PLATFORM_COMMANDS).map_err(db)?}else{
-        let mut rows=Vec::with_capacity(pending.len());
-        for command_id in &pending{
-            if let Some(row)=s.store.get(PLATFORM_COMMANDS,command_id).map_err(db)?{rows.push(row);}
+    let pending: HashSet<String> = s
+        .store
+        .pending_src_outbox_command_ids(outbox::collections().0)
+        .map_err(db)?
+        .into_iter()
+        .collect();
+    let rows = if full_scan {
+        let mut rows = s
+            .store
+            .accepted_platform_commands(PLATFORM_COMMANDS)
+            .map_err(db)?;
+        let mut seen: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["request"]["command_id"].as_str().map(str::to_owned))
+            .collect();
+        for command_id in &pending {
+            if seen.insert(command_id.clone())
+                && let Some(row) = s.store.get(PLATFORM_COMMANDS, command_id).map_err(db)?
+            {
+                rows.push(row);
+            }
+        }
+        rows
+    } else {
+        let mut rows = Vec::with_capacity(pending.len());
+        for command_id in &pending {
+            if let Some(row) = s.store.get(PLATFORM_COMMANDS, command_id).map_err(db)? {
+                rows.push(row);
+            }
         }
         rows
     };
@@ -1345,6 +1379,14 @@ pub(super) async fn dispatch(
             domains::differential_probe(s.clone(), id, &trusted)
                 .await
                 .map(|output| json!({"result":output}))
+        } else if kind == "src.http.send" {
+            domains::apply_http_send(s.clone(), id, &trusted)
+                .await
+                .map(|output| json!({"result":output}))
+        } else if kind == "src.identity.diff" {
+            domains::apply_identity_diff(s.clone(), id, &trusted)
+                .await
+                .map(|output| json!({"result":output}))
         } else if kind == "src.exchange.race_probe" {
             domains::apply_race_probe(s.clone(), id, &trusted, Some(&command_id))
                 .await
@@ -1423,6 +1465,13 @@ pub(super) async fn dispatch(
                 wrapped["result"] = receipt["output"].clone();
                 wrapped
             })
+        } else if kind == "src.run.deep_dive" {
+            super::deep_dive_command(&s, id, &trusted)
+                .await
+                .map(|output| json!({"result":output}))
+        } else if kind == "src.graph.commit" {
+            domains::commit_task_graph(&s, id, &trusted, actor_id)
+                .map(|output| json!({"result":output}))
         } else if kind == "src.retest.dispatch" {
             domains::dispatch_retest(s.clone(), id, &trusted)
                 .await
@@ -1620,6 +1669,19 @@ pub(super) async fn dispatch(
             if let Err(error) = domains::notify_event(&s, id, event, &command_id).await {
                 receipt["notification_error"] = error_value(&error);
             }
+        }
+        if let Some((domain, ref_kind, id_key)) = match kind {
+            k if k.starts_with("src.asset.") => Some(("assets", "asset", "asset_id")),
+            k if k.starts_with("src.finding.") => Some(("findings", "finding", "claim_id")),
+            k if k.starts_with("src.report.") => Some(("reports", "report", "report_id")),
+            k if k.starts_with("src.exchange.") => Some(("traffic", "exchange", "exchange_id")),
+            _ => None,
+        } {
+            let ref_id = result["output"][id_key]
+                .as_str()
+                .or_else(|| result["output"]["result"][id_key].as_str())
+                .unwrap_or("");
+            domains::notify_workbench_domain_changed(&s, id, domain, ref_kind, ref_id);
         }
     }
     if deduplicated {

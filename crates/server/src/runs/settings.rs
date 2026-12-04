@@ -410,15 +410,19 @@ pub async fn resolve_effective_credential(
         return ("explicit", format!("account:{exp}"));
     }
     if let Ok(accounts) = state.store.list("credential_accounts") {
+        let state_dir = crate::native_chat::state_dir(state);
         for acc in accounts {
-            let acc_eng = normalize_engine(
-                acc["worker_engine"]
-                    .as_str()
-                    .or_else(|| acc["engine"].as_str())
-                    .unwrap_or(""),
-            );
-            let id = acc["id"].as_str().unwrap_or("").trim();
-            if acc_eng == norm_engine && !id.is_empty() {
+            let acc_eng = normalize_engine(&crate::compat::account_engine(&acc));
+            let id = acc["account_id"]
+                .as_str()
+                .or_else(|| acc["id"].as_str())
+                .unwrap_or("")
+                .trim();
+            if acc_eng == norm_engine
+                && !id.is_empty()
+                && crate::compat::account_present(&acc, Some(&state_dir))
+                && !matches!(acc["status"].as_str(), Some("failed" | "missing"))
+            {
                 return ("inherited", format!("account:{id}"));
             }
         }

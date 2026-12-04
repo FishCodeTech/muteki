@@ -116,7 +116,7 @@ export function ComposerContextStrip({
     ? pathBasename(rootPath)
     : (currentProject?.name || "");
   const bound = Boolean(threadId && workspaceRootPath);
-  const showModeControls = Boolean(selectedProjectId && onWorkspaceModeChange && !modeDisabled);
+  const showModeControls = Boolean(selectedProjectId && rootPath && onWorkspaceModeChange && !modeDisabled);
   const mode = workspaceMode || "shared_checkout";
   const pickingExisting = workspaceMode === "existing_worktree" && !bound;
 
@@ -233,7 +233,7 @@ export function ComposerContextStrip({
 
           directoryLabel={directoryLabel || undefined}
           directoryTitle={rootPath || undefined}
-          modeLabel={modeLabel(workspaceMode, bound) || (currentProject || rootPath ? "本地检出" : undefined)}
+          modeLabel={rootPath ? (modeLabel(workspaceMode, bound) || "本地检出") : undefined}
           onUnboundRecover={onUnboundRecover}
         />
         {showModeControls ? (
@@ -251,7 +251,7 @@ export function ComposerContextStrip({
               }))}
               trigger={(
                 <button type="button" disabled={bound} className={stripPillClass(true)} aria-label="工作区模式">
-                  <Icon name={mode === "shared_checkout" ? "folder" : "gitFork"} size={13} />
+                  <Icon name={mode === "shared_checkout" ? "folder" : "gitFork"} size={14} />
                   <span className="truncate">{MODE_OPTIONS.find((item) => item.value === mode)?.label}</span>
                   <Icon name="chevronDown" size={12} className="text-cx-fg-4" />
                 </button>
@@ -286,7 +286,7 @@ export function ComposerContextStrip({
                     aria-label="已有 worktree 路径"
                     title={selectedPath || undefined}
                   >
-                    <Icon name="gitFork" size={13} />
+                    <Icon name="gitFork" size={14} />
                     <span className="truncate">
                       {selectedRow ? worktreeOptionLabel(selectedRow) : "选择 worktree…"}
                     </span>

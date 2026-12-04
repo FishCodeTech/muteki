@@ -890,12 +890,22 @@ function ReportDeliveryTab({ active }: { active: boolean }) {
     ...gaps.map((g, i) => ({ id: `gap-${i}`, title: g, status: "pending" as const })),
   ];
 
+  const stepsBlock = report.sections.steps.length
+    ? report.sections.steps.map((s2, i) => `${i + 1}. ${s2}`).join("\n")
+    : "";
+  const pocBlock = report.sections.pocScript.trim()
+    ? `\n\n\`\`\`\n${report.sections.pocScript}\n\`\`\``
+    : "";
+  const cvssLine = report.sections.cvssVector || report.sections.cvssScore
+    ? `\n\n**CVSS 3.1：**${report.sections.cvssScore ? `${report.sections.cvssScore}` : ""}${report.sections.cvssVector ? ` (\`${report.sections.cvssVector}\`)` : ""}`
+    : "";
   const markdown = [
-    `### 目标范围与前提\n${report.sections.scopeAndTarget}\n\n${report.sections.preconditions}`,
-    `### 漏洞机制\n${report.sections.mechanism}\n\n${report.sections.normalVsActual}`,
-    `### 复现步骤\n${report.sections.steps.map((s2, i) => `${i + 1}. ${s2}`).join("\n")}\n\n\`\`\`\n${report.sections.pocScript}\n\`\`\``,
-    `### 影响与修复\n**已证实影响：**${report.sections.confirmedImpact}\n\n**条件性影响：**${report.sections.conditionalImpact}\n\n**修复建议：**${report.sections.remediation}`,
+    `### 目标范围与前提\n${[report.sections.scopeAndTarget, report.sections.preconditions].filter(Boolean).join("\n\n")}`,
+    `### 漏洞机制\n${[report.sections.mechanism, report.sections.normalVsActual].filter(Boolean).join("\n\n")}`,
+    `### 复现步骤\n${stepsBlock}${pocBlock}`,
+    `### 影响与修复\n**已证实影响：**${report.sections.confirmedImpact}${report.sections.conditionalImpact ? `\n\n**条件性影响：**${report.sections.conditionalImpact}` : ""}${cvssLine}\n\n**修复建议：**${report.sections.remediation}`,
     ...(report.sections.counterEvidence ? [`### 反证与排除项\n${report.sections.counterEvidence}`] : []),
+    ...(report.sections.limitations ? [`### 限制与恢复说明\n${report.sections.limitations}`] : []),
   ].join("\n\n");
 
   const events: Array<{ icon: IconName; title: string; subtitle: string; onClick?: () => void }> = [

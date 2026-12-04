@@ -1,10 +1,11 @@
 "use client";
 
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
 import { useEffect, useRef, useTransition } from "react";
 import { isDesktopRemote, setDesktopWorkspaceActive } from "@/lib/desktopEnvironment";
 import { useActiveRunWorkspace } from "@/lib/activeRunWorkspace";
 import { runIdFromPathname } from "@/lib/runWorkspaceRoutes";
+import { isSameAppOrigin, resolveAppUrl } from "@/lib/appOrigin";
 
 type NavigationRequest = { id: number; href: string };
 
@@ -23,8 +24,8 @@ export function DesktopNavigationBridge() {
     const navigate = (event: Event) => {
       const request = (event as CustomEvent<NavigationRequest>).detail;
       if (!request || !Number.isSafeInteger(request.id) || typeof request.href !== "string") return;
-      const url = new URL(request.href, window.location.origin);
-      if (url.origin !== window.location.origin || !/^\/(ctf|pentest|competitions|run|task|usage)(\/|$)/.test(url.pathname)) return;
+      const url = resolveAppUrl(request.href);
+      if (!isSameAppOrigin(url) || !/^\/(ctf|pentest|competitions|run|task|usage)(\/|$)/.test(url.pathname)) return;
       event.preventDefault();
       pending.current = { id: request.id, href: url.pathname + url.search + url.hash };
       startNavigation(() => router.replace(url.pathname + url.search + url.hash));
@@ -48,9 +49,9 @@ export function DesktopNavigationBridge() {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
       if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-      const target = new URL(link.href, window.location.href);
+      const target = resolveAppUrl(link.href);
       const targetMode = mode(target.pathname);
-      if (target.origin !== window.location.origin || !targetMode || targetMode === mode(window.location.pathname)) return;
+      if (!isSameAppOrigin(target) || !targetMode || targetMode === mode(window.location.pathname)) return;
       event.preventDefault();
       event.stopPropagation();
       window.location.assign(target.href);

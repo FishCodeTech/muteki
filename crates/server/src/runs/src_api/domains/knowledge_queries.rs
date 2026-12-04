@@ -157,11 +157,8 @@ pub(super) fn search(s: &AppState, task_id: &str, params: &Value) -> Api<Value> 
     let kind = params["kind"].as_str().unwrap_or("");
     let context = params.get("context").filter(|v| v.is_object());
     let mut results = Vec::new();
-    for stored in s.store.list(RECORDS).map_err(db)? {
+    for stored in s.store.list_src_live_records_by_kind("knowledge_dataset").map_err(db)? {
         let record = &stored["values"];
-        if record["kind"] != "knowledge_dataset" {
-            continue;
-        }
         let dataset_id = require(&record["payload"], "dataset_id")?;
         let Ok(dataset) = dataset(s, task_id, principal(params), dataset_id) else {
             continue;

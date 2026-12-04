@@ -4,11 +4,10 @@ use super::*;
 fn all_records(s: &AppState, task_id: &str) -> Api<Vec<Value>> {
     task(s, task_id)?;
     Ok(s.store
-        .list_inserted(RECORDS)
+        .list_src_live_records_with_rowid(task_id, "")
         .map_err(db)?
         .into_iter()
-        .map(|stored| stored["values"].clone())
-        .filter(|row| row["task_id"] == task_id)
+        .map(|(_, stored)| stored["values"].clone())
         .collect())
 }
 

@@ -2,7 +2,8 @@
 
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { API, apiFetch } from "./useRun";
+import { apiFetch } from "./useRun";
+import { apiRequestUrl } from "./serviceAuth";
 import { recordTaskReceipt } from "./task-center";
 import {
   ActivityCard,
@@ -431,7 +432,7 @@ export function useCompetition(competitionId: string) {
       if (cancelled) return;
       const qs = ticket ? `?ticket=${encodeURIComponent(ticket)}` : "";
       const es = new EventSource(
-        `${API}/api/competitions/${encodeURIComponent(competitionId)}/events${qs}`,
+        apiRequestUrl(`/api/competitions/${encodeURIComponent(competitionId)}/events${qs}`),
       );
       esRef.current = es;
       es.onerror = () => {

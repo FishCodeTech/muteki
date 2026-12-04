@@ -5,17 +5,18 @@ import { cn } from "@/lib/cn";
 import { copyToClipboard } from "@/lib/clipboard";
 import type { ConversationReadiness, ReadinessBlocker } from "@/lib/conversationReadiness";
 import { Icon, type IconName } from "@muteki/ui";
-import { Button, Spinner } from "@muteki/ui";
+import { Button, Popover, Spinner } from "@muteki/ui";
 import { ConversationRouteLink } from "./ConversationNavigation";
 
 export interface ConversationReadinessBannerProps {
-  readiness: ConversationReadiness;
+  readiness: ConversationReadiness | null;
   probing?: boolean;
   onRetry: () => void;
   onProbe: () => void;
   onDismissGuide: () => void;
   onPickDirectory?: () => void;
   onEnterPath?: () => void;
+  compactSlot?: boolean;
   className?: string;
 }
 
@@ -144,19 +145,132 @@ export function ConversationReadinessBanner({
   onDismissGuide,
   onPickDirectory,
   onEnterPath,
+  compactSlot = false,
   className = "",
 }: ConversationReadinessBannerProps) {
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
-  if (readiness.guide === "hidden" && !readiness.blockers.length) return null;
-
   const blockerKey = (row: ReadinessBlocker) => `${row.kind}:${row.source || ""}:${row.message}`;
-  const sendBlockers = readiness.blockers.filter((row) => (
+  const blockers = readiness?.blockers ?? [];
+  const sendBlockers = blockers.filter((row) => (
     (row.kind !== "connecting" || row.recovery === "probe" || row.message.includes("尚未验证"))
     && (row.kind === "model_unavailable" || !dismissed.has(blockerKey(row)))
   ));
-  const connecting = readiness.blockers.some((row) => row.kind === "connecting" && row.message === "正在连接…");
-  const showProbe = readiness.guide === "first_run" && readiness.envReady
-    && !readiness.agentVerified && !readiness.blockers.length;
+  const connecting = blockers.some((row) => row.kind === "connecting" && row.message === "正在连接…");
+  const showProbe = Boolean(
+    readiness
+    && readiness.guide === "first_run"
+    && readiness.envReady
+    && !readiness.agentVerified
+    && !blockers.length,
+  );
+
+  if (compactSlot) {
+    const primary = sendBlockers[0];
+    return (
+      <div
+        className={cn("flex h-8 w-full items-center", className)}
+        data-testid="conversation-readiness-banner"
+        data-guide={readiness?.guide ?? "hidden"}
+        data-can-send={readiness?.canSend ? "true" : "false"}
+      >
+        {sendBlockers.length > 0 && primary ? (
+          <div
+            key="readiness-slot"
+            className={cn(
+              "flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border px-2.5 text-cx-xs",
+              `is-${primary.kind}`,
+              primary.kind === "connecting" ? "border-cx-border bg-cx-bg-subtle" : "border-cx-border bg-cx-elevated",
+            )}
+            data-kind={primary.kind}
+            role={primary.kind === "model_unavailable" ? "status" : undefined}
+          >
+            <Icon name={kindIcon(primary.kind)} size={14} className={cn("shrink-0", primary.kind === "connecting" ? "text-cx-fg-3" : "text-cx-warning")} />
+            <p className="min-w-0 flex-1 truncate text-cx-fg">
+              <strong className="mr-1.5 font-semibold">{kindLabel(primary.kind)}</strong>
+              <span className="text-cx-fg-2">{primary.message}</span>
+            </p>
+            {sendBlockers.length > 1 ? (
+              <span className="shrink-0 rounded-md bg-cx-hover px-1.5 py-0.5 text-cx-2xs text-cx-fg-3">+{sendBlockers.length - 1}</span>
+            ) : null}
+            <Popover
+              placement="top-end"
+              ariaLabel="Agent 就绪说明"
+              className="w-[min(440px,calc(100vw-24px))] p-3"
+              trigger={
+                <Button size="xs" variant="secondary" data-testid="conversation-readiness-details">
+                  查看详情
+                </Button>
+              }
+            >
+              <div className="flex flex-col gap-2.5">
+                {sendBlockers.map((blocker, index) => (
+                  <div
+                    key={`${blocker.kind}:${blocker.source || ""}:${index}`}
+                    className="flex flex-col gap-2 rounded-xl border border-cx-border-subtle bg-cx-bg p-3"
+                    data-kind={blocker.kind}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                        <Icon name={kindIcon(blocker.kind)} size={16} className={cn("mt-0.5 shrink-0", blocker.kind === "connecting" ? "text-cx-fg-3" : "text-cx-warning")} />
+                        <div className="min-w-0">
+                          <p className="text-cx-sm leading-5 text-cx-fg">
+                            <strong className="mr-1.5 font-semibold">{kindLabel(blocker.kind)}</strong>
+                            <span className="text-cx-fg-2">{blocker.message}</span>
+                          </p>
+                          {blocker.loginCommand ? (
+                            <code className="mt-1.5 inline-block max-w-full break-all rounded-md bg-cx-code px-2 py-0.5 font-cx-mono text-cx-xs text-cx-fg">
+                              {blocker.loginCommand}
+                            </code>
+                          ) : null}
+                          {blocker.loginNote ? <small className="mt-1 block text-cx-xs text-cx-fg-3">{blocker.loginNote}</small> : null}
+                        </div>
+                      </div>
+                      {blocker.kind !== "model_unavailable" ? (
+                        <button
+                          type="button"
+                          aria-label="关闭提示"
+                          title="关闭提示"
+                          onClick={() => setDismissed((current) => new Set(current).add(blockerKey(blocker)))}
+                          className="cx-press grid size-6 shrink-0 place-items-center rounded-lg text-cx-fg-3 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
+                        >
+                          <Icon name="x" size={14} />
+                        </button>
+                      ) : null}
+                    </div>
+                    <BlockerActions
+                      blocker={blocker}
+                      probing={probing}
+                      onRetry={onRetry}
+                      onProbe={onProbe}
+                      onPickDirectory={onPickDirectory}
+                      onEnterPath={onEnterPath}
+                    />
+                  </div>
+                ))}
+              </div>
+            </Popover>
+          </div>
+        ) : connecting ? (
+          <div key="readiness-slot" className="is-connecting flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2.5 text-cx-xs text-cx-fg-3" data-kind="connecting">
+            <Spinner size={12} />
+            <span className="truncate">正在连接 Agent…</span>
+          </div>
+        ) : showProbe ? (
+          <div key="readiness-slot" className="flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2.5 text-cx-xs text-cx-fg-3" data-testid="conversation-readiness-guide">
+            <span className="min-w-0 flex-1 truncate">Agent 接入环境待验证</span>
+            <Button size="xs" variant="secondary" loading={probing} onClick={onProbe}>
+              {probing ? "验证中…" : "验证 Agent"}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={onDismissGuide} data-testid="conversation-readiness-skip">跳过</Button>
+          </div>
+        ) : (
+          <div key="readiness-slot" className="h-8 w-full rounded-xl border border-transparent" aria-hidden="true" />
+        )}
+      </div>
+    );
+  }
+
+  if (!readiness || (readiness.guide === "hidden" && !blockers.length)) return null;
   if (!connecting && !sendBlockers.length && !showProbe) return null;
 
   return (
@@ -187,7 +301,7 @@ export function ConversationReadinessBanner({
             role={blocker.kind === "model_unavailable" ? "status" : undefined}
           >
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <Icon name={kindIcon(blocker.kind)} size={15} className={cn("mt-[2px] shrink-0", soft ? "text-cx-fg-3" : "text-cx-warning")} />
+              <Icon name={kindIcon(blocker.kind)} size={16} className={cn("mt-[2px] shrink-0", soft ? "text-cx-fg-3" : "text-cx-warning")} />
               <div className="min-w-0">
                 <p className="text-cx-sm leading-5 text-cx-fg">
                   <strong className="mr-1.5 font-semibold">{kindLabel(blocker.kind)}</strong>
@@ -217,7 +331,7 @@ export function ConversationReadinessBanner({
                 onClick={() => setDismissed((current) => new Set(current).add(blockerKey(blocker)))}
                 className="cx-press grid size-6 shrink-0 place-items-center rounded-lg text-cx-fg-3 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
               >
-                <Icon name="x" size={13} />
+                <Icon name="x" size={14} />
               </button> : null}
             </div>
           </div>

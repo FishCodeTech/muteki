@@ -13,8 +13,14 @@ import {
   type RuntimeInstance,
 } from "./shared";
 
+export interface PlaceholderEngineRow {
+  engine: Engine;
+  label: string;
+}
+
 export function EngineList({
   engines,
+  placeholderEngines,
   loading,
   query,
   onQueryChange,
@@ -29,6 +35,7 @@ export function EngineList({
   className,
 }: {
   engines: EngineSummary[];
+  placeholderEngines?: readonly PlaceholderEngineRow[];
   loading: boolean;
   query: string;
   onQueryChange: (value: string) => void;
@@ -61,8 +68,39 @@ export function EngineList({
         {onAdd ? <IconButton icon="plus" label="添加 Agent" onClick={onAdd} /> : null}
       </div>
       <div className="flex flex-col gap-0.5 overflow-y-auto p-2 @3xl/agents:max-h-[calc(100dvh-260px)]">
-        {loading ? (
-          <p className="px-3 py-8 text-center text-cx-sm text-cx-fg-3" role="status">正在读取引擎状态…</p>
+        {loading && !visible.length ? (
+          placeholderEngines && placeholderEngines.length > 0 ? (
+            <div className="flex flex-col gap-0.5" role="status" aria-label="正在读取引擎状态">
+              {placeholderEngines.map((item) => {
+                const engineSelected = selectedEngine === item.engine;
+                return (
+                  <div
+                    key={item.engine}
+                    className={cn(
+                      "flex items-center gap-1 rounded-xl pr-2",
+                      engineSelected ? "bg-cx-active" : undefined,
+                    )}
+                    data-selected={engineSelected ? "true" : undefined}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-2 text-left">
+                      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-cx-border bg-cx-bg">
+                        <EngineLogo engine={item.engine} size={18} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-cx-sm font-medium text-cx-fg">{item.label}</span>
+                        </span>
+                        <span className="mt-0.5 block truncate text-cx-xs leading-4 text-cx-fg-3">正在读取…</span>
+                      </span>
+                    </div>
+                    <Switch size="sm" checked={false} disabled ariaLabel={`${item.label} 加载中`} onCheckedChange={() => {}} />
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="px-3 py-8 text-center text-cx-sm text-cx-fg-3" role="status">正在读取引擎状态…</p>
+          )
         ) : visible.length ? visible.map(({ item, instances, instanceHit }) => {
           const engineSelected = selectedEngine === item.engine;
           const supported = item.supportStatus === "supported";
@@ -156,11 +194,12 @@ export function EngineList({
             <Button size="sm" variant="primary" icon="plus" onClick={onAdd}>添加 Agent</Button>
           </div>
         )}
-        {onAdd && !loading && visible.length ? (
+        {onAdd && (visible.length > 0 || (loading && Boolean(placeholderEngines?.length))) ? (
           <button
             type="button"
+            disabled={loading}
             onClick={onAdd}
-            className="mt-1 flex items-center gap-2.5 rounded-xl border border-dashed border-cx-border px-2 py-2 text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
+            className="mt-1 flex items-center gap-2.5 rounded-xl border border-dashed border-cx-border px-2 py-2 text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] disabled:opacity-50"
           >
             <span className="grid size-8 shrink-0 place-items-center rounded-lg"><Icon name="plus" size={16} /></span>
             添加 Agent

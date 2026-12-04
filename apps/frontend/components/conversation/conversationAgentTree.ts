@@ -348,7 +348,7 @@ function appOwnedSubagentRoots(view?: ConversationView | null): ConversationAgen
     startedAt: node.started_at,
     completedAt: node.completed_at,
     origin: node.origin || "app_owned",
-    childThreadId: node.thread_id || node.agent_id,
+    childThreadId: node.thread_id || (node.origin && node.origin !== "app_owned" ? null : node.agent_id),
     lineageDepth: node.depth ?? null,
     adapterId: node.adapter_id,
     accessMode: node.access_mode,
@@ -409,6 +409,14 @@ export function buildConversationAgentTree(
     source: agents.length ? "derived" : "none",
     revision: 0,
   };
+}
+
+export function openableDelegatedThreadIds(view: ConversationView | null | undefined, ownThreadId = ""): string[] {
+  if (!view) return [];
+  const ids = buildConversationAgentTree([], view).agents
+    .map((agent) => agent.childThreadId || "")
+    .filter((id) => id && id !== ownThreadId);
+  return [...new Set(ids)];
 }
 
 export function agentStatusLabel(status: string): string {

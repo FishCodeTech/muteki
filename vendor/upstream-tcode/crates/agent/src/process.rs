@@ -171,7 +171,7 @@ pub(crate) fn spawn_line_reader(
     error_prefix: Option<&'static str>,
     skip_empty: bool,
 ) -> (Receiver<ChildOutput>, std::io::Result<()>) {
-    let (sender, receiver) = smol::channel::unbounded();
+    let (sender, receiver) = smol::channel::bounded(256);
     let spawned = std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
@@ -337,6 +337,34 @@ mod tests {
             matches!(lines.recv_blocking().unwrap(), ChildOutput::Error(message) if message.starts_with("provider output:"))
         );
         assert!(lines.recv_blocking().is_err());
+    }
+
+    #[test]
+    fn bounded_line_reader_transfers_high_volume_without_deadlock() {
+        let count = 2000usize;
+        let mut payload = String::with_capacity(count * 16);
+        for i in 0..count {
+            payload.push_str(&format!("line-{i}\n"));
+        }
+        let (lines, spawned) = spawn_line_reader(
+            std::io::Cursor::new(payload.into_bytes()),
+            "test-bounded-high-vol",
+            None,
+            true,
+        );
+        spawned.unwrap();
+        let mut received = 0usize;
+        loop {
+            match lines.recv_blocking().unwrap() {
+                ChildOutput::Line(line) => {
+                    assert_eq!(line, format!("line-{received}"));
+                    received += 1;
+                }
+                ChildOutput::Eof => break,
+                ChildOutput::Error(err) => panic!("unexpected error: {err}"),
+            }
+        }
+        assert_eq!(received, count);
     }
 }
 

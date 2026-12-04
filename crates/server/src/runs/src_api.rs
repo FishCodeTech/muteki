@@ -64,6 +64,15 @@ pub(crate) fn agent_forbidden_record_kind(kind: &str) -> bool {
 pub(crate) fn supports_domain_command(kind: &str) -> bool {
     domain_command::supported(kind)
 }
+pub fn normalize_report_draft_payload(raw: &Value) -> Value {
+    domains::normalize_report_draft_payload(raw)
+}
+pub fn normalize_report_template_id(raw: &str) -> String {
+    domains::normalize_report_template_id(raw)
+}
+pub fn normalize_workbench_focus_request(body: &Value) -> Result<Value, String> {
+    domains::normalize_workbench_focus_request(body).map_err(|error| error.message)
+}
 pub(crate) fn agent_allowed_command(kind: &str) -> bool {
     domain_command::agent_allowed(kind)
 }
@@ -396,20 +405,52 @@ pub fn worker_surface_context(s: &AppState, id: &str) -> Result<Value, String> {
         .map_err(|(status, body)| format!("SRC coverage audit failed ({status}): {body}"))?;
     let critical = audit["critical_unresolved_items"].as_array().cloned().unwrap_or_default();
     let blockers = audit["open_blockers"].as_array().cloned().unwrap_or_default();
-    if latest.is_none() && critical.is_empty() && blockers.is_empty() { return Ok(Value::Null); }
-    // Keep the selected record and its payload intact, including source IDs,
-    // parameters, all ID-flow consumers, and the persisted version/reference.
-    Ok(json!({"taskId":id,"businessContext":latest,
-        "unresolvedHighPriorityHypotheses":critical,"openTargetBlockers":blockers}))
+    let identities = domains::list_identities(s, id)
+        .ok()
+        .and_then(|v| v["items"].as_array().cloned())
+        .unwrap_or_default();
+    let proxy = domains::proxy_bridge_status(s, id).ok().map(|st| {
+        json!({
+            "listening": st["listening"],
+            "host": st["host"],
+            "port": st["port"],
+            "ca_fingerprint_sha256": st["ca_fingerprint_sha256"],
+            "in_scope_count": st["in_scope_count"],
+            "capture_context_id": st["capture_context_id"],
+        })
+    });
+    let graph_summary = domains::task_graph_summary(s, id);
+    let graph_non_empty = graph_summary["fact_count"].as_u64().unwrap_or(0) > 0
+        || graph_summary["dead_end_count"].as_u64().unwrap_or(0) > 0
+        || graph_summary["hypothesis_count"].as_u64().unwrap_or(0) > 0
+        || graph_summary["directive_count"].as_u64().unwrap_or(0) > 0;
+    let proxy_listening = proxy.as_ref().is_some_and(|p| p["listening"] == true);
+    if latest.is_none()
+        && critical.is_empty()
+        && blockers.is_empty()
+        && identities.is_empty()
+        && !proxy_listening
+        && !graph_non_empty
+    {
+        return Ok(Value::Null);
+    }
+    Ok(json!({
+        "taskId": id,
+        "businessContext": latest,
+        "unresolvedHighPriorityHypotheses": critical,
+        "openTargetBlockers": blockers,
+        "identities": identities,
+        "executionProxy": proxy,
+        "taskGraph": graph_summary,
+    }))
 }
 
 fn records_with_rowid(s: &AppState, id: &str, kind: &str) -> Api<Vec<(i64, Value)>> {
     task(s, id)?;
-    Ok(s.store.list_inserted_with_rowid(RECORDS).map_err(db)?
+    Ok(s.store.list_src_live_records_with_rowid(id, "").map_err(db)?
         .into_iter()
         .map(|(rowid, stored)| (rowid, stored["values"].clone()))
-        .filter(|(_, row)| row["task_id"] == id
-            && (kind.is_empty() || kind_matches(row["kind"].as_str().unwrap_or(""), kind)))
+        .filter(|(_, row)| kind.is_empty() || kind_matches(row["kind"].as_str().unwrap_or(""), kind))
         .collect())
 }
 fn save_rec(
@@ -773,20 +814,15 @@ fn worker_configuration(s: &AppState, task_id: &str, run_id: &str) -> Api<Value>
 }
 fn full_task(s: &AppState, id: &str) -> Api<Value> {
     let mut row = task(s, id)?;
-    let all = records(s, id, "")?;
-    row["run_count"] = json!(
-        all.iter()
-            .filter(|record| record["kind"] == "run_binding")
-            .count()
-    );
-    if let Some(lifecycle) = all
-        .iter()
-        .rev()
-        .find(|record| record["kind"] == "task_lifecycle")
-    {
+    let run_count = s
+        .store
+        .src_live_record_count_by_kind(id, "run_binding")
+        .map_err(db)?;
+    row["run_count"] = json!(run_count);
+    if let Some(lifecycle) = records(s, id, "task_lifecycle")?.into_iter().last() {
         row["lifecycle"] = lifecycle["payload"].clone();
     }
-    if let Some(tombstone) = all.iter().rev().find(|record| record["kind"] == "task_tombstone") {
+    if let Some(tombstone) = records(s, id, "task_tombstone")?.into_iter().last() {
         row["lifecycle"] = tombstone["payload"].clone();
         row["chat_configuration"] = Value::Null;
         row["worker_configurations"] = json!([]);
@@ -798,13 +834,11 @@ fn full_task(s: &AppState, id: &str) -> Api<Value> {
         .unwrap_or("")
         .to_owned();
     row["chat_configuration"] = chat_configuration(s, id, &thread_id)?;
-    row["worker_configurations"] = json!(
-        all.iter()
-            .filter(
-                |record| record["kind"] == "model_config" && record["payload"]["role"] == "worker"
-            )
-            .collect::<Vec<_>>()
-    );
+    let workers: Vec<Value> = records(s, id, "model_config")?
+        .into_iter()
+        .filter(|record| record["payload"]["role"] == "worker")
+        .collect();
+    row["worker_configurations"] = json!(workers);
     row["watermarks"] = json!(source_watermarks(s, id)?);
     Ok(public_task(row))
 }
@@ -835,18 +869,7 @@ fn task_event_watermark(s: &AppState, id: &str) -> Api<u64> {
         .store
         .chat_event_watermark()
         .map_err(db)?;
-    let record_rev_sum: u64 = s
-        .store
-        .list_src_live_records(id, "")
-        .map_err(db)?
-        .into_iter()
-        .map(|stored| {
-            stored["version"]
-                .as_u64()
-                .or_else(|| stored["values"]["revision"].as_u64())
-                .unwrap_or(1)
-        })
-        .sum();
+    let record_rev_sum = s.store.src_live_version_sum(id).map_err(db)?;
     Ok(head_seq.saturating_add(record_rev_sum).max(platform_wm))
 }
 fn source_truthy(value: &Value) -> bool {
@@ -884,18 +907,7 @@ fn source_record_list(s: &AppState, id: &str, p: &Value, agent: bool, scope: &st
     if !(1..=1000).contains(&limit) {
         return Err(Error::new(StatusCode::BAD_REQUEST, "query.invalid_limit", "limit must be between 1 and 1000"));
     }
-    let rows: Vec<(i64, Value)> = records_with_rowid(s, id, kind)?
-        .into_iter()
-        .filter(|(_, row)| {
-            p["parent_id"]
-                    .as_str()
-                    .is_none_or(|parent| row["parent_id"] == parent)
-                && (!agent
-                    || !row["kind"]
-                        .as_str()
-                        .is_some_and(agent_forbidden_record_kind))
-        })
-        .collect();
+    let parent = p["parent_id"].as_str();
     let raw_cursor = p.get("cursor").filter(|value| source_truthy(value))
         .or_else(|| p.get("after_cursor").filter(|value| source_truthy(value)));
     let cursor = match raw_cursor {
@@ -903,11 +915,54 @@ fn source_record_list(s: &AppState, id: &str, p: &Value, agent: bool, scope: &st
         Some(Value::String(value)) => value.as_str(),
         _ => return Err(Error::new(StatusCode::BAD_REQUEST, "query.cursor_invalid", "malformed event cursor")),
     };
-    let aggregate_id = format!("{id}:{kind}:{}", p["parent_id"].as_str().unwrap_or(""));
+    let aggregate_id = format!("{id}:{kind}:{}", parent.unwrap_or(""));
     let after = cursors::after(s, cursor, "src-record", &aggregate_id, scope)?;
-    let total = rows.len();
-    let mut matching: Vec<_> = rows.into_iter().filter(|(rowid, _)| *rowid > after)
-        .take(limit as usize + 1).collect();
+    let exclude_kinds = if agent && kind.is_empty() {
+        AGENT_FORBIDDEN_RECORDS
+    } else {
+        &[]
+    };
+    let total = s
+        .store
+        .count_src_live_records_filtered(id, kind, parent, exclude_kinds)
+        .map_err(db)?;
+    let wanted = limit as usize + 1;
+    let mut matching = Vec::new();
+    let mut scan_after = after;
+    while matching.len() < wanted {
+        let need = wanted - matching.len();
+        let batch = if parent.is_some() || (agent && kind.is_empty()) {
+            (need * 4).clamp(64, 1000)
+        } else {
+            need
+        };
+        let page = s
+            .store
+            .list_src_live_records_page(id, kind, scan_after, batch)
+            .map_err(db)?;
+        if page.is_empty() {
+            break;
+        }
+        let fetched = page.len();
+        for (rowid, stored) in page {
+            scan_after = rowid;
+            let row = stored["values"].clone();
+            let keep = parent.is_none_or(|p_id| row["parent_id"] == p_id)
+                && (!agent
+                    || !row["kind"]
+                        .as_str()
+                        .is_some_and(agent_forbidden_record_kind));
+            if keep {
+                matching.push((rowid, row));
+                if matching.len() >= wanted {
+                    break;
+                }
+            }
+        }
+        if fetched < batch {
+            break;
+        }
+    }
     let has_more = matching.len() > limit as usize;
     matching.truncate(limit as usize);
     let next_cursor = if has_more {
@@ -949,22 +1004,39 @@ fn research_record_list(s: &AppState, id: &str, p: &Value, agent: bool) -> Api<V
     let limit = number("limit", 100)?.clamp(1, 1001) as usize;
     let after = number("after_rowid", 0)?;
     let mut rows = Vec::new();
-    for (rowid, stored) in s.store.list_inserted_with_rowid(RECORDS).map_err(db)? {
-        let row = &stored["values"];
-        if rowid <= after || row["task_id"] != id || (!kind.is_empty() && row["kind"] != kind) {
-            continue;
-        }
-        rows.push(row.clone());
-        if rows.len() == limit {
+    let mut cursor = after;
+    loop {
+        let fetch_limit = if agent && kind.is_empty() {
+            (limit.saturating_sub(rows.len()) * 2).max(64).min(2000)
+        } else {
+            limit
+        };
+        let page = s
+            .store
+            .list_src_live_records_page(id, kind, cursor, fetch_limit)
+            .map_err(db)?;
+        if page.is_empty() {
             break;
         }
-    }
-    if agent {
-        rows.retain(|row| {
-            !row["kind"]
-                .as_str()
-                .is_some_and(agent_forbidden_record_kind)
-        });
+        let full_page = page.len() == fetch_limit;
+        for (rowid, stored) in page {
+            cursor = cursor.max(rowid);
+            let row = &stored["values"];
+            if agent
+                && row["kind"]
+                    .as_str()
+                    .is_some_and(agent_forbidden_record_kind)
+            {
+                continue;
+            }
+            rows.push(row.clone());
+            if rows.len() == limit {
+                break;
+            }
+        }
+        if rows.len() >= limit || !full_page {
+            break;
+        }
     }
     Ok(json!(rows))
 }
@@ -1088,17 +1160,86 @@ fn targets(v: &Value) -> Api<Vec<String>> {
     }
     Ok(out)
 }
-fn target_matches(target: &str, allowed: &str) -> bool {
+fn host_matches_scope(target_host: &str, scope_host: &str, wildcard_subdomains: bool) -> bool {
+    let target_host = target_host.trim_end_matches('.');
+    let scope_host = scope_host.trim_end_matches('.');
+    if wildcard_subdomains {
+        let ah = target_host.to_ascii_lowercase();
+        let bh = scope_host.to_ascii_lowercase();
+        ah == bh || ah.ends_with(&format!(".{bh}"))
+    } else {
+        target_host.eq_ignore_ascii_case(scope_host)
+    }
+}
+pub(super) fn host_in_scope(host: &str, port: u16, scheme: &str, allowed: &str) -> bool {
+    let Ok((b, wildcard_subdomains)) = parse_scope_url(allowed) else {
+        return false;
+    };
+    let Some(bh) = b.host_str() else {
+        return false;
+    };
+    b.scheme() == scheme
+        && b.port_or_known_default() == Some(port)
+        && host_matches_scope(host, bh, wildcard_subdomains)
+}
+fn normalize_scope_root(raw_root: &str) -> String {
+    if raw_root == "/*" {
+        "/".to_owned()
+    } else if let Some(prefix) = raw_root.strip_suffix("/*") {
+        format!("{prefix}/")
+    } else {
+        raw_root.to_owned()
+    }
+}
+fn path_matches_scope_root(path: &str, raw_root: &str) -> bool {
+    let root = normalize_scope_root(raw_root);
+    path == root
+        || (root.ends_with('/') && path.starts_with(&root))
+        || (path.starts_with(&root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+pub(super) fn validate_excluded_target(raw: &str) -> Api<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::invalid("excluded target must not be empty"));
+    }
+    if trimmed.starts_with('/') {
+        return Ok(());
+    }
+    if !trimmed.contains("://") {
+        parse_scope_url(&format!("https://{trimmed}"))?;
+        return Ok(());
+    }
+    parse_scope_url(trimmed)?;
+    Ok(())
+}
+pub(super) fn whole_host_excluded(host: &str, port: u16, scheme: &str, excluded: &str) -> bool {
+    let trimmed = excluded.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    let normalized = if !trimmed.contains("://") {
+        format!("{scheme}://{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let Ok((b, wildcard_subdomains)) = parse_scope_url(&normalized) else {
+        return false;
+    };
+    let Some(bh) = b.host_str() else {
+        return false;
+    };
+    b.scheme() == scheme
+        && b.port_or_known_default() == Some(port)
+        && b.path() == "/"
+        && b.query().is_none()
+        && host_matches_scope(host, bh, wildcard_subdomains)
+}
+pub(in crate::runs) fn target_matches(target: &str, allowed: &str) -> bool {
     let (Ok(a), Ok((b, wildcard_subdomains))) = (parse_url(target), parse_scope_url(allowed)) else {
         return false;
     };
     let host_ok = match (a.host_str(), b.host_str()) {
-        (Some(ah), Some(bh)) if wildcard_subdomains => {
-            let ah = ah.trim_end_matches('.').to_ascii_lowercase();
-            let bh = bh.trim_end_matches('.').to_ascii_lowercase();
-            ah == bh || ah.ends_with(&format!(".{bh}"))
-        }
-        (Some(ah), Some(bh)) => ah.eq_ignore_ascii_case(bh),
+        (Some(ah), Some(bh)) => host_matches_scope(ah, bh, wildcard_subdomains),
         _ => false,
     };
     if a.scheme() != b.scheme()
@@ -1107,12 +1248,25 @@ fn target_matches(target: &str, allowed: &str) -> bool {
     {
         return false;
     }
-    let root = b.path();
-    let path = a.path();
-    (path == root
-        || (root.ends_with('/') && path.starts_with(root))
-        || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/')))
+    path_matches_scope_root(a.path(), b.path())
         && (b.query().is_none() || a.query() == b.query())
+}
+pub(in crate::runs) fn excluded_target_matches(target: &str, excluded: &str) -> bool {
+    let ex = excluded.trim();
+    if ex.is_empty() {
+        return false;
+    }
+    let Ok(a) = parse_url(target) else {
+        return false;
+    };
+    if ex.starts_with('/') {
+        return path_matches_scope_root(a.path(), ex);
+    }
+    if !ex.contains("://") {
+        let with_scheme = format!("{}://{ex}", a.scheme());
+        return target_matches(target, &with_scheme);
+    }
+    target_matches(target, ex)
 }
 fn in_policy(p: &Value, url: &str) -> bool {
     p["authorized_targets"].as_array().is_some_and(|r| {
@@ -1120,7 +1274,7 @@ fn in_policy(p: &Value, url: &str) -> bool {
             .any(|v| v.as_str().is_some_and(|s| target_matches(url, s)))
     }) && !p["excluded_targets"].as_array().is_some_and(|r| {
         r.iter()
-            .any(|v| v.as_str().is_some_and(|s| target_matches(url, s)))
+            .any(|v| v.as_str().is_some_and(|s| excluded_target_matches(url, s)))
     })
 }
 
@@ -1164,11 +1318,88 @@ pub fn bound_contract(s: &AppState, run_id: &str, challenge: &Value) -> Result<V
     {
         return Err("SRC 授权契约已过期或不匹配".to_owned());
     }
-    let expected = runs::pentest::compile_src_contract(
-        contract["goal"].as_str().unwrap_or(""),
-        target,
-        &[target.to_owned()],
-    )?;
+    let is_legacy_single = contract["authorization"]["scope"] == json!([target])
+        && contract["authorization"]["excluded_targets"].is_null()
+        && contract["focus_targets"].is_null()
+        && contract["seed_refs"].is_null()
+        && contract["identity_refs"].is_null()
+        && contract["sandbox"].is_null();
+    let expected = if is_legacy_single {
+        runs::pentest::compile_src_contract(
+            contract["goal"].as_str().unwrap_or(""),
+            target,
+            &[target.to_owned()],
+        )?
+    } else {
+        let scope: Vec<String> = contract["authorization"]["scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let policy_targets: Vec<String> = policy["authorized_targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let task_targets: Vec<String> = task["input"]["authorization"]["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for item in &scope {
+            let p_ok = policy_targets
+                .iter()
+                .any(|allowed| item == allowed || target_matches(item, allowed));
+            let t_ok = task_targets
+                .iter()
+                .any(|allowed| item == allowed || target_matches(item, allowed));
+            if !p_ok || !t_ok {
+                return Err("SRC 授权契约范围超出当前策略或任务授权".to_owned());
+            }
+        }
+        let excluded: Vec<String> = contract["authorization"]["excluded_targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for p_ex in policy["excluded_targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !excluded.iter().any(|item| item == p_ex) {
+                return Err("SRC 授权契约缺少策略排除规则".to_owned());
+            }
+        }
+        let focus: Vec<String> = contract["focus_targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let seeds: Vec<Value> = contract["seed_refs"].as_array().cloned().unwrap_or_default();
+        let idents: Vec<String> = contract["identity_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        runs::pentest::compile_src_contract_with_options(
+            contract["goal"].as_str().unwrap_or(""),
+            target,
+            &scope,
+            &excluded,
+            &focus,
+            &seeds,
+            &idents,
+            &contract["sandbox"],
+        )?
+    };
     if expected != *contract {
         return Err("SRC 授权契约内容不匹配".to_owned());
     }
@@ -1296,11 +1527,12 @@ fn validate_src_project_id(s: &AppState, project_id: &str) -> Result<(), Error> 
 async fn create_task_transaction(s: &Arc<AppState>, body: &Value, generic: Option<&task_creation::Context>) -> Api<Value> {
     if let Some(context) = generic && let Some(receipt) = context.replay(s)? { return Ok(receipt); }
     let actor_id = generic.map(|ctx| ctx.actor_id.as_str()).unwrap_or("local-operator");
-    let title = body["title"]
+    let explicit_title = body["title"]
         .as_str()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("SRC 赏金研究");
+        .filter(|value| !value.is_empty());
+    let title = explicit_title.unwrap_or("SRC 赏金研究");
+    let title_source = if explicit_title.is_some() { "user" } else { "fallback" };
     let goal = body["goal"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -1372,8 +1604,8 @@ async fn create_task_transaction(s: &Arc<AppState>, body: &Value, generic: Optio
         return Ok(r);
     }
     let id = format!("task-{}", uuid::Uuid::new_v4().simple());
-    let thread = format!("thr-{}", uuid::Uuid::new_v4().simple());
-    let mut thread_body = json!({"command_id":cmd,"thread_id":thread,"title":title,"title_source":"user",
+    let thread = uuid::Uuid::new_v4().to_string();
+    let mut thread_body = json!({"command_id":cmd,"thread_id":thread,"title":title,"title_source":title_source,
         "project_id":project_id,"runtime":body.get("runtime").cloned().unwrap_or_else(||json!({}))});
     if thread_body["project_id"].is_null() {
         thread_body.as_object_mut().unwrap().remove("project_id");
@@ -1387,7 +1619,7 @@ async fn create_task_transaction(s: &Arc<AppState>, body: &Value, generic: Optio
     if let Some(arr) = row["input"]["authorization"]["excluded_targets"].as_array() {
         for item in arr {
             if let Some(raw) = item.as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                parse_scope_url(raw)?;
+                validate_excluded_target(raw)?;
                 if !excluded.iter().any(|v| v == raw) {
                     excluded.push(raw.to_owned());
                 }
@@ -1676,6 +1908,73 @@ pub(crate) fn resolve_authorized_src_caller(
     thread_id: &str,
 ) -> Api<Option<AuthorizedSrcCaller>> {
     resolve_authorized_src_caller_from_store(&s.store, thread_id)
+}
+
+pub(crate) fn task_project_id_from_doc(task: &Value) -> Option<&str> {
+    task["project_id"]
+        .as_str()
+        .or_else(|| task["binding"]["project_id"].as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn same_src_project_task(
+    store: &crate::store::Store,
+    caller_task: &Value,
+    target_task_id: &str,
+) -> Result<bool, Error> {
+    if caller_task["task_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id == target_task_id)
+    {
+        return Ok(true);
+    }
+    let Some(caller_pid) = task_project_id_from_doc(caller_task) else {
+        return Ok(false);
+    };
+    let Some(target_task) = store.get(TASKS, target_task_id).map_err(db)? else {
+        return Ok(false);
+    };
+    if target_task["lifecycle"]["state"].as_str() == Some("destroyed") {
+        return Ok(false);
+    }
+    Ok(task_project_id_from_doc(&target_task) == Some(caller_pid))
+}
+
+pub(crate) fn same_src_project_task_ids(
+    store: &crate::store::Store,
+    caller_task: &Value,
+) -> Result<Vec<String>, Error> {
+    let caller_id = caller_task["task_id"].as_str().unwrap_or("").trim();
+    let Some(caller_pid) = task_project_id_from_doc(caller_task) else {
+        return Ok(if caller_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![caller_id.to_owned()]
+        });
+    };
+    let mut ids: Vec<String> = store
+        .list(TASKS)
+        .map_err(db)?
+        .into_iter()
+        .filter(|row| {
+            row["lifecycle"]["state"].as_str() != Some("destroyed")
+                && task_project_id_from_doc(row) == Some(caller_pid)
+        })
+        .filter_map(|row| {
+            row["task_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() && !caller_id.is_empty() {
+        ids.push(caller_id.to_owned());
+    }
+    Ok(ids)
 }
 
 pub(crate) fn check_delegated_ref_access(
@@ -2027,6 +2326,94 @@ pub(crate) fn src_thread_instructions(s: &AppState, tid: &str) -> String {
     domains::src_thread_instructions(s, tid)
 }
 
+pub(crate) fn get_src_task_doc(s: &AppState, id: &str) -> Result<Option<Value>, String> {
+    Ok(task(s, id).ok())
+}
+
+pub(crate) fn scoped_execution_task_id(s: &AppState, tid: &str) -> Option<String> {
+    let caller = resolve_authorized_src_caller(s, tid).ok().flatten()?;
+    if caller
+        .delegation
+        .as_ref()
+        .and_then(|d| d["profile"].as_str())
+        == Some("scoped_execution")
+    {
+        Some(caller.task_id)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn worker_src_identities(s: &AppState, task_id: &str) -> Result<Value, (String, String)> {
+    domains::list_identities(s, task_id).map_err(|e| (e.code.to_owned(), e.message))
+}
+
+pub(crate) fn worker_src_traffic_search(
+    s: &AppState,
+    task_id: &str,
+    params: &Value,
+) -> Result<Value, (String, String)> {
+    domains::search_traffic(s, task_id, params).map_err(|e| (e.code.to_owned(), e.message))
+}
+
+pub(crate) fn worker_src_oast_mint(
+    s: &AppState,
+    task_id: &str,
+    body: &Value,
+) -> Result<Value, (String, String)> {
+    domains::mint_oast_token(s, task_id, body).map_err(|e| (e.code.to_owned(), e.message))
+}
+
+pub(crate) fn worker_src_oast_poll(
+    s: &AppState,
+    task_id: &str,
+    body: &Value,
+) -> Result<Value, (String, String)> {
+    domains::poll_oast(s, task_id, body).map_err(|e| (e.code.to_owned(), e.message))
+}
+
+pub(crate) fn worker_src_graph_query(
+    s: &AppState,
+    task_id: &str,
+    params: &Value,
+) -> Result<Value, (String, String)> {
+    domains::query_task_graph(s, task_id, params).map_err(|e| (e.code.to_owned(), e.message))
+}
+
+pub fn src_turn_context_delta(
+    s: &AppState,
+    tid: &str,
+    session_slot: &mut Value,
+) -> Option<(String, Value)> {
+    domains::src_turn_context_delta(s, tid, session_slot)
+}
+
+pub async fn ensure_task_execution_proxy(
+    s: Arc<AppState>,
+    task_id: &str,
+    allow_lan: bool,
+) -> Result<Value, String> {
+    domains::ensure_proxy_running(s, task_id, allow_lan)
+        .await
+        .map_err(|error| format!("{}: {}", error.code, error.message))
+}
+
+pub(crate) fn ingest_browser_network_logs(
+    s: &AppState,
+    thread_id: &str,
+    entries: &[Value],
+) -> Value {
+    let Ok(Some(caller)) = resolve_authorized_src_caller(s, thread_id) else {
+        return Value::Null;
+    };
+    domains::ingest_browser_network_logs(s, &caller.task_id, entries)
+        .unwrap_or_else(|error| json!({"error": {"code": error.code, "message": error.message}}))
+}
+
+pub fn normalize_project_memory_text(raw: &str) -> String {
+    domains::normalize_project_memory_text(raw)
+}
+
 pub(crate) fn task_for_thread(s: &AppState, thread_id: &str) -> Result<Value, (StatusCode, Value)> {
     match resolve_authorized_src_caller(s, thread_id) {
         Ok(Some(caller)) => Ok(caller.task),
@@ -2048,17 +2435,12 @@ fn query(s: &AppState, id: &str, kind: &str, p: &Value) -> Api<Value> {
         return domains::query(s, id, kind, p);
     }
     task(s, id)?;
-    let all = records(s, id, "")?;
-    let of_kind =
-        |k: &str| -> Vec<Value> { all.iter().filter(|v| v["kind"] == k).cloned().collect() };
-    let payloads =
-        |k: &str| -> Vec<Value> { of_kind(k).iter().map(|v| v["payload"].clone()).collect() };
     match kind {
         "src.task.get" => full_task(s, id),
         "src.task.list" => Ok(json!(tasks(s).map_err(db)?)),
         "src.run.list" => {
             let mut out = Vec::new();
-            for v in of_kind("run_binding") {
+            for v in records(s, id, "run_binding")? {
                 out.push(v["payload"].clone());
             }
             Ok(json!(out))
@@ -2070,7 +2452,7 @@ fn query(s: &AppState, id: &str, kind: &str, p: &Value) -> Api<Value> {
         "src.execution.capabilities" => capabilities_projection(s, id),
         "src.workbench.snapshot" => {
             let mut slices = serde_json::Map::new();
-            for row in of_kind("workbench_slice") {
+            for row in records(s, id, "workbench_slice")? {
                 if let Some(k) = row["natural_key"].as_str() {
                     slices.insert(k.to_owned(),json!({"revision":row["revision"],"updated_at":row["updated_at"],"client_id":row["payload"]["client_id"],"data":row["payload"]["data"]}));
                 }
@@ -2082,16 +2464,17 @@ fn query(s: &AppState, id: &str, kind: &str, p: &Value) -> Api<Value> {
         }
         "src.workbench.slice.get" => {
             let slice = require(p, "slice")?;
-            let row = of_kind("workbench_slice")
-                .into_iter()
-                .find(|v| v["natural_key"] == slice)
-                .ok_or_else(|| {
+            let row = rec(s, id, "workbench_slice", slice).map_err(|error| {
+                if error.status == StatusCode::NOT_FOUND {
                     Error::new(
                         StatusCode::NOT_FOUND,
                         "src.slice_not_found",
                         "工作台切片不存在",
                     )
-                })?;
+                } else {
+                    error
+                }
+            })?;
             Ok(
                 json!({"slice":slice,"revision":row["revision"],"updated_at":row["updated_at"],"client_id":row["payload"]["client_id"],"data":row["payload"]["data"]}),
             )
@@ -2104,14 +2487,18 @@ fn query(s: &AppState, id: &str, kind: &str, p: &Value) -> Api<Value> {
             domains::workbench_record_query(s, id, kind, p),
         "src.workbench.asset.bulk" => domains::asset_bulk(s, id, p),
         "src.asset.query" => domains::query(s, id, kind, p),
-        "src.research.plan" => payloads("research_plan").pop().ok_or_else(|| {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "src.plan_not_found",
-                "研究计划不存在",
-            )
-        }),
-        "src.monitor.list" => of_kind("monitor")
+        "src.research.plan" => records(s, id, "research_plan")?
+            .into_iter()
+            .last()
+            .map(|row| row["payload"].clone())
+            .ok_or_else(|| {
+                Error::new(
+                    StatusCode::NOT_FOUND,
+                    "src.plan_not_found",
+                    "研究计划不存在",
+                )
+            }),
+        "src.monitor.list" => records(s, id, "monitor")?
             .into_iter()
             .map(|row| domains::monitor_get(s, id, &json!({"monitor_id":row["natural_key"]})))
             .collect::<Api<Vec<_>>>()
@@ -2179,6 +2566,7 @@ pub async fn command_view(s: Arc<AppState>, id: &str, kind: &str, body: &Value) 
             | "src.workbench.history.revert"
             | "src.workbench.report.draft.save"
             | "src.workbench.report.draft.discard"
+            | "src.workbench.ui.focus"
             | "src.workbench.suggestion.propose"
             | "src.workbench.suggestion.resolve"
             | "src.workbench.asset.importance"
@@ -2282,6 +2670,10 @@ pub async fn command_view(s: Arc<AppState>, id: &str, kind: &str, body: &Value) 
             | "src.exchange.draft.save"
             | "src.exchange.draft.execute"
             | "src.exchange.differential_probe"
+            | "src.http.send"
+            | "src.identity.diff"
+            | "src.run.deep_dive"
+            | "src.graph.commit"
     ) {
         let command_id = body["command_id"]
             .as_str()
@@ -2544,7 +2936,6 @@ pub fn spawn_monitor_loop(state:Arc<AppState>){
                 let Some(id) = task["task_id"].as_str() else {
                     continue;
                 };
-                let _ = domains::sync_inspection(&state, id);
                 let _ = domains::coordination_wake(state.clone(), id).await;
                 if state.store.get("system", &format!("src-monitor-scheduler:{id}"))
                     .ok().flatten().is_some_and(|health| health["state"] == "stopped") {
@@ -2692,7 +3083,7 @@ fn policy_candidate(s: &AppState, id: &str, body: &Value, actor_id: &str) -> Api
         return Err(Error::invalid("excluded_targets must be an array"));
     }
     for row in next["excluded_targets"].as_array().unwrap() {
-        parse_scope_url(
+        validate_excluded_target(
             row.as_str()
                 .ok_or_else(|| Error::invalid("excluded target must be a URL"))?,
         )?;
@@ -3251,13 +3642,21 @@ fn ensure_run(s: &AppState, id: &str, body: &Value) -> Api<Value> {
         "media_type":"application/json","size":contract_bytes.len(),"task_id":id,
         "source_run_id":run_id,"source_event_seq":null,"version":1,"original":true,
         "complete":"complete","name":artifact_name});
-    let stored_artifact = json!({"artifact_id":artifact_id,"sha256":contract_sha256,
-        "media_type":"application/json","size":contract_bytes.len(),"task_id":id,
-        "source_run_id":run_id,"source_event_seq":null,"version":1,"original":true,
-        "complete":"complete","name":artifact_name,
-        "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&contract_bytes),
-        "created_at":now()});
-    let binding = json!({"schema_version":1,
+    let mut extra = serde_json::Map::new();
+    extra.insert("source_run_id".into(), json!(run_id));
+    extra.insert("source_event_seq".into(), Value::Null);
+    extra.insert("original".into(), json!(true));
+    extra.insert("complete".into(), json!("complete"));
+    let stored_artifact = domains::build_cas_artifact_row(
+        s,
+        id,
+        &artifact_id,
+        &contract_bytes,
+        &artifact_name,
+        "application/json",
+        Some(extra),
+    )?;
+    let mut binding = json!({"schema_version":1,
         "binding_id":format!("srunbind-{}",uuid::Uuid::new_v4().simple()),
         "task_id":id,"thread_id":t["binding"]["thread_id"],"run_id":run_id,
         "binding_key":binding_key,"binding_revision":revision,
@@ -3267,6 +3666,24 @@ fn ensure_run(s: &AppState, id: &str, body: &Value) -> Api<Value> {
         "source_message_id":body["source_message_id"].as_str().unwrap_or(""),
         "related_run_ids":[],"created_at":now(),"target_url":target,
         "contract":contract,"contract_artifact":contract_artifact});
+    if body["focus_targets"].as_array().is_some_and(|a| !a.is_empty()) {
+        binding["focus_targets"] = body["focus_targets"].clone();
+    }
+    if body["exclude_paths"].as_array().is_some_and(|a| !a.is_empty()) {
+        binding["exclude_paths"] = body["exclude_paths"].clone();
+    }
+    if body["seed_refs"].as_array().is_some_and(|a| !a.is_empty()) {
+        binding["seed_refs"] = body["seed_refs"].clone();
+    }
+    if body["identity_refs"].as_array().is_some_and(|a| !a.is_empty()) {
+        binding["identity_refs"] = body["identity_refs"].clone();
+    }
+    if body["sandbox"].is_object() && body["sandbox"] != json!({}) {
+        binding["sandbox"] = body["sandbox"].clone();
+    }
+    if body["scope_all_task_targets"] == true {
+        binding["scope_all_task_targets"] = json!(true);
+    }
     loop {
         if let Some(saved)=s.store.get(RECORDS,&rid).map_err(db)?{return replay_src_run(s,id,&saved["values"]["payload"],revision,target,target_version);}
         let mut run = before_run.clone();
@@ -3370,8 +3787,87 @@ async fn start_command(s: &Arc<AppState>, id: &str, body: &Value) -> Api<Value> 
         })
         .or_else(|| t["input"]["goal"].as_str())
         .unwrap_or("核验目标安全性");
-    let contract = runs::pentest::compile_src_contract(goal, target, &[target.to_owned()])
-        .map_err(|e| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "src.contract_invalid", e))?;
+    let str_vec = |primary: &Value, fallback: &Value| -> Vec<String> {
+        primary
+            .as_array()
+            .or_else(|| fallback.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect()
+    };
+    let focus_targets = str_vec(&body["focus_targets"], &binding["focus_targets"]);
+    let exclude_paths = str_vec(&body["exclude_paths"], &binding["exclude_paths"]);
+    let mut excluded_targets: Vec<String> = p["excluded_targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    for ex in exclude_paths {
+        if !excluded_targets.contains(&ex) {
+            excluded_targets.push(ex);
+        }
+    }
+    let seed_refs = body["seed_refs"]
+        .as_array()
+        .or_else(|| binding["seed_refs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let identity_refs = str_vec(&body["identity_refs"], &binding["identity_refs"]);
+    let sandbox = if body["sandbox"].is_object() {
+        &body["sandbox"]
+    } else {
+        &binding["sandbox"]
+    };
+    let scope_all = body["scope_all_task_targets"] == true || binding["scope_all_task_targets"] == true;
+    let policy_targets: Vec<String> = p["authorized_targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    let use_policy_scope = scope_all
+        || !focus_targets.is_empty()
+        || policy_targets.iter().any(|t_item| t_item.contains('*') && target_matches(target, t_item));
+    let allowed_scope = if use_policy_scope && !policy_targets.is_empty() {
+        policy_targets
+            .into_iter()
+            .filter(|allowed| {
+                allowed == target
+                    || target_matches(target, allowed)
+                    || focus_targets.iter().any(|ft| ft == allowed || target_matches(ft, allowed))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![target.to_owned()]
+    };
+    let allowed_scope = if allowed_scope.is_empty() {
+        vec![target.to_owned()]
+    } else {
+        allowed_scope
+    };
+    let has_extended = allowed_scope != vec![target.to_owned()]
+        || !excluded_targets.is_empty()
+        || !focus_targets.is_empty()
+        || !seed_refs.is_empty()
+        || !identity_refs.is_empty()
+        || (sandbox.is_object() && *sandbox != json!({}));
+    let contract = if has_extended {
+        runs::pentest::compile_src_contract_with_options(
+            goal,
+            target,
+            &allowed_scope,
+            &excluded_targets,
+            &focus_targets,
+            &seed_refs,
+            &identity_refs,
+            sandbox,
+        )
+    } else {
+        runs::pentest::compile_src_contract(goal, target, &[target.to_owned()])
+    }
+    .map_err(|e| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "src.contract_invalid", e))?;
     if !runs::pentest::in_scope_url(target, &contract) {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
@@ -3448,6 +3944,7 @@ async fn start_command(s: &Arc<AppState>, id: &str, body: &Value) -> Api<Value> 
     let mut dispatch=body.clone();
     dispatch["kind"]=json!("swarm");dispatch["challenge"]=challenge;
     dispatch["coordinator"]=json!(true);dispatch["command_id"]=json!(command_id);
+    domains::seed_pentest_run_graph(s, id, run_id);
     let response = runs::start_run(State(s.clone()), Path(run_id.to_owned()), Json(dispatch)).await;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024)
@@ -3455,9 +3952,14 @@ async fn start_command(s: &Arc<AppState>, id: &str, body: &Value) -> Api<Value> 
         .map_err(db)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(db)?;
     if !status.is_success() {
+        let code = if value["code"].as_str() == Some("run.dispatch.planner_required") {
+            "run.dispatch.planner_required"
+        } else {
+            "src.start_failed"
+        };
         let mut error = Error::new(
             status,
-            "src.start_failed",
+            code,
             value["detail"].as_str().unwrap_or("SRC Run 启动失败"),
         );
         error.detail = value;
@@ -3477,6 +3979,165 @@ async fn start_command(s: &Arc<AppState>, id: &str, body: &Value) -> Api<Value> 
         )
         .map_err(db)?;
     Ok(result)
+}
+
+async fn deep_dive_command(s: &Arc<AppState>, id: &str, body: &Value) -> Api<Value> {
+    let t = task(s, id)?;
+    let p = policy(s, id)?;
+    let focus_targets: Vec<String> = body["focus_targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    let target = body["target_url"]
+        .as_str()
+        .or_else(|| body["target"].as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| focus_targets.first().cloned())
+        .or_else(|| {
+            p["authorized_targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|raw| parse_url(raw).is_ok())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| Error::invalid("target_url or valid focus_targets[0] URL is required"))?;
+    parse_url(&target)?;
+
+    let goal = body["goal"]
+        .as_str()
+        .or_else(|| body["question"].as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| t["input"]["goal"].as_str().unwrap_or("深入挖掘授权目标高价值漏洞"));
+
+    let mut seed_refs = body["seed_refs"].as_array().cloned().unwrap_or_default();
+    let seed_eids: Vec<String> = body["seed_exchange_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    if !seed_eids.is_empty() {
+        for r in domains::resolve_exchange_artifacts(s, id, &seed_eids)? {
+            seed_refs.push(r);
+        }
+    }
+    for seq in body["seed_fact_seqs"].as_array().into_iter().flatten() {
+        if let Some(n) = seq.as_i64() {
+            seed_refs.push(json!({ "task_graph_fact_seq": n }));
+        }
+    }
+
+    let exclude_paths: Vec<String> = body["exclude_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    let identity_refs: Vec<String> = body["identity_contexts"]
+        .as_array()
+        .or_else(|| body["identity_refs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+
+    let proxy_meta = domains::ensure_proxy_running(s.clone(), id, false).await?;
+    let redacted_proxy = json!({
+        "listening": proxy_meta["listening"],
+        "host": proxy_meta["host"],
+        "port": proxy_meta["port"],
+        "ca_fingerprint_sha256": proxy_meta["ca_fingerprint_sha256"],
+        "ca_path": proxy_meta["ca_path"],
+    });
+
+    let mut ensure_body = json!({
+        "target_url": target,
+        "question": goal,
+        "scope_all_task_targets": body["scope_all_task_targets"] != false,
+        "evidence_refs": seed_refs,
+    });
+    if let Some(bk) = body["binding_key"].as_str().filter(|v| !v.is_empty()) {
+        ensure_body["binding_key"] = json!(bk);
+    }
+    if !focus_targets.is_empty() {
+        ensure_body["focus_targets"] = json!(focus_targets);
+    }
+    if !exclude_paths.is_empty() {
+        ensure_body["exclude_paths"] = json!(exclude_paths);
+    }
+    if !seed_refs.is_empty() {
+        ensure_body["seed_refs"] = json!(seed_refs);
+    }
+    if !identity_refs.is_empty() {
+        ensure_body["identity_refs"] = json!(identity_refs);
+    }
+    if body["budget"].is_object() {
+        ensure_body["budget"] = body["budget"].clone();
+    }
+    if body["sandbox"].is_object() {
+        ensure_body["sandbox"] = body["sandbox"].clone();
+    }
+
+    let ensured = ensure_run(s, id, &ensure_body)?;
+    let run_id = ensured["binding"]["run_id"]
+        .as_str()
+        .ok_or_else(|| Error::conflict("ensured run missing run_id"))?
+        .to_owned();
+    domains::seed_pentest_run_graph(s, id, &run_id);
+
+    if body["auto_start"] == false {
+        return Ok(json!({
+            "run_id": run_id,
+            "started": false,
+            "binding": ensured["binding"],
+            "run": ensured["run"],
+            "execution_proxy": redacted_proxy,
+        }));
+    }
+
+    let mut start_body = json!({
+        "run_id": run_id,
+        "target_url": target,
+        "goal": goal,
+        "scope_all_task_targets": body["scope_all_task_targets"] != false,
+    });
+    if let Some(key) = body["idempotency_key"].as_str().filter(|v| !v.is_empty()) {
+        start_body["idempotency_key"] = json!(format!("deepdive:{key}"));
+    }
+    if !focus_targets.is_empty() {
+        start_body["focus_targets"] = json!(focus_targets);
+    }
+    if !exclude_paths.is_empty() {
+        start_body["exclude_paths"] = json!(exclude_paths);
+    }
+    if !seed_refs.is_empty() {
+        start_body["seed_refs"] = json!(seed_refs);
+    }
+    if !identity_refs.is_empty() {
+        start_body["identity_refs"] = json!(identity_refs);
+    }
+    if body["budget"].is_object() {
+        start_body["budget"] = body["budget"].clone();
+    }
+    if body["sandbox"].is_object() {
+        start_body["sandbox"] = body["sandbox"].clone();
+    }
+    let started = start_command(s, id, &start_body).await?;
+    Ok(json!({
+        "run_id": run_id,
+        "started": true,
+        "binding": ensured["binding"],
+        "receipt": started["output"]["receipt"],
+        "contract": started["output"]["contract"],
+        "execution_proxy": redacted_proxy,
+    }))
 }
 
 #[cfg(test)]
@@ -3776,9 +4437,7 @@ mod tests {
         assert_eq!(row["natural_key"],format!("src:{task_id}:source-binding"));
         assert_eq!(row["generation"],1);
         assert!(binding["binding_id"].as_str().unwrap().starts_with("srunbind-"));
-        let artifact_id = binding["contract_artifact"]["artifact_id"].as_str().unwrap();
-        let stored = state.store.get("src_artifacts",&format!("{task_id}:{artifact_id}"))
-            .unwrap().unwrap();
+        let stored = domains::verify_ref(&state, task_id, &binding["contract_artifact"]).unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(stored["data"].as_str().unwrap()).unwrap();
         assert_eq!(binding["target_contract_ref"],

@@ -1105,15 +1105,37 @@ fn logs(s: &AppState, id: &str, limit: usize) -> Result<Vec<String>> {
         }
     }
     paths.sort();
-    let mut lines = Vec::new();
-    for path in paths {
-        let raw = fs::read_to_string(path).unwrap_or_default();
-        lines.extend(raw.lines().map(str::to_owned));
+    let mut rev_lines: Vec<String> = Vec::new();
+    for path in paths.into_iter().rev() {
+        if rev_lines.len() >= limit {
+            break;
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let window: u64 = (limit.max(64) as u64).saturating_mul(4096).min(4 * 1024 * 1024);
+        let start = len.saturating_sub(window);
+        if start > 0 {
+            use std::io::{Seek, SeekFrom};
+            let _ = file.seek(SeekFrom::Start(start));
+        }
+        let mut raw = String::new();
+        use std::io::Read;
+        let _ = (&mut file).take(window + 1).read_to_string(&mut raw);
+        let mut file_lines = raw.lines();
+        if start > 0 {
+            let _ = file_lines.next();
+        }
+        for line in file_lines.rev() {
+            rev_lines.push(line.to_owned());
+            if rev_lines.len() >= limit {
+                break;
+            }
+        }
     }
-    if lines.len() > limit {
-        lines = lines.split_off(lines.len() - limit);
-    }
-    Ok(lines)
+    rev_lines.reverse();
+    Ok(rev_lines)
 }
 
 fn response(result: Result<Value>) -> Response {

@@ -1,6 +1,5 @@
 //! Project bound Run events into the SRC Task record stream.
 use super::*;
-use base64::Engine;
 use sha2::{Digest, Sha256};
 
 const EXTRACTOR: &str = "src.run-projection.v1";
@@ -120,10 +119,18 @@ fn project(s: &AppState, task_id: &str, run_id: &str, event: &Value) -> Api<bool
         let artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,
             "size":raw.len(),"name":name,"media_type":"application/json",
             "original":true,"complete":"complete","source_run_id":run_id,"source_event_seq":seq});
-        let stored_artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,
-            "size":raw.len(),"name":name,"media_type":"application/json",
-            "data":base64::engine::general_purpose::STANDARD.encode(raw),"created_at":now(),
-            "source_run_id":run_id,"source_event_seq":seq});
+        let mut extra = serde_json::Map::new();
+        extra.insert("source_run_id".into(), json!(run_id));
+        extra.insert("source_event_seq".into(), json!(seq));
+        let stored_artifact = domains::build_cas_artifact_row(
+            s,
+            task_id,
+            &artifact_id,
+            &raw,
+            &name,
+            "application/json",
+            Some(extra),
+        )?;
         let payload = json!({"source":data,"artifact":artifact,"event_type":event_type,
             "source_run_id":run_id,"source_event_seq":seq,"extractor_version":EXTRACTOR,
             "observed_at":data["occurred_at"]});
@@ -210,6 +217,7 @@ fn project(s: &AppState, task_id: &str, run_id: &str, event: &Value) -> Api<bool
                 &data,
                 candidate_entry.as_ref().map(|(cid, _, _)| cid.as_str()),
             );
+            domains::sync_task_graph_from_pentest_event(s, task_id, run_id, &data);
             return Ok(true);
         }
     }

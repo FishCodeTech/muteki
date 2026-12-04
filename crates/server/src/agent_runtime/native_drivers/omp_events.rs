@@ -105,6 +105,7 @@ impl Delegation {
                         "aborted" | "cancelled" => ItemStatus::Interrupted,
                         _ => ItemStatus::InProgress,
                     };
+                    let terminal = matches!(next, ItemStatus::Completed | ItemStatus::Failed | ItemStatus::Interrupted);
                     if kind == "subagent_lifecycle"
                         || *status == ItemStatus::InProgress
                         || next != ItemStatus::InProgress
@@ -131,8 +132,12 @@ impl Delegation {
                     {
                         *summary = Some(value.to_owned());
                     }
+                    let event_item = item.clone();
+                    events.push(AgentEvent::ItemUpdated(event_item));
+                    if terminal && self.agents.len() > 64 {
+                        self.agents.remove(id);
+                    }
                 }
-                events.push(AgentEvent::ItemUpdated(item.clone()));
             }
             "subagent_event" => {
                 let id = payload["id"].as_str()?;

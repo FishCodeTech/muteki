@@ -428,8 +428,8 @@ export function controlErrorText(cause: unknown, fallback: string): string {
   return fallback;
 }
 
-export async function fetchControlThread(threadId: string): Promise<ControlThreadGrant> {
-  return parse(await apiFetch(`/api/control/threads/${encodeURIComponent(threadId)}`), "读取控制状态");
+export async function fetchControlThread(threadId: string, signal?: AbortSignal): Promise<ControlThreadGrant> {
+  return parse(await apiFetch(`/api/control/threads/${encodeURIComponent(threadId)}`, signal ? { signal } : undefined), "读取控制状态");
 }
 
 export async function putThreadGrant(threadId: string, grant: ControlGrant | null): Promise<ControlThreadGrant> {

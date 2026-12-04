@@ -541,21 +541,21 @@ impl Process {
         let version = manifest["version"].as_str().unwrap_or("").to_owned();
         let id = manifest["id"].as_str().unwrap_or("").to_owned();
         let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
+            use tokio::io::AsyncReadExt;
+            let mut reader = stderr;
             let mut file = tokio::fs::File::create(log_path).await.ok();
             let mut size = 0u64;
-            let mut line = Vec::new();
+            let mut buf = [0u8; 8192];
             loop {
-                line.clear();
-                match reader.read_until(b'\n', &mut line).await {
+                match reader.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        size += line.len() as u64;
+                    Ok(n) => {
+                        size = size.saturating_add(n as u64);
                         if size > 64 * 1024 * 1024 {
                             break;
                         }
                         if let Some(file) = file.as_mut() {
-                            let _ = file.write_all(&line).await;
+                            let _ = file.write_all(&buf[..n]).await;
                         }
                     }
                 }

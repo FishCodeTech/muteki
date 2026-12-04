@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
+import { appOrigin } from "@/lib/appOrigin";
 import { scrollBehavior } from "@/lib/usePrefersReducedMotion";
 import { Icon, type IconName } from "@muteki/ui";
 import {
@@ -252,7 +253,7 @@ function FileDropZone({ onFile, busy }: { onFile: (file: File) => void; busy: bo
           { icon: FORMAT_ICON.txt, title: "TXT", text: "整份文件一份资产，或按空行分块" },
         ].map((item) => (
           <li key={item.title} className="flex items-start gap-2 rounded-xl bg-cx-bg px-3 py-2">
-            <Icon name={item.icon} size={15} className="mt-0.5 shrink-0 text-cx-fg-3" />
+            <Icon name={item.icon} size={16} className="mt-0.5 shrink-0 text-cx-fg-3" />
             <span className="flex min-w-0 flex-col">
               <span className="text-cx-sm font-medium text-cx-fg">{item.title}</span>
               <span className="text-cx-xs leading-5 text-cx-fg-3">{item.text}</span>
@@ -314,7 +315,7 @@ function PreviewRow({ draft, result, expanded, onToggle }: { draft: ImportDraft;
           <Meta parts={[draft.location.label, draft.location.path, passages ? `${passages} 段` : null]} />
           <span className={cn("text-cx-sm leading-5", failed ? "text-cx-danger" : "text-cx-fg-3")}>{result.reason}</span>
         </span>
-        <Icon name="chevronDown" size={15} className={cn("mt-1 shrink-0 text-cx-fg-4 transition-transform", expanded && "rotate-180")} />
+        <Icon name="chevronDown" size={16} className={cn("mt-1 shrink-0 text-cx-fg-4 transition-transform", expanded && "rotate-180")} />
       </button>
       {expanded ? (
         <div className="flex flex-col gap-3 border-t border-cx-border-subtle px-3 py-3">
@@ -558,7 +559,7 @@ export function ImportSourcesDialog({ open, onOpenChange, projectId }: { open: b
         >
           <div className="flex min-w-0 items-center gap-3 rounded-xl border border-cx-border-subtle px-3 py-2.5">
             <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-cx-hover text-cx-fg-2">
-              <Icon name={FORMAT_ICON[format]} size={17} />
+              <Icon name={FORMAT_ICON[format]} size={16} />
             </span>
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
               <span className="truncate text-cx-md font-medium text-cx-fg">{picked.name}</span>
@@ -1028,7 +1029,7 @@ function ImportBatchView({ batch, active, onBack }: { batch: ImportBatch; active
     params.set("ws", "library");
     params.set("import", batch.id);
     if (ui.importFocusLine) params.set("line", String(ui.importFocusLine));
-    const url = `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+    const url = `${appOrigin()}${window.location.pathname}?${params.toString()}`;
     void navigator.clipboard?.writeText(url);
     toast({
       title: "已复制可分享的批次链接",
@@ -1212,13 +1213,13 @@ export function ImportStatusRow() {
       className="mx-4 mb-2 flex min-h-[44px] items-center gap-2 rounded-xl border border-cx-border-subtle px-3 py-1.5 text-left outline-none hover:bg-cx-hover focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
       data-testid="studio-import-status"
     >
-      <Icon name="plug" size={15} className="shrink-0 text-cx-fg-3" />
+      <Icon name="plug" size={16} className="shrink-0 text-cx-fg-3" />
       <span className="min-w-0 flex-1 truncate text-cx-sm text-cx-fg-2">
         导入批次 · {batches.length} 个文件 · 连接器：{connectorText}
       </span>
       {deniedCount ? <StudioBadge tone="warning">{deniedCount} 个受限</StudioBadge> : null}
       {failed ? <StudioBadge tone="danger">{failed} 条失败待修正</StudioBadge> : null}
-      <Icon name="chevronRight" size={15} className="shrink-0 text-cx-fg-4" />
+      <Icon name="chevronRight" size={16} className="shrink-0 text-cx-fg-4" />
     </button>
   );
 }

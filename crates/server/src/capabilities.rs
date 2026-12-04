@@ -22,6 +22,8 @@ type Api = Result<Json<Value>, Failure>;
 
 pub const BINDINGS: &str = "capability_bindings";
 pub const GRANTS: &str = "capability_grants";
+#[cfg(test)]
+const SESSIONS: &str = "capability_sessions";
 const POLICY_FILE: &str = "capability_management.json";
 pub const CONTROL_SERVER: &str = "muteki-control";
 pub const COLLAB_SERVER: &str = "muteki-collab";
@@ -441,6 +443,7 @@ fn src_platform_subdomain(op: &str) -> &'static str {
     {
         "src-reports"
     } else if op.starts_with("src.exchange.")
+        || op.starts_with("src.http.")
         || op.starts_with("src.traffic.")
         || op.starts_with("src.stream.")
         || op.starts_with("src.oast.")
@@ -462,6 +465,7 @@ fn src_platform_subdomain(op: &str) -> &'static str {
     {
         "src-identity"
     } else if op.starts_with("src.research.")
+        || op.starts_with("src.graph.")
         || op.starts_with("src.knowledge.")
         || op.starts_with("src.note.")
         || op.starts_with("src.project.memory.")
@@ -668,11 +672,13 @@ pub(crate) fn is_src_inline_worker_only_tool(name: &str) -> bool {
         "muteki_exchange_record"
             | "muteki_exchange_draft_save"
             | "muteki_exchange_draft_execute"
+            | "muteki_http_send"
+            | "muteki_identity_diff"
             | "muteki_src_differential_probe"
             | "muteki_src_auto_reproduce"
-            | "muteki_report_reproduction_auto"
             | "muteki_src_collect_javascript"
             | "muteki_research_sourcemap_unpack"
+            | "muteki_mutator_save"
             | "muteki_mutator_test"
             | "muteki_connector_query"
             | "muteki_connector_repository"
@@ -749,6 +755,7 @@ fn delegated_src_tool_names(delegation: &Value) -> Vec<String> {
                     | "muteki_src_project_memory_save"
                     | "muteki_ensure_src_run"
                     | "muteki_start_src_run"
+                    | "muteki_pentest_deep_dive"
                     | "muteki_src_run_intervene"
                     | "muteki_src_coordination_decide"
                     | "muteki_ack_src_coordination_notice"
@@ -1015,6 +1022,24 @@ pub fn issue_grant(s: &AppState, thread_id: &str, session: &Value, digest: &str)
     let principal = thread_principal(&s.store, thread_id).unwrap_or_else(|_| "system".to_owned());
     let mode = thread_mode(&s.store, thread_id);
     let binding = binding_record(thread_id, &principal, 1, &effective_tool_set(&s.store, thread_id), &mode);
+    let adapter_id = session["adapter_id"].as_str().unwrap_or("");
+    let injection_kind = if crate::agent_runtime::pool::attaches_extension_mcp(adapter_id) {
+        "agent_plugin"
+    } else if crate::agent_runtime::pool::attaches_mcp(adapter_id) {
+        if let Some((_, adapter)) = descriptors::for_adapter(adapter_id) {
+            if !adapter.capabilities.mcp && adapter.capabilities.structured_http_rpc {
+                "http_jsonrpc"
+            } else if !adapter.capabilities.mcp && adapter.capabilities.acp_mcp_config {
+                "acp_mcp_config"
+            } else {
+                "mcp"
+            }
+        } else {
+            "mcp"
+        }
+    } else {
+        "mcp"
+    };
     let grant = json!({
         "grant_id": id("grant"),
         "binding_id": binding["binding_id"],
@@ -1022,7 +1047,7 @@ pub fn issue_grant(s: &AppState, thread_id: &str, session: &Value, digest: &str)
         "thread_id": thread_id,
         "agent_session_id": session_id,
         "runtime_instance_id": session["instance_id"],
-        "injection_kind": "mcp",
+        "injection_kind": injection_kind,
         "audience": CONTROL_SERVER,
         "credential_reference": format!("gateway:{}", &digest[..digest.len().min(12)]),
         "credential_status": "referenced",
@@ -1124,9 +1149,15 @@ fn adapter_rows(s: &AppState) -> Vec<Value> {
             .cloned()
             .unwrap_or(Value::Null);
         let adapter_id = selected["adapter_id"].as_str().unwrap_or(preferred).to_owned();
-        let transport = descriptors::for_adapter(&adapter_id)
-            .map(|(_, adapter)| adapter.transport_kind.clone())
+        let adapter_desc = descriptors::for_adapter(&adapter_id).map(|(_, adapter)| adapter);
+        let transport = adapter_desc
+            .map(|adapter| adapter.transport_kind.clone())
             .unwrap_or_default();
+        let native_mcp = crate::agent_runtime::pool::attaches_mcp(&adapter_id);
+        let extension_mcp = crate::agent_runtime::pool::attaches_extension_mcp(&adapter_id);
+        let acp_mcp = native_mcp && adapter_desc.is_some_and(|adapter| adapter.capabilities.acp_mcp_config);
+        let http_jsonrpc = extension_mcp
+            || (native_mcp && adapter_desc.is_some_and(|adapter| adapter.capabilities.structured_http_rpc));
         let health = &selected["health"];
         let injection = |kind: &str, supported: bool| json!({"kind": kind, "supported": supported, "source": "descriptor"});
         let latest = s
@@ -1156,9 +1187,11 @@ fn adapter_rows(s: &AppState) -> Vec<Value> {
             "probed_at": health["probed_at"], "runtime_version": health["runtime_version"].as_str().unwrap_or(""),
             "capabilities": health["capabilities"],
             "injection_support": [
-                injection("mcp", crate::agent_runtime::pool::attaches_mcp(&adapter_id)),
-                injection("native_tool", false), injection("acp_mcp_config", false),
-                injection("agent_plugin", false), injection("http_jsonrpc", false),
+                injection("mcp", native_mcp),
+                injection("native_tool", false),
+                injection("acp_mcp_config", acp_mcp),
+                injection("agent_plugin", extension_mcp),
+                injection("http_jsonrpc", http_jsonrpc),
             ],
             "last_session_injection": latest,
             "source": ["builtin"],

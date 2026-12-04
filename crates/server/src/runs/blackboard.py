@@ -87,6 +87,30 @@ _ROLE_COMMANDS = {
 }
 for _commands in (_ROLE_COMMANDS["solve"], _ROLE_COMMANDS["verifier"], _ROLE_COMMANDS["review"]):
     _commands.update({"mcp-tools", "mcp-schema", "mcp-call"})
+if os.environ.get("MUTEKI_SRC_TASK_ID", "").strip():
+    _ROLE_COMMANDS["solve"].update(
+        {"src-identities", "src-traffic-search", "src-oast-mint", "src-oast-poll", "src-graph-query"}
+    )
+    _ROLE_COMMANDS["verifier"].update(
+        {"src-identities", "src-traffic-search", "src-oast-mint", "src-oast-poll", "src-graph-query"}
+    )
+    _ROLE_COMMANDS["review"].update(
+        {"src-identities", "src-traffic-search", "src-oast-poll", "src-graph-query"}
+    )
+
+
+def _src_call(operation: str, payload: dict, timeout_s: float = 30.0) -> None:
+    request_id = _write_request(operation, payload)
+    result = _await_request_result(request_id, timeout_s=timeout_s)
+    if result is None:
+        _request_timeout(timeout_s)
+    if not result.get("ok"):
+        code = str(result.get("code") or "")
+        err = str(result.get("error") or result.get("detail") or "request failed")
+        prefix = f"REJECTED [{code}]" if code else "REJECTED"
+        print(f"{prefix}: {err}", file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps(result.get("result"), ensure_ascii=False, indent=2))
 
 
 def _db_path() -> str:
@@ -301,6 +325,10 @@ def _await_request_result(request_id: str, timeout_s: float = 30.0) -> dict | No
             with open(result_path, "r", encoding="utf-8") as handle:
                 result = json.load(handle)
             if isinstance(result, dict):
+                try:
+                    os.unlink(result_path)
+                except OSError:
+                    pass
                 return result
         except FileNotFoundError:
             pass
@@ -976,6 +1004,27 @@ def main() -> None:
         p.add_argument("--fact", action="append", type=int, default=[])
         p.add_argument("--capability", action="append", default=[])
     _reg("read-resource-locks")
+    _reg("src-identities")
+    p = _reg("src-traffic-search")
+    if p is not None:
+        p.add_argument("--query", default="")
+        p.add_argument("--url", default="")
+        p.add_argument("--method", default="")
+        p.add_argument("--status", type=int, default=0)
+        p.add_argument("--limit", type=int, default=50)
+    p = _reg("src-oast-mint")
+    if p is not None:
+        p.add_argument("--label", default="")
+        p.add_argument("--ttl-seconds", type=int, default=3600)
+    p = _reg("src-oast-poll")
+    if p is not None:
+        p.add_argument("--token", default="")
+        p.add_argument("--limit", type=int, default=50)
+    p = _reg("src-graph-query")
+    if p is not None:
+        p.add_argument("--kind", default="all")
+        p.add_argument("--q", default="")
+        p.add_argument("--limit", type=int, default=100)
     args = ap.parse_args()
 
     if args.cmd == "read-facts":
@@ -1088,6 +1137,34 @@ def main() -> None:
         _read_guard(read_directives)
     elif args.cmd == "directive-status":
         _read_guard(directive_status, args.directive_id)
+    elif args.cmd == "src-identities":
+        _src_call("src_identities", {})
+    elif args.cmd == "src-traffic-search":
+        payload = {"limit": args.limit}
+        if args.query:
+            payload["query"] = args.query
+        if args.url:
+            payload["url"] = args.url
+        if args.method:
+            payload["method"] = args.method
+        if args.status:
+            payload["status_code"] = args.status
+        _src_call("src_traffic_search", payload)
+    elif args.cmd == "src-oast-mint":
+        payload = {"ttl_seconds": args.ttl_seconds}
+        if args.label:
+            payload["label"] = args.label
+        _src_call("src_oast_mint", payload)
+    elif args.cmd == "src-oast-poll":
+        payload = {"limit": args.limit}
+        if args.token:
+            payload["token"] = args.token
+        _src_call("src_oast_poll", payload)
+    elif args.cmd == "src-graph-query":
+        payload = {"kind": args.kind, "limit": args.limit}
+        if args.q:
+            payload["q"] = args.q
+        _src_call("src_graph_query", payload)
 
 
 if __name__ == "__main__":

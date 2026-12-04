@@ -274,7 +274,7 @@ export function TypedResourcePreview({
     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-cx-border-subtle pl-3 pr-1.5" data-testid="typed-preview-toolbar">
       <span className="flex min-w-0 flex-1 items-center gap-2 text-cx-xs">
         <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-cx-fg-2">
-          <Icon name={kindIcon(kind)} size={13} className="text-cx-fg-3" />
+          <Icon name={kindIcon(kind)} size={14} className="text-cx-fg-3" />
           {kindLabel(kind, language)}
         </span>
         {meta.length ? <span className="cx-tabular truncate text-cx-fg-4">{meta.join(" · ")}</span> : null}

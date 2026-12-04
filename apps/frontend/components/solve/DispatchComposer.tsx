@@ -3,10 +3,9 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { randomUuid } from "@/lib/browserCrypto";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
+import Link, { useRouter } from "@/lib/navigation";
 import { PromptBar, type PromptBarAttachment } from "@/components/chat/composer/MutekiPromptBar";
-import { Badge, Button, Collapse, Input, SegmentedControl, Select, Shortcut, Switch, Tooltip, toast, type ListOption, type Tone } from "@muteki/ui";
+import { Badge, Button, Collapse, Input, Popover, SegmentedControl, Select, Shortcut, Switch, Tooltip, toast, type ListOption, type Tone } from "@muteki/ui";
 import { Icon, type IconName } from "@muteki/ui";
 import { NumberField } from "@/components/NumberField";
 import type { DispatchOpts } from "@/components/Conversation";
@@ -46,6 +45,11 @@ const STORAGE = {
   operator: "muteki.allowOperatorInput",
   executionKind: "muteki.executionKind",
 } as const;
+
+function readStored(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try { return window.localStorage.getItem(key); } catch { return null; }
+}
 
 function remember(key: string, value: string) {
   try { window.localStorage.setItem(key, value); } catch {  }
@@ -142,10 +146,13 @@ export function DispatchComposer({
   const guardHeadingId = useId();
   const pentest = mode === "pentest";
 
-  const [webSearch, setWebSearch] = useState(true);
-  const [executionKind, setExecutionKind] = useState<"swarm" | "local_pi">("swarm");
+  const [webSearch, setWebSearch] = useState(() => readStored(STORAGE.web) !== "0");
+  const [executionKind, setExecutionKind] = useState<"swarm" | "local_pi">(() => {
+    const saved = readStored(STORAGE.executionKind);
+    return saved === "local_pi" || saved === "swarm" ? saved : "swarm";
+  });
   const [workerConfig, setWorkerConfig] = useState<WorkerSettings | null>();
-  const [templateId, setTemplateId] = useState("");
+  const [templateId, setTemplateId] = useState(() => readStored(DISPATCH_TEMPLATE_STORAGE) || "");
   const selectedTemplate = findDispatchTemplate(workerConfig ?? null, templateId);
   const [localPiCatalog, setLocalPiCatalog] = useState<LocalPiCatalogResponse | null>(null);
   const localPiEnabled = localPiCatalog?.settings?.enabled !== false;
@@ -154,17 +161,20 @@ export function DispatchComposer({
   const [localPiModel, setLocalPiModel] = useState("");
   const [localPiEffort, setLocalPiEffort] = useState("medium");
   const [localPiSkills, setLocalPiSkills] = useState<string[] | null>(null);
-  const [collect, setCollect] = useState(false);
+  const [collect, setCollect] = useState(() => readStored(STORAGE.collect) === "1");
   const [collectCount, setCollectCount] = useState("");
   const [reportGoalMode, setReportGoalMode] = useState<"automatic" | "count">("automatic");
   const [expectedFindings, setExpectedFindings] = useState("10");
-  const [flagFormat, setFlagFormat] = useState<FlagFormat>("brace");
-  const [flagWrapper, setFlagWrapper] = useState("");
+  const [flagFormat, setFlagFormat] = useState<FlagFormat>(() => {
+    const saved = readStored(STORAGE.flagFormat);
+    return saved === "token" || saved === "custom" ? saved : "brace";
+  });
+  const [flagWrapper, setFlagWrapper] = useState(() => readStored(STORAGE.flagWrapper) || "");
   const [containerMode, setContainerMode] = useState(false);
   const [containerLocked, setContainerLocked] = useState(false);
   const [remoteNode, setRemoteNode] = useState<{ id: string; name: string } | null>(null);
   const effectiveContainer = containerMode || containerLocked || Boolean(remoteNode);
-  const [allowOperatorInput, setAllowOperatorInput] = useState(false);
+  const [allowOperatorInput, setAllowOperatorInput] = useState(() => readStored(STORAGE.operator) === "1");
   const [productionGuardEnabled, setProductionGuardEnabled] = useState(false);
   const [guardrailSnapshot, setGuardrailSnapshot] = useState<{
     loading: boolean;
@@ -676,7 +686,7 @@ export function DispatchComposer({
       <div className="dc-drop-zone relative">
         <div className="dc-drop-halo pointer-events-none absolute -inset-2 rounded-[28px]" aria-hidden="true">
           <span className="dc-drop-tag">
-            <Icon name="upload" size={13} />
+            <Icon name="upload" size={14} />
             {t("composer.dropArmed")}
           </span>
         </div>
@@ -781,7 +791,7 @@ export function DispatchComposer({
                   key={`pi-${seat.id}`}
                   className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md bg-cx-hover px-2 py-0.5 font-medium text-cx-fg-2"
                 >
-                  <Icon name="check" size={11} className="shrink-0 text-cx-accent" aria-hidden="true" />
+                  <Icon name="check" size={12} className="shrink-0 text-cx-accent" aria-hidden="true" />
                   <span className="min-w-0 wrap-anywhere">{nameOf(seat.engine)}{seat.model ? ` · ${seat.model}` : ""}</span>
                   {(seat.capacity?.max_running ?? 1) > 1 ? <span className="shrink-0 tabular-nums">×{seat.capacity?.max_running}</span> : null}
                 </span>
@@ -793,7 +803,7 @@ export function DispatchComposer({
                     data-guard-disabled-seat={seat.engine}
                     className="inline-flex min-w-0 max-w-full cursor-not-allowed items-center gap-1.5 rounded-md bg-cx-hover px-2 py-0.5 text-cx-fg-3"
                   >
-                    <Icon name="lock" size={11} className="shrink-0" aria-hidden="true" />
+                    <Icon name="lock" size={12} className="shrink-0" aria-hidden="true" />
                     <span className="min-w-0 wrap-anywhere">
                       {t("composer.guard.disabledSeat", { name: seat.model ? `${nameOf(seat.engine)} · ${seat.model}` : nameOf(seat.engine) })}
                     </span>
@@ -804,12 +814,12 @@ export function DispatchComposer({
           ) : null}
           {activePiSeats.length === 0 ? (
             <p role="status" className="flex items-center gap-1.5 text-cx-warning">
-              <Icon name="circleAlert" size={13} className="shrink-0" />
+              <Icon name="circleAlert" size={14} className="shrink-0" />
               <span>{t("composer.guard.noPi")}</span>
             </p>
           ) : disabledNonPiSeats.length > 0 ? (
             <p role="status" className="flex items-center gap-1.5 text-cx-warning">
-              <Icon name="circleAlert" size={13} className="shrink-0" />
+              <Icon name="circleAlert" size={14} className="shrink-0" />
               <span>{t("composer.guard.mixedRoster")}</span>
             </p>
           ) : null}
@@ -924,24 +934,64 @@ export function DispatchComposer({
         </div>
       </Collapse>
 
-      {dispatchBlocked ? (
-        <div className="flex flex-col gap-2 rounded-xl border border-cx-border-subtle px-3 py-2 text-cx-sm">
-          <div id={blockerId} role="status" className="flex flex-col gap-1.5 text-cx-warning">
-            {blockers.map(({ message, section }) => <p key={message} className="flex flex-wrap items-start gap-x-2 gap-y-1">
-              <Icon name="circleAlert" size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
-              <span className="min-w-0">{message}</span>
-              {section ? (
-                <button type="button" onClick={() => openSettings(section)}
-                  className="rounded-sm font-medium text-cx-fg underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]">
-                  {t(section === "roster" ? "composer.configureRoster" : "composer.configurePlanner")}
-                </button>
+      {resolvedExecutionKind === "swarm" ? (
+        <div className="min-h-[38px]">
+          {dispatchBlocked ? (
+            <div className="flex h-[38px] items-center gap-2 rounded-xl border border-cx-border-subtle px-3 text-cx-xs">
+              <Icon
+                name={workerConfig === undefined ? "loader" : "circleAlert"}
+                size={14}
+                className={cn("shrink-0", workerConfig === undefined ? "animate-spin text-cx-fg-3" : "text-cx-warning")}
+                aria-hidden="true"
+              />
+              <span
+                id={blockerId}
+                role="status"
+                className={cn("min-w-0 flex-1 truncate", workerConfig === undefined ? "text-cx-fg-3" : "text-cx-warning")}
+              >
+                {blockers.length === 1
+                  ? blockers[0].message
+                  : `${blockers[0].message}（共 ${blockers.length} 项待配置）`}
+              </span>
+              {workerConfig !== undefined ? (
+                <Popover
+                  placement="top-end"
+                  ariaLabel="出战配置指引"
+                  className="w-[min(420px,calc(100vw-24px))] p-3"
+                  trigger={
+                    <Button size="xs" variant="secondary">
+                      查看指引
+                    </Button>
+                  }
+                >
+                  <div className="flex flex-col gap-2.5 text-cx-sm">
+                    <div className="flex flex-col gap-2 text-cx-warning">
+                      {blockers.map(({ message, section }) => (
+                        <p key={message} className="flex flex-wrap items-start gap-x-2 gap-y-1">
+                          <Icon name="circleAlert" size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+                          <span className="min-w-0 flex-1">{message}</span>
+                          {section ? (
+                            <button
+                              type="button"
+                              onClick={() => openSettings(section)}
+                              className="rounded-sm font-medium text-cx-fg underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]"
+                            >
+                              {t(section === "roster" ? "composer.configureRoster" : "composer.configurePlanner")}
+                            </button>
+                          ) : null}
+                        </p>
+                      ))}
+                    </div>
+                    <Link
+                      href="/settings"
+                      className="w-fit rounded-sm text-cx-xs font-medium text-cx-fg underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]"
+                    >
+                      {t("composer.openSettingsCenter")}
+                    </Link>
+                  </div>
+                </Popover>
               ) : null}
-            </p>)}
-          </div>
-          {workerConfig !== undefined ? (
-            <Link href="/settings" className="w-fit rounded-sm font-medium text-cx-fg underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]">
-              {t("composer.openSettingsCenter")}
-            </Link>
+            </div>
           ) : null}
         </div>
       ) : null}

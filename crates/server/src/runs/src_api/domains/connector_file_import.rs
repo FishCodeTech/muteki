@@ -181,9 +181,15 @@ fn import_inner(s: &AppState, task_id: &str, body: &Value, command_id: Option<&s
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or("source.bin");
-        let artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,"size":data.len(),
-            "name":artifact_name,"media_type":parsed.media_type,
-            "data":base64::engine::general_purpose::STANDARD.encode(&data),"created_at":now()});
+        let artifact = build_cas_artifact_row(
+            s,
+            task_id,
+            &artifact_id,
+            &data,
+            artifact_name,
+            &parsed.media_type,
+            None,
+        )?;
         let source_ref = json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,"size":data.len(),
             "name":artifact_name,"media_type":parsed.media_type,"original":true,"complete":"complete"});
         let items=parsed.items;

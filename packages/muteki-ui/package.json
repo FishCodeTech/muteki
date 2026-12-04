@@ -32,7 +32,6 @@
     "@xterm/xterm": "^5.5.0",
     "clsx": "^2.1.1",
     "katex": "0.18.9",
-    "lucide-react": "^1.34.0",
     "motion": "^13.4.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

@@ -99,7 +99,7 @@ export function SegmentedControl<V extends string>({
                 />
               ) : null}
               <span className="relative inline-flex items-center gap-1.5">
-                {option.icon ? <Icon name={option.icon} size={13} /> : null}
+                {option.icon ? <Icon name={option.icon} size={14} /> : null}
                 {option.label}
                 {option.badge}
               </span>
@@ -314,7 +314,7 @@ export function TabsTrigger({
         />
       ) : null}
       <span data-slot="tabs-label" className="relative inline-flex items-center gap-1.5">
-        {icon ? <Icon name={icon} size={isSm ? 13 : 14} /> : null}
+        {icon ? <Icon name={icon} size={14} /> : null}
         {children}
         {count !== undefined ? <span className="cx-tabular rounded-full bg-cx-hover px-1.5 text-cx-2xs text-cx-fg-3">{count}</span> : null}
       </span>

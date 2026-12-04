@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -73,6 +73,7 @@ struct GridCore {
     fallback_title: Mutex<String>,
     lifecycle: Mutex<GridLifecycle>,
     size: Arc<AtomicGridSize>,
+    sync_timeout_scheduled: AtomicBool,
 }
 
 struct GridState {
@@ -273,7 +274,7 @@ impl GridEmulator {
             cell_width_px: DEFAULT_CELL_WIDTH_PX,
             cell_height_px: DEFAULT_CELL_HEIGHT_PX,
         };
-        let (notifications, events) = async_channel::unbounded();
+        let (notifications, events) = async_channel::bounded(256);
         let osc_title = Arc::new(Mutex::new(None));
         let atomic_size = Arc::new(AtomicGridSize::new(size));
         let listener = GridListener {
@@ -299,6 +300,7 @@ impl GridEmulator {
             fallback_title: Mutex::new(fallback_title),
             lifecycle: Mutex::new(GridLifecycle::default()),
             size: atomic_size,
+            sync_timeout_scheduled: AtomicBool::new(false),
         });
         Self { core, events }
     }
@@ -340,7 +342,12 @@ impl GridEmulator {
         if wakeup {
             let _ = self.core.notifications.try_send(GridEvent::Wakeup);
         }
-        if let Some(deadline) = sync_deadline {
+        if let Some(deadline) = sync_deadline
+            && !self
+                .core
+                .sync_timeout_scheduled
+                .swap(true, Ordering::AcqRel)
+        {
             schedule_sync_timeout(Arc::downgrade(&self.core), deadline);
         }
     }
@@ -786,16 +793,28 @@ fn schedule_sync_timeout(core: Weak<GridCore>, deadline: Instant) {
     let _timer = thread::Builder::new()
         .name("tcode-terminal-sync-timeout".into())
         .spawn(move || {
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let Some(core) = core.upgrade() else {
-                return;
-            };
-            let expired = {
-                let mut state = core.state.lock();
-                stop_expired_sync(&mut state)
-            };
-            if expired {
-                let _ = core.notifications.try_send(GridEvent::Wakeup);
+            let mut target = deadline;
+            loop {
+                thread::sleep(target.saturating_duration_since(Instant::now()));
+                let Some(core) = core.upgrade() else {
+                    return;
+                };
+                let (expired, next_deadline) = {
+                    let mut state = core.state.lock();
+                    let expired = stop_expired_sync(&mut state);
+                    let next = state.parser.sync_timeout().sync_timeout();
+                    if next.is_none() {
+                        core.sync_timeout_scheduled.store(false, Ordering::Release);
+                    }
+                    (expired, next)
+                };
+                if expired {
+                    let _ = core.notifications.try_send(GridEvent::Wakeup);
+                }
+                match next_deadline {
+                    Some(next) => target = next,
+                    None => return,
+                }
             }
         });
 }

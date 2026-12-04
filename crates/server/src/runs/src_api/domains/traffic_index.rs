@@ -33,6 +33,12 @@ fn open_index(s: &AppState, task_id: &str) -> Api<Connection> {
     }
     let conn = Connection::open(&path).map_err(db)?;
     conn.busy_timeout(Duration::from_millis(5000)).map_err(db)?;
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap_or(1);
+    if page_count == 0 {
+        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+    }
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -85,17 +91,26 @@ pub(super) fn put_vault_object(s: &AppState, task_id: &str, bytes: &[u8]) -> Api
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent).map_err(db)?;
         }
-        let tmp = abs.with_file_name(format!(".tmp-{}-{}", std::process::id(), sha));
-        {
-            let mut file = fs::File::create(&tmp).map_err(db)?;
-            file.write_all(bytes).map_err(db)?;
-            file.sync_all().map_err(db)?;
-        }
-        let _ = fs::set_permissions(&tmp, Permissions::from_mode(0o444));
-        if let Err(err) = fs::rename(&tmp, &abs) {
-            let _ = fs::remove_file(&tmp);
-            if !abs.is_file() {
-                return Err(db(err));
+        let linked = super::cas_file(s, task_id, &sha)
+            .filter(|cas_path| cas_path.is_file())
+            .is_some_and(|cas_path| match fs::hard_link(&cas_path, &abs) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => true,
+                Err(_) => false,
+            });
+        if !linked {
+            let tmp = abs.with_file_name(format!(".tmp-{}-{}", std::process::id(), sha));
+            {
+                let mut file = fs::File::create(&tmp).map_err(db)?;
+                file.write_all(bytes).map_err(db)?;
+                file.sync_all().map_err(db)?;
+            }
+            let _ = fs::set_permissions(&tmp, Permissions::from_mode(0o444));
+            if let Err(err) = fs::rename(&tmp, &abs) {
+                let _ = fs::remove_file(&tmp);
+                if !abs.is_file() {
+                    return Err(db(err));
+                }
             }
         }
     }
@@ -125,7 +140,44 @@ pub(super) fn read_vault_object(
     Ok(bytes)
 }
 
+fn prepare_headers_only(raw: &[u8], body_start: usize) -> (String, bool) {
+    let slice = &raw[..body_start.min(INLINE_FTS_LIMIT)];
+    let text = String::from_utf8_lossy(slice).replace('\0', " ");
+    (text, true)
+}
+
 fn prepare_index_text(raw: &[u8]) -> (String, bool) {
+    let header_split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|pos| pos + 2));
+    if let Some(body_start) = header_split {
+        let body = &raw[body_start..];
+        if !body.is_empty() {
+            if body.contains(&0) {
+                return prepare_headers_only(raw, body_start);
+            }
+            let sample = &body[..body.len().min(4096)];
+            let valid_sample = match std::str::from_utf8(sample) {
+                Ok(text) => text,
+                Err(err) if err.error_len().is_none() => {
+                    match std::str::from_utf8(&sample[..err.valid_up_to()]) {
+                        Ok(text) if !text.is_empty() => text,
+                        _ => return prepare_headers_only(raw, body_start),
+                    }
+                }
+                Err(_) => return prepare_headers_only(raw, body_start),
+            };
+            let ctrl = valid_sample
+                .bytes()
+                .filter(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+                .count();
+            if ctrl.saturating_mul(10) > valid_sample.len().saturating_mul(3) {
+                return prepare_headers_only(raw, body_start);
+            }
+        }
+    }
     let too_large = raw.len() > INLINE_FTS_LIMIT;
     let binary = raw.contains(&0) || std::str::from_utf8(raw).is_err();
     let spilled = too_large || binary;
@@ -601,4 +653,43 @@ pub(super) fn mcp_reset(s: &AppState, body: &Value) -> Api<Value> {
         "reset_quota_count": reset_quota_count,
         "reset_at": now(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_body_indexes_headers_only_and_vault_hardlinks_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path().join("muteki.sqlite")).unwrap();
+        store
+            .put("system", "state_dir", &json!(dir.path().to_string_lossy()))
+            .unwrap();
+        let state = AppState::new(store);
+        let task_id = "task-traffic-compact";
+
+        let mut binary_resp = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Tag: needlehdr\r\n\r\n".to_vec();
+        binary_resp.extend_from_slice(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinarypayloadxyz");
+        let (resp_text, resp_spilled) = prepare_index_text(&binary_resp);
+        assert!(resp_spilled);
+        assert!(resp_text.contains("needlehdr"));
+        assert!(!resp_text.contains("binarypayloadxyz"));
+
+        let sha = format!("{:x}", Sha256::digest(&binary_resp));
+        assert!(super::super::write_cas(&state, task_id, &sha, &binary_resp).unwrap());
+        let (vault_sha, rel) = put_vault_object(&state, task_id, &binary_resp).unwrap();
+        assert_eq!(vault_sha, sha);
+        assert_eq!(read_vault_object(&state, task_id, &rel, &sha).unwrap(), binary_resp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let cas_path = super::super::cas_file(&state, task_id, &sha).unwrap();
+            let vault_path = task_vault_dir(&state, task_id).join(&rel);
+            assert_eq!(
+                fs::metadata(&cas_path).unwrap().ino(),
+                fs::metadata(&vault_path).unwrap().ino()
+            );
+        }
+    }
 }

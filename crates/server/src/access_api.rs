@@ -68,6 +68,7 @@ pub struct Access {
     origins: Vec<String>,
     /// The service or its UI listens beyond loopback, so a password must stay set.
     exposed: bool,
+    remote_channel_exposed: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
 }
 /// Added only for a verified session. Public share handlers must check this when
@@ -215,6 +216,14 @@ impl Access {
         service_id: String,
         exposed: bool,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::from_env_with_ui(state_root, service_id, exposed, None)
+    }
+    pub fn from_env_with_ui(
+        state_root: &Path,
+        service_id: String,
+        exposed: bool,
+        ui_port: Option<u16>,
+    ) -> anyhow::Result<Arc<Self>> {
         let path = state_root.join("_secrets/web-access.json");
         let _file = file_lock(&path)?;
         let explicit_secret = std::env::var("MUTEKI_WEB_AUTH_SECRET")
@@ -268,16 +277,22 @@ impl Access {
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(43200);
-        let port = std::env::var("MUTEKI_UI_PORT").unwrap_or_else(|_| "3001".into());
+        let port = ui_port
+            .map(|p| p.to_string())
+            .or_else(|| std::env::var("MUTEKI_UI_PORT").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "3001".into());
         let mut origins = vec![
             format!("http://127.0.0.1:{port}"),
+            format!("https://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
+            format!("https://localhost:{port}"),
             format!("http://[::1]:{port}"),
+            format!("https://[::1]:{port}"),
         ];
         let desktop_origin =
             std::env::var("MUTEKI_UI_ORIGIN").unwrap_or_else(|_| "http://127.0.0.1:3101".into());
         if let Ok(url) = reqwest::Url::parse(&desktop_origin) {
-            if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+            if matches!(url.scheme(), "http" | "https") && url.host_str() == Some("127.0.0.1") {
                 origins.push(url.origin().ascii_serialization());
             }
         }
@@ -295,6 +310,7 @@ impl Access {
             ttl,
             origins,
             exposed,
+            remote_channel_exposed: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 config,
                 tickets: HashMap::new(),
@@ -304,6 +320,10 @@ impl Access {
     }
     pub fn is_exposed(&self) -> bool {
         self.exposed
+    }
+    pub(crate) fn set_remote_channel_exposed(&self, exposed: bool) {
+        self.remote_channel_exposed
+            .store(exposed, std::sync::atomic::Ordering::Relaxed);
     }
     /// A service reachable beyond loopback must not start without a password.
     pub fn check_exposure(&self, bind: &str) -> anyhow::Result<()> {
@@ -506,9 +526,14 @@ fn proxy_peer(request: &Request) -> Option<(String, bool)> {
     Some((ip.to_string(), parts[2] == "https"))
 }
 async fn login(State(access): State<Arc<Access>>, request: Request) -> Result<Response> {
+    let is_https = request
+        .extensions()
+        .get::<crate::web::ListenerMeta>()
+        .is_some_and(|meta| meta.https)
+        || request.uri().scheme_str() == Some("https");
     let (peer, secure) = proxy_peer(&request).unwrap_or_else(|| (
         request.extensions().get::<ConnectInfo<SocketAddr>>().map(|p| p.0.ip().to_string()).unwrap_or_else(|| "local".into()),
-        request.uri().scheme_str() == Some("https"),
+        is_https,
     ));
     let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024)
         .await
@@ -674,7 +699,12 @@ pub(crate) async fn update(State(access): State<Arc<Access>>, Json(body): Json<V
                 candidate.mode = "settings".into();
             }
             "inherit" => {
-                if access.exposed && candidate.environment_hash.is_empty() {
+                if (access.exposed
+                    || access
+                        .remote_channel_exposed
+                        .load(std::sync::atomic::Ordering::Relaxed))
+                    && candidate.environment_hash.is_empty()
+                {
                     return Err(field_error(
                         StatusCode::CONFLICT,
                         "auth.password_required",
@@ -757,7 +787,7 @@ async fn ticket(State(access): State<Arc<Access>>, headers: HeaderMap) -> Result
             revision,
         },
     );
-    Ok(response(json!({"ticket":ticket})))
+    Ok(response(json!({"ticket":ticket,"conversation_live":true})))
 }
 fn public_share(method: &Method, path: &str) -> bool {
     if method != Method::GET && method != Method::HEAD {
@@ -866,6 +896,58 @@ impl Access {
     }
 }
 
+pub(crate) fn authorize_channel_duplex(
+    access: &Access,
+    headers: &HeaderMap,
+    path: &str,
+    query: Option<&str>,
+) -> std::result::Result<Option<SessionBinding>, (StatusCode, String)> {
+    let mut inner = access.inner.lock().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "访问配置不可用，请修复后重启服务。".to_owned(),
+        )
+    })?;
+    access.refresh(&mut inner).map_err(|(status, Json(v))| {
+        (
+            status,
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("访问配置不可用，请修复后重启服务。")
+                .to_owned(),
+        )
+    })?;
+    let enabled = !effective(&inner.config).is_empty();
+    let mut token = request_token(access, headers);
+    let mut payload = token.as_ref().and_then(|t| access.verify(&inner.config, t));
+    if let Some(q) = query
+        && let Ok(uri) = format!("{path}?{q}").parse::<axum::http::Uri>()
+        && let Some(ticket_id) = query_ticket(&uri)
+        && let Some(ticket) = inner.tickets.remove(&ticket_id)
+        && ticket.expires > now()
+        && ticket.revision == inner.config.revision
+    {
+        if let Some(ticket_payload) = ticket
+            .token
+            .as_ref()
+            .and_then(|t| access.verify(&inner.config, t))
+        {
+            token = ticket.token;
+            payload = Some(ticket_payload);
+        }
+    }
+    if enabled && payload.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "登录已失效，请重新登录。".to_owned(),
+        ));
+    }
+    Ok(Some(SessionBinding {
+        token,
+        revision: inner.config.revision.clone(),
+    }))
+}
+
 fn authorize(access: &Access, request: &mut Request) -> Result<Option<(Option<String>, String)>> {
     let path = request.uri().path();
     if !path.starts_with("/api/") || request.method() == Method::OPTIONS {
@@ -874,19 +956,38 @@ fn authorize(access: &Access, request: &mut Request) -> Result<Option<(Option<St
     if crate::capability_gateway::gateway_path(path) {
         return Ok(None);
     }
+    let from_channel = request
+        .extensions()
+        .get::<crate::channel_server::ChannelRequestMeta>()
+        .is_some();
     if crate::system_api::desktop_control_path(path)
-        && crate::system_api::desktop_control(request.headers())
+        && crate::system_api::desktop_control_for(
+            request.headers(),
+            request
+                .extensions()
+                .get::<crate::channel_server::ChannelRequestMeta>(),
+        )
     {
         return Ok(None);
     }
     let headers = request.headers();
-    if !matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
+    if !from_channel
+        && !matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        )
+    {
         let origin = header_text(headers, "origin");
-        let own = header_text(headers, "host")
-            .map(|host| format!("{}://{host}", request.uri().scheme_str().unwrap_or("http")));
+        let scheme = if request
+            .extensions()
+            .get::<crate::web::ListenerMeta>()
+            .is_some_and(|meta| meta.https)
+        {
+            "https"
+        } else {
+            request.uri().scheme_str().unwrap_or("http")
+        };
+        let own = header_text(headers, "host").map(|host| format!("{scheme}://{host}"));
         if origin.is_some_and(|v| {
             Some(v) != own.as_deref() && !access.origins.iter().any(|allowed| allowed == v)
         }) {
@@ -927,7 +1028,9 @@ fn authorize(access: &Access, request: &mut Request) -> Result<Option<(Option<St
         }
     }
     let public = matches!(path, "/api/auth/login" | "/api/auth/status" | "/api/health")
-        || public_share(request.method(), path);
+        || (*request.method() == Method::GET && path == "/api/channel")
+        || public_share(request.method(), path)
+        || (*request.method() == Method::GET && path.starts_with("/api/workspace-browser-proxy/"));
     if enabled && !public && payload.is_none() {
         if matches!(
             path,
@@ -977,6 +1080,7 @@ mod tests {
             ttl: 43200,
             origins: vec!["http://localhost:3001".into()],
             exposed: false,
+            remote_channel_exposed: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 config,
                 tickets: HashMap::new(),
@@ -1002,6 +1106,7 @@ mod tests {
             ttl: open.ttl,
             origins: Vec::new(),
             exposed: true,
+            remote_channel_exposed: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 config: open.inner.lock().unwrap().config.clone(),
                 tickets: HashMap::new(),

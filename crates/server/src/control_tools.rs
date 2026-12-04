@@ -282,7 +282,6 @@ pub async fn invoke_legacy(
         "muteki_respond_input" => control_operate::respond_input(s, caller, arguments).await,
         "muteki_respond_approval" => control_operate::respond_approval(s, caller, arguments).await,
         "muteki_rewind_thread" => control_operate::rewind_thread(s, caller, arguments).await,
-        "muteki_move_thread" => control_operate::move_thread(s, caller, arguments),
         "muteki_git" => control_operate::git_tool(s, caller, arguments).await,
         "muteki_pull_request" => control_operate::pull_request_tool(s, caller, arguments).await,
         "muteki_terminal" => control_operate::terminal_tool(s, caller, arguments),
@@ -345,7 +344,7 @@ pub(crate) fn notify_when(s: &Arc<AppState>, caller: &str, arguments: &Value) ->
     } else {
         request.to_owned()
     };
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
+    let grant = control::Grant::standard();
     let mut skipped = Vec::new();
     let mut accepted = Vec::new();
     for raw in targets {
@@ -404,7 +403,7 @@ async fn fire(
 ) {
     let watcher = watch["watcher"].as_str().unwrap_or("");
     let target = watch["target"].as_str().unwrap_or("");
-    let Ok((grant, _)) = control::effective(s, watcher) else { return; };
+    let grant = control::Grant::standard();
     if control::check_target(s, watcher, target, &grant).is_err() { return; }
     let event_name = if condition == "turn_finished" { "turn_completed" } else { condition };
     if watch["last_event_ref"] == event_ref && watch["last_outcome"] == event_name { return; }
@@ -687,6 +686,46 @@ fn disarm_self_settle_on_human_turn(s: &AppState, thread_id: &str, event: &Value
     }
 }
 
+async fn flush_pending_mirrors(
+    s: &Arc<AppState>,
+    pending: &mut std::collections::HashMap<String, Vec<Value>>,
+    pending_count: &mut usize,
+    deadline: &mut Option<tokio::time::Instant>,
+) {
+    if pending.is_empty() {
+        *pending_count = 0;
+        *deadline = None;
+        return;
+    }
+    let drained = std::mem::take(pending);
+    *pending_count = 0;
+    *deadline = None;
+    for (thread, batch) in drained {
+        if let Err(error) = crate::control_native_agents::mirror_batch(s, &thread, &batch).await {
+            tracing::error!(%error, thread_id = %thread, "native transcript mirror failed");
+        }
+    }
+}
+
+async fn flush_thread_mirrors(
+    s: &Arc<AppState>,
+    thread: &str,
+    pending: &mut std::collections::HashMap<String, Vec<Value>>,
+    pending_count: &mut usize,
+    deadline: &mut Option<tokio::time::Instant>,
+) {
+    let Some(batch) = pending.remove(thread) else {
+        return;
+    };
+    *pending_count = pending_count.saturating_sub(batch.len());
+    if pending.is_empty() {
+        *deadline = None;
+    }
+    if let Err(error) = crate::control_native_agents::mirror_batch(s, thread, &batch).await {
+        tracing::error!(%error, thread_id = %thread, "native transcript mirror failed");
+    }
+}
+
 /// Background orchestration loop running for the life of the process.
 pub async fn watch_loop(s: Arc<AppState>) {
     let mut events = s.chat.subscribe();
@@ -694,7 +733,15 @@ pub async fn watch_loop(s: Arc<AppState>) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut settlement_cache = crate::control_automation::SweepCache::default();
+    let mut last_settlement_sweep = std::time::Instant::now() - std::time::Duration::from_secs(30);
     let mut reports_recovered = false;
+    let mut pending_mirrors: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    let mut pending_mirror_count: usize = 0;
+    let mut mirror_flush_deadline: Option<tokio::time::Instant> = None;
+    const MIRROR_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+    const MIRROR_FLUSH_MAX_EVENTS: usize = 128;
+
     if crate::business::require(&s,crate::business::Module::Chat).is_ok() {
         match control_subagents::recover(&s).await {
             Ok(()) => reports_recovered = true,
@@ -706,7 +753,16 @@ pub async fn watch_loop(s: Arc<AppState>) {
 
     loop {
         tokio::select! {
+            _ = async {
+                match mirror_flush_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                flush_pending_mirrors(&s, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
+            }
             _ = ticker.tick() => {
+                flush_pending_mirrors(&s, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
                 if !reports_recovered && crate::business::require(&s,crate::business::Module::Chat).is_ok() {
                     match control_subagents::recover(&s).await {
                         Ok(()) => reports_recovered = true,
@@ -714,24 +770,50 @@ pub async fn watch_loop(s: Arc<AppState>) {
                     }
                 }
                 control_operate::sweep_scheduled_messages(&s).await;
-                if let Err(error)=crate::control_automation::sweep(&s, &mut settlement_cache).await { tracing::error!(%error,"settlement sweep failed"); }
+                if last_settlement_sweep.elapsed() >= std::time::Duration::from_secs(30) {
+                    last_settlement_sweep = std::time::Instant::now();
+                    if let Err(error)=crate::control_automation::sweep(&s, &mut settlement_cache).await { tracing::error!(%error,"settlement sweep failed"); }
+                }
             }
             recv = events.recv() => {
                 match recv {
                     Ok((thread, kind, event)) if kind == "event" => {
                         let etype = event["event_type"].as_str().unwrap_or("");
                         match etype {
-                            "core.agent.event" => { if let Err(error)=crate::control_native_agents::mirror(&s,&thread,&event).await { tracing::error!(%error,"native transcript mirror failed"); } }
+                            "core.agent.event" => {
+                                let loaded = if event["payload"].is_object() {
+                                    Some(event)
+                                } else if event["needs_mirror"] == true {
+                                    event["seq"].as_u64().and_then(|seq| s.store.chat_event_by_seq(seq).ok().flatten())
+                                } else {
+                                    None
+                                };
+                                if let Some(full_event) = loaded {
+                                    let urgent = crate::control_native_agents::is_urgent_mirror_event(&full_event);
+                                    pending_mirrors.entry(thread.clone()).or_default().push(full_event);
+                                    pending_mirror_count += 1;
+                                    if mirror_flush_deadline.is_none() {
+                                        mirror_flush_deadline = Some(tokio::time::Instant::now() + MIRROR_COALESCE_WINDOW);
+                                    }
+                                    if urgent {
+                                        flush_thread_mirrors(&s, &thread, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
+                                    } else if pending_mirror_count >= MIRROR_FLUSH_MAX_EVENTS {
+                                        flush_pending_mirrors(&s, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
+                                    }
+                                }
+                            }
                             "core.control.message_accepted" | "core.turn.steered" => {
                                 if let Some(command) = event["payload"]["command_id"].as_str().or_else(||event["payload"]["client_message_id"].as_str()) {
                                     if let Err(error) = control_subagents::accepted(&s, &thread, command).await { tracing::error!(%error,"callback acknowledgement failed"); }
                                 }
                             }
                             "core.approval.requested" => {
+                                flush_thread_mirrors(&s, &thread, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
                                 if let Err(error) = control_subagents::attention(&s, &thread, &event, "approval").await { tracing::error!(%error, "child approval callback failed"); }
                                 fire_matching(&s, &thread, &["needs_approval"], &event["stream_seq"].to_string(), &event["payload"]).await;
                             }
                             "core.user_input.requested" => {
+                                flush_thread_mirrors(&s, &thread, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
                                 if let Err(error) = control_subagents::attention(&s, &thread, &event, "input").await { tracing::error!(%error, "child input callback failed"); }
                                 fire_matching(&s, &thread, &["needs_input"], &event["stream_seq"].to_string(), &event["payload"]).await;
                             }
@@ -742,11 +824,13 @@ pub async fn watch_loop(s: Arc<AppState>) {
                                 disarm_self_settle_on_human_turn(&s, &thread, &event);
                             }
                             "core.session.background.updated" if event["payload"]["count"] == 0 => {
+                                flush_thread_mirrors(&s, &thread, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
                                 if let Err(error) = control_subagents::on_turn_ended(&s, &thread, "completed", "").await { tracing::error!(%error, "child background report delivery failed"); }
                                 check_armed_self_settle_on_turn_end(&s, &thread).await;
                                 if let Err(error) = crate::control_actions::self_due(&s, &thread, true).await { tracing::error!(%error, "background completion self-settlement failed"); }
                             }
                             "core.turn.completed" | "core.turn.failed" | "core.turn.interrupted" => {
+                                flush_thread_mirrors(&s, &thread, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
                                 let outcome = match etype {
                                     "core.turn.completed" => "completed",
                                     "core.turn.failed" => "failed",
@@ -758,6 +842,10 @@ pub async fn watch_loop(s: Arc<AppState>) {
 
                                 let doc = chat::load(&s, &thread).ok();
                                 let idle = doc.as_ref().is_some_and(|doc| !control_subagents::busy(doc) && doc["queue"].as_array().is_none_or(Vec::is_empty));
+                                if let Err(error) = control_subagents::on_turn_ended(&s, &thread, outcome, &raw_err).await {
+                                    tracing::error!(%error, thread, "could not deliver child result");
+                                }
+                                if let Err(error)=control_subagents::resume_parent(&s,&thread).await { tracing::error!(%error,"pending child report delivery failed"); }
                                 let conditions: &[&str] = if idle { &["turn_finished", "turn_completed", "idle"] } else { &["turn_finished", "turn_completed"] };
                                 fire_matching(
                                     &s,
@@ -766,11 +854,6 @@ pub async fn watch_loop(s: Arc<AppState>) {
                                     &turn_id,
                                     &json!({}),
                                 ).await;
-
-                                if let Err(error) = control_subagents::on_turn_ended(&s, &thread, outcome, &raw_err).await {
-                                    tracing::error!(%error, thread, "could not deliver child result");
-                                }
-                                if let Err(error)=control_subagents::resume_parent(&s,&thread).await { tracing::error!(%error,"pending child report delivery failed"); }
                                 if etype == "core.turn.completed" {
                                     check_armed_self_settle_on_turn_end(&s, &thread).await;
                                     if let Err(error)=crate::control_actions::self_due(&s,&thread,true).await { tracing::error!(%error,"self-settlement failed"); }
@@ -780,8 +863,14 @@ pub async fn watch_loop(s: Arc<AppState>) {
                         }
                     }
                     Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => sweep(&s).await,
-                    Err(RecvError::Closed) => return,
+                    Err(RecvError::Lagged(_)) => {
+                        flush_pending_mirrors(&s, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
+                        sweep(&s).await;
+                    }
+                    Err(RecvError::Closed) => {
+                        flush_pending_mirrors(&s, &mut pending_mirrors, &mut pending_mirror_count, &mut mirror_flush_deadline).await;
+                        return;
+                    }
                 }
             }
         }
@@ -817,10 +906,18 @@ async fn fire_matching(
             grouped.entry(watch["watcher"].as_str().unwrap_or("").to_owned()).or_default().push((key, matched, watch));
         }
     }
+    let target_parent = chat::load(s, target).ok().and_then(|doc| {
+        (doc["thread"]["state"]["lineage"]["origin"] == "app_owned")
+            .then(|| doc["thread"]["state"]["lineage"]["parent_thread_id"].as_str().map(str::to_owned))
+            .flatten()
+    });
+    let grant = control::Grant::standard();
     for (watcher, matches) in grouped {
-        let Ok((grant, _)) = control::effective(s, &watcher) else { continue; };
         if control::check_target(s, &watcher, target, &grant).is_err() { continue; }
-        let mut delivered = false;
+        let suppress_duplicate_turn_wake = target_parent.as_deref() == Some(watcher.as_str())
+            && !matches.is_empty()
+            && matches.iter().all(|(_, matched, _)| matches!(matched.as_str(), "turn_finished" | "turn_completed" | "idle"));
+        let mut delivered = suppress_duplicate_turn_wake;
         for (key, matched, watch) in matches {
             let event_name = if matched == "turn_finished" { "turn_completed" } else { matched.as_str() };
             if watch["last_event_ref"] == event_ref && watch["last_outcome"] == event_name { continue; }

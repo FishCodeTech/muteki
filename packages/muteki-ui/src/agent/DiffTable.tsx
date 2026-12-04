@@ -87,7 +87,7 @@ export function DiffTable({
             className="overflow-hidden rounded-[12px] border border-cx-border bg-cx-elevated shadow-[var(--ui-sheen)]"
           >
             <div className="flex h-9 items-center gap-2 border-b border-cx-border-subtle bg-cx-bg-subtle pl-3 pr-1.5">
-              <Icon name="fileCode" size={13} className="shrink-0 text-cx-fg-4" />
+              <Icon name="fileCode" size={14} className="shrink-0 text-cx-fg-4" />
               <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs font-medium text-cx-fg" title={file.path}>
                 {file.path}
               </span>

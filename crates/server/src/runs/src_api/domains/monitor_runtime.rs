@@ -2147,8 +2147,22 @@ mod tests {
 pub(super) fn health_result(s:&AppState,id:&str,result:&Value,error:Option<Value>)->Api<()>{
     let key=format!("src-monitor-scheduler:{id}");
     for _ in 0..32{let before=s.store.get("system",&key).map_err(crate::runs::src_api::db)?;let mut next=before.clone().unwrap_or(json!({"task_id":id,"consecutive_failures":0,"restart_count":0,"last_error":null,"last_success_at":null}));
-        if next["runtime_epoch"]!=s.chat.epoch(){next["restart_count"]=json!(next["restart_count"].as_u64().unwrap_or(0)+1);}
         let failures=error.clone().or_else(||{let errors=result.as_array().into_iter().flatten().filter_map(|row|row.get("error").filter(|value|!value.is_null()).cloned()).collect::<Vec<_>>();if errors.is_empty(){None}else{Some(json!(errors))}});
+        let is_idle_noop = failures.is_none()
+            && result.as_array().is_some_and(Vec::is_empty)
+            && before.as_ref().is_some_and(|prev| {
+                prev["runtime_epoch"] == s.chat.epoch()
+                    && prev["state"] == "running"
+                    && prev["last_result"].as_array().is_some_and(Vec::is_empty)
+                    && prev["last_tick_at"]
+                        .as_str()
+                        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                        .is_some_and(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds() < 60)
+            });
+        if is_idle_noop {
+            return Ok(());
+        }
+        if next["runtime_epoch"]!=s.chat.epoch(){next["restart_count"]=json!(next["restart_count"].as_u64().unwrap_or(0)+1);}
         next["runtime_epoch"]=json!(s.chat.epoch());next["last_tick_at"]=json!(now());next["updated_at"]=json!(now());next["last_result"]=result.clone();
         if let Some(error)=failures{next["state"]=json!("degraded");next["consecutive_failures"]=json!(next["consecutive_failures"].as_u64().unwrap_or(0)+1);next["last_failure_at"]=json!(now());next["last_error"]=error;}
         else{if !next["last_error"].is_null(){next["previous_error"]=next["last_error"].clone();}next["state"]=json!("running");next["last_error"]=Value::Null;next["consecutive_failures"]=json!(0);next["last_success_at"]=json!(now());}

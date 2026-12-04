@@ -7,9 +7,10 @@
 
 .workspace-home { gap: 30px; }
 .workspace-home-hero h1 { margin: 0; font-weight: 600; letter-spacing: -.025em; text-wrap: balance; }
-.workspace-home-grid { gap: 18px; }
+.workspace-home-grid { gap: 18px; grid-auto-rows: 1fr; }
 .workspace-home-card {
   --home-card-ring: var(--cx-ring);
+  min-height: 172px;
   border-radius: 18px;
   border-color: transparent;
   background: var(--panel);
@@ -62,7 +63,7 @@
 @media (max-width: 768px) {
   .workspace-home { padding-inline: 16px; gap: 24px; }
   .workspace-home-grid { gap: 12px; }
-  .workspace-home-card { border-radius: 14px; }
+  .workspace-home-card { min-height: 164px; border-radius: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-home-card, .workspace-home-recent-list > a { transition: none; }

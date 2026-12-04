@@ -5,7 +5,6 @@ import { cn } from "@/lib/cn";
 import { Icon } from "@muteki/ui";
 import { IconButton, Menu, MenuItem, MenuSeparator, Popover, StatusDot, toast } from "@muteki/ui";
 import { chatPanel } from "@/lib/chatPanelStore";
-import { streamCornerTop, useThreadDetailsCardHeight } from "@/lib/threadDetailsOverlayStore";
 import { AgentAvatar, AgentAvatarStack, AgentDuration, agentTone } from "./ConversationSubagentGroup";
 import {
   agentDisplayName,
@@ -49,7 +48,6 @@ export function ConversationSummaryCard({
 }) {
   const [density, setDensity] = useState<Density>("full");
   const [open, setOpen] = useState(false);
-  const detailsHeight = useThreadDetailsCardHeight();
   useEffect(() => setDensity(readDensity()), []);
 
   const counts = useMemo(() => countAgentStatuses(agents), [agents]);
@@ -90,7 +88,7 @@ export function ConversationSummaryCard({
         open && "ring-cx-ring-strong text-cx-fg",
       )}
     >
-      {agents.length ? <AgentAvatarStack agents={agents} size={16} max={3} /> : <Icon name="link" size={13} />}
+      {agents.length ? <AgentAvatarStack agents={agents} size={16} max={3} /> : <Icon name="link" size={14} />}
       {density === "full" ? (
         <span className="cx-tabular whitespace-nowrap">{pillLabel}</span>
       ) : (
@@ -102,8 +100,7 @@ export function ConversationSummaryCard({
 
   return (
     <div
-      className="pointer-events-none absolute right-3 z-10"
-      style={{ top: streamCornerTop(12, detailsHeight) }}
+      className="pointer-events-none absolute right-3 top-3 z-10"
       data-testid="conversation-summary-card"
     >
       <Popover
@@ -210,7 +207,7 @@ export function ConversationSummaryCard({
                 {sources.mcp.map((server) => (
                   <li key={server.server} className="px-3 py-1">
                     <div className="flex items-center gap-2 text-cx-sm text-cx-fg-2">
-                      <Icon name="package" size={13} className="text-cx-fg-4" />
+                      <Icon name="package" size={14} className="text-cx-fg-4" />
                       <span className="min-w-0 flex-1 truncate font-medium">{server.server}</span>
                       <span className="cx-tabular shrink-0 text-cx-2xs text-cx-fg-4">{server.calls} 次</span>
                     </div>
@@ -226,7 +223,7 @@ export function ConversationSummaryCard({
               </ul>
             </section>
           ) : null}
-          <p className="px-3 pt-2 text-cx-2xs leading-4 text-cx-fg-4">按已载入的过程统计；展开更早回合的过程后会补全。</p>
+          <p className="px-3 pt-2 text-cx-2xs leading-4 text-cx-fg-4">按已载入的过程统计；展开更早轮次的过程后会补全。</p>
         </div>
       </Popover>
     </div>

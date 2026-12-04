@@ -122,6 +122,10 @@ impl Registry {
     pub fn disable(&self, module: Module) {
         self.set(module, "disabled", None);
     }
+    #[cfg(feature = "verify-props")]
+    pub fn mark_ready(&self, module: Module) {
+        self.set(module, "ready", None);
+    }
     fn set(&self, module: Module, phase: &str, error: Option<String>) {
         let mut status = self.status[module.index()]
             .lock()

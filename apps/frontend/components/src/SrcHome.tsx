@@ -30,7 +30,7 @@ export function SrcHome({ navigation }: { navigation: ConversationNavigation; on
                   className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-cx-sm text-cx-fg transition hover:bg-cx-hover"
                 >
                   <span className="min-w-0 truncate">{task.title || task.task_id}</span>
-                  <Icon name="arrowRight" size={13} className="shrink-0 text-cx-fg-4" />
+                  <Icon name="arrowRight" size={14} className="shrink-0 text-cx-fg-4" />
                 </a>
               </li>
             ))}

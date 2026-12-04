@@ -63,7 +63,7 @@ export function ActionSwapIcon({
           initial={initial}
           animate={animate}
           exit={exit}
-          className="col-start-1 row-start-1 inline-flex items-center justify-center will-change-transform"
+          className="col-start-1 row-start-1 inline-flex items-center justify-center"
         >
           {children}
         </motion.span>
@@ -108,7 +108,7 @@ export function ActionSwapRollText({ value, children, className }: ActionSwapRol
           initial={{ y: "90%", opacity: 0 }}
           animate={{ y: "0%", opacity: 1, transition: SPRING_SWAP }}
           exit={{ y: "-90%", opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
-          className="col-start-1 row-start-1 inline-block whitespace-nowrap will-change-transform"
+          className="col-start-1 row-start-1 inline-block whitespace-nowrap"
         >
           {children}
         </motion.span>

@@ -495,9 +495,100 @@ pub(crate) fn planner_configured(state: &AppState, config: &Value) -> bool {
         .filter(|id| !id.trim().is_empty())
         .and_then(|id| crate::agent_runtime::credentials::account(&state.store, id))
         .is_some_and(|account| {
-            (account["worker_engine"] == "pi" || account["engine"] == "pi")
-                && crate::compat::public_account(account)["present"] == true
+            crate::compat::account_engine(&account) == "pi"
+                && crate::compat::account_present(&account, Some(&crate::native_chat::state_dir(state)))
         })
+}
+
+fn first_account_model(account: &Value) -> Option<String> {
+    if let Some(m) = account["default_model"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(m.to_owned());
+    }
+    for key in ["models", "configured_models", "discovered_models", "verified_models"] {
+        if let Some(m) = account[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|row| row.as_str().or_else(|| row["id"].as_str()).map(str::trim).filter(|v| !v.is_empty()))
+        {
+            return Some(m.to_owned());
+        }
+    }
+    None
+}
+
+fn is_usable_pi_planner_account(state: &AppState, account: &Value) -> bool {
+    let pi_engine = account["worker_engine"] == "pi"
+        || account["engine"] == "pi"
+        || crate::compat::account_engine(account) == "pi";
+    pi_engine && crate::compat::account_present(account, Some(&crate::native_chat::state_dir(state)))
+}
+
+pub(crate) fn resolve_src_planner_profile(
+    state: &AppState,
+    config: &Value,
+    src_task_id: Option<&str>,
+) -> Option<(Value, &'static str)> {
+    if planner_configured(state, config) {
+        return Some((config["llm_profiles"]["planner"].clone(), "explicit_planner"));
+    }
+    if let Some(task_id) = src_task_id.map(str::trim).filter(|v| !v.is_empty())
+        && let Ok(Some(task)) = crate::runs::src_api::get_src_task_doc(state, task_id)
+        && let Some(tid) = task["binding"]["thread_id"].as_str().filter(|v| !v.is_empty())
+        && let Ok(thread) = crate::chat::load(state, tid)
+    {
+        let runtime = &thread["runtime"];
+        let model = runtime["model"].as_str().map(str::trim).filter(|v| !v.is_empty());
+        let cred_ref = runtime["credential_id"]
+            .as_str()
+            .or_else(|| runtime["endpoint_id"].as_str())
+            .unwrap_or("")
+            .trim();
+        let acct_id = cred_ref
+            .strip_prefix("endpoint:")
+            .or_else(|| cred_ref.strip_prefix("account:"))
+            .unwrap_or(cred_ref);
+        if !acct_id.is_empty()
+            && let Some(acct) = crate::agent_runtime::credentials::account(&state.store, acct_id)
+            && is_usable_pi_planner_account(state, &acct)
+            && let Some(resolved_model) = model.map(str::to_owned).or_else(|| first_account_model(&acct))
+        {
+            return Some((
+                json!({
+                    "endpoint_id": format!("endpoint:{acct_id}"),
+                    "model": resolved_model,
+                }),
+                "src_task_thread",
+            ));
+        }
+    }
+    for acct in state.store.list("credential_accounts").unwrap_or_default() {
+        if acct["disabled"] == true
+            || acct["enabled"] == false
+            || matches!(acct["status"].as_str(), Some("failed" | "missing"))
+            || !is_usable_pi_planner_account(state, &acct)
+        {
+            continue;
+        }
+        let Some(acct_id) = acct["id"]
+            .as_str()
+            .or_else(|| acct["account_id"].as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if let Some(resolved_model) = first_account_model(&acct) {
+            return Some((
+                json!({
+                    "endpoint_id": format!("endpoint:{acct_id}"),
+                    "model": resolved_model,
+                }),
+                "auto_account_fallback",
+            ));
+        }
+    }
+    None
 }
 
 async fn get_workers(State(state): State<Arc<AppState>>) -> ApiResult {

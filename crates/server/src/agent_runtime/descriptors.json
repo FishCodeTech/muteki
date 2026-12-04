@@ -3069,7 +3069,7 @@
      "user_input": true,
      "fork": false,
      "structured_output": false,
-     "subagents": false,
+     "subagents": true,
      "skills": true,
      "mcp": true,
      "native_tool_binding": false,

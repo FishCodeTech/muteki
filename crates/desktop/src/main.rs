@@ -1,8 +1,7 @@
-//! NSH AppKit shell hosting Muteki's original React/Next frontend.
 use std::{path::Path, process::ExitCode};
 const APP_NAME: &str = "Muteki";
 #[allow(dead_code)]
-mod shell_env;
+pub use muteki_server::shell_env;
 #[cfg(target_os = "macos")]
 mod attachments;
 #[cfg(target_os = "macos")]
@@ -13,6 +12,8 @@ mod storage;
 mod bridge;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+mod scheme;
 #[cfg(target_os = "macos")]
 mod speech;
 #[cfg(target_os = "macos")]
@@ -59,14 +60,16 @@ fn MutekiApp() -> impl IntoElement {
 
 const HELP: &str = "Muteki NSH desktop
 
-Usage: muteki-desktop
+Usage: muteki-desktop [--client] [--connect=URI]
 
-Starts or reuses the Rust backend and original Next frontend.
+Starts the embedded Rust engine (unless --client) and static web frontend via muteki-app://workbench.
+--client: pure client mode without starting a local engine.
+--connect=URI: implies --client and connects the main window to URI on startup.
 MUTEKI_STATE_DIR overrides persistent storage.
-MUTEKI_UI_ORIGIN overrides the localhost frontend origin (default http://127.0.0.1:3101).
+MUTEKI_UI_ORIGIN overrides the frontend origin (default muteki-app://workbench).
 MUTEKI_UPDATE_TEST_FEED=http://127.0.0.1:PORT replaces GitHub Releases with a local test feed.
-Development requires a built apps/frontend/.next and Node on PATH.
-The packaged application includes its own Node runtime and frontend.
+Development requires a built apps/frontend/dist (or a running Vite dev server).
+The packaged application embeds the built static frontend directly inside Contents/Resources/frontend.
 
 Storage preparation (without opening a window):\n  --muteki-prepare-storage\n\nUpdate modes (started by the app itself):
   --muteki-channel=candidate --muteki-environment-root=DIR --muteki-self-check
@@ -77,6 +80,8 @@ Storage preparation (without opening a window):\n  --muteki-prepare-storage\n\nU
 struct Options {
     candidate: bool,
     prepare_storage: bool,
+    client: bool,
+    connect: Option<String>,
     root: Option<std::path::PathBuf>,
     self_check: bool,
     journal: Option<std::path::PathBuf>,
@@ -91,10 +96,19 @@ fn parse() -> Result<Option<Options>, String> {
         let value = |prefix: &str| arg.strip_prefix(prefix).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         match arg.as_str() {
             "--help" | "-h" => return Ok(None),
+            "--client" => options.client = true,
             "--muteki-channel=candidate" => options.candidate = true,
             "--muteki-self-check" => options.self_check = true,
             "--recover" => options.recover = true,
             "--muteki-prepare-storage" => options.prepare_storage = true,
+            _ if arg.starts_with("--connect=") => {
+                let uri = arg.strip_prefix("--connect=").unwrap_or("").trim();
+                if uri.is_empty() {
+                    return Err("--connect requires a channel URI.".into());
+                }
+                options.client = true;
+                options.connect = Some(uri.to_owned());
+            }
             _ if arg.starts_with("--muteki-environment-root=") => options.root = value("--muteki-environment-root="),
             _ if arg.starts_with("--muteki-update-journal=") => options.journal = value("--muteki-update-journal="),
             _ if arg.starts_with("--muteki-update-runner=") => options.runner = value("--muteki-update-runner="),
@@ -105,6 +119,9 @@ fn parse() -> Result<Option<Options>, String> {
     let absolute = |path: &Option<std::path::PathBuf>| path.as_ref().is_none_or(|p| p.is_absolute());
     if !absolute(&options.root) || !absolute(&options.journal) || !absolute(&options.runner) {
         return Err("Update paths must be absolute.".into());
+    }
+    if options.client && (options.self_check || options.journal.is_some() || options.runner.is_some() || options.prepare_storage) {
+        return Err("--client and --connect cannot be combined with update or storage preparation flags.".into());
     }
     if options.self_check && !(options.candidate && options.root.is_some()) {
         return Err("Candidate self-check requires an isolated candidate environment.".into());
@@ -119,6 +136,45 @@ fn parse() -> Result<Option<Options>, String> {
 }
 
 fn main() -> ExitCode {
+    match muteki_server::runtime_guardian::entry() {
+        Ok(true) => return ExitCode::SUCCESS,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("src-native-hook" | "runner")
+    ) {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("Cannot initialize runtime: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let res = rt.block_on(async {
+            if muteki_server::src_native_hook::entry().await? {
+                return Ok(());
+            }
+            if std::env::args().nth(1).as_deref() == Some("runner") {
+                return muteki_server::runner::entry().await;
+            }
+            Ok(())
+        });
+        return match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match parse() {
         Ok(Some(options)) => run(options),
         Ok(None) => {
@@ -188,8 +244,7 @@ fn run(options: Options) -> ExitCode {
     }
     if options.prepare_storage {
         let result = storage::installed_root().and_then(|root| {
-            let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-            storage::prepare_legacy(&root, &executable.with_file_name("muteki-server"))?;
+            storage::prepare_legacy(&root)?;
             println!("{}", root.display());
             Ok(())
         });
@@ -204,16 +259,6 @@ fn run(options: Options) -> ExitCode {
         unsafe { std::env::set_var("MUTEKI_STATE_DIR", root) };
     }
     if options.self_check {
-        let ports = backend::free_port().and_then(|backend| Ok((backend, backend::free_port()?)));
-        let Ok((backend_port, ui_port)) = ports else {
-            eprintln!("Cannot reserve ports for the candidate check.");
-            return ExitCode::FAILURE;
-        };
-        // SAFETY: still single-threaded.
-        unsafe {
-            std::env::set_var("MUTEKI_BACKEND_PORT", backend_port.to_string());
-            std::env::set_var("MUTEKI_UI_ORIGIN", format!("http://127.0.0.1:{ui_port}"));
-        }
         backend::isolate(false);
     }
     let executable = match std::env::current_exe() {
@@ -235,24 +280,12 @@ fn run(options: Options) -> ExitCode {
         }
     };
     let installed = bundled && !backend::workspace_package(&executable);
-    let _storage_lock = if installed {
+    let _storage_lock = if installed && !options.client {
         match std::fs::create_dir_all(&root).map_err(|error| error.to_string()).and_then(|()| storage::lock(&root.join("desktop.lock"))) {
             Ok(lock) => Some(lock),
             Err(error) => { eprintln!("Cannot open Muteki data: {error}"); if !options.self_check { native::alert(true, "无法打开 Muteki 数据", &error, &["好"]); } return ExitCode::FAILURE; }
         }
     } else { None };
-    if installed && std::env::var_os("MUTEKI_BACKEND_PORT").is_none() {
-        let (backend_port, ui_port) = match storage::service_ports(&root) {
-            Ok(ports) => ports,
-            Err(error) => { native::alert(true, "无法读取本机服务配置", &error, &["好"]); return ExitCode::FAILURE; }
-        };
-        // SAFETY: service threads have not started yet.
-        unsafe {
-            std::env::set_var("MUTEKI_BACKEND_PORT", backend_port.to_string());
-            if std::env::var_os("MUTEKI_UI_ORIGIN").is_none() { std::env::set_var("MUTEKI_UI_ORIGIN", format!("http://127.0.0.1:{ui_port}")); }
-        }
-        backend::isolate(false);
-    }
     if let Some(file) = &options.journal {
         let journal = update_files::read_json(file).ok();
         let valid = file.parent().and_then(Path::parent) == Some(root.join("updates").as_path())
@@ -271,7 +304,7 @@ fn run(options: Options) -> ExitCode {
         "stable"
     };
     updates::configure(updates::Setup { bundle: bundled.then(|| update_files::bundle_of(&executable)).flatten(), channel, root: root.clone() });
-    if channel == "stable" && options.journal.is_none() {
+    if channel == "stable" && options.journal.is_none() && !options.client {
         match update_runner::recover_at_launch(&root) {
             Ok(false) => {}
             Ok(true) => return ExitCode::SUCCESS,
@@ -282,7 +315,7 @@ fn run(options: Options) -> ExitCode {
             }
         }
     }
-    let services = match backend::start(&executable, bundled) {
+    let services = match backend::start(&executable, bundled, options.client) {
         Ok(services) => services,
         Err(error) => {
             backend::record_startup_error(&executable, bundled, &error);
@@ -319,8 +352,13 @@ fn run(options: Options) -> ExitCode {
     for link in options.deep_links {
         bridge::queue_startup_deep_link(link);
     }
-    let context = backend::ui_origin()
-        .map(|origin| bridge::Context { origin, state: root.clone(), key: uuid::Uuid::new_v4().simple().to_string() });
+    let context = backend::ui_origin().map(|origin| bridge::Context {
+        origin,
+        state: root.clone(),
+        key: uuid::Uuid::new_v4().simple().to_string(),
+        local_available: !options.client,
+        initial_connect: options.connect.clone(),
+    });
     match context {
         Ok(context) => {if let Err(error)=bridge::set_context(context){backend::record_startup_error(&executable,bundled,&error.message);eprintln!("Cannot initialize desktop connection: {}",error.message);return ExitCode::FAILURE;}},
         Err(error) => {
@@ -329,6 +367,7 @@ fn run(options: Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    platform::set_webview_configurator(native::configure_main_webview);
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<MutekiApp>().app_id(update_files::BUNDLE_ID)),
         platform::AppOptions {

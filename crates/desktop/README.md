@@ -1,8 +1,9 @@
 # Muteki desktop
 
-This Rust executable hosts the original `apps/frontend` React/Next UI inside an
-NSH `WKWebView`, with NSH's native application menus and window lifecycle. The
-business API runs in the separate Rust `muteki-server` process.
+This Rust executable hosts the `apps/frontend` React UI inside an NSH
+`WKWebView`, with NSH's native application menus and window lifecycle. The
+business API and static frontend assets are served by the Rust `muteki-server`
+process.
 
 From the repository root:
 
@@ -12,20 +13,17 @@ node scripts/dev.mjs --web
 node scripts/package-macos.mjs
 ```
 
-The development script builds the Rust executables and the Next production UI.
+The development script builds the Rust executables and the Vite production UI.
 Use `--skip-build` to reuse those existing builds. The desktop checks backend
-identity at port 8100 and the frontend HTML plus its API health proxy at port
+identity at port 8100 and the frontend HTML plus its API health endpoint at port
 3101. It reuses verified services and terminates only children it started.
 Services listen on `127.0.0.1`. `MUTEKI_UI_ORIGIN` can select another local HTTP
-port. `MUTEKI_NODE` selects the development Node executable.
+port.
 
-The packaged `dist/Muteki.app` contains the NSH executable, Rust API executable,
-Next standalone server, static assets, public assets, and official Node 22.23.1.
-The packaging script downloads the architecture-specific Node archive from
-nodejs.org, verifies its SHA256 against that release's official checksums, and
-caches it under `.cache/node-runtime`. Node serves the frontend only. Installed
-apps resolve all runtime resources relative to their bundle and do not need
-Node on the user's PATH or the source checkout.
+The packaged `dist/Muteki.app` contains the NSH executable, `muteki-server`, and
+the compiled static frontend assets (`Contents/Resources/frontend`) with no
+bundled Node runtime or `node_modules`. Installed apps resolve all runtime
+resources relative to their bundle and do not need the source checkout.
 
 Development data defaults to repository `.state`; `MUTEKI_STATE_DIR` overrides it.
 Installed Muteki uses `~/Library/Application Support/Muteki/data`, independent of
@@ -40,11 +38,10 @@ Without a legacy stable environment, an existing `Muteki Rust/muteki.sqlite` is
 adopted through a directory link, retaining absolute paths and Runner mounts.
 `MUTEKI_STATE_DIR` bypasses automatic discovery and migration.
 
-The packaged frontend runs from `~/Library/Caches/Muteki/frontend/<build-id>` so
-Next cache writes never touch the signed application. Installed services use
-independent loopback ports, persisted in `desktop/service-ports.json` to preserve
-WebKit storage and draft origins across restarts, and verify storage identity before reuse. Startup
-and migration diagnostics are private files inside the data directory.
+Installed services use independent loopback ports, persisted in
+`desktop/service-ports.json` to preserve WebKit storage and draft origins across
+restarts, and verify storage identity before reuse. Startup and migration
+diagnostics are private files inside the data directory.
 
 `node scripts/install-macos.mjs [PATH/Muteki.app]` verifies a local package,
 prepares storage, retains the complete previous App (including embedded legacy
@@ -52,7 +49,7 @@ files), and replaces `/Applications/Muteki.app`. Quit the installed App first.
 This does not publish a release. `Muteki --muteki-prepare-storage` performs only
 the storage preparation, without opening a window.
 
-Local packages default to an available Developer ID / Apple Development identity or ad-hoc signing (`--adhoc`); `--identity` / `MUTEKI_CODESIGN_IDENTITY` selects an explicit identity, and `--require-release-sign` enforces the official release certificate. Signing does not notarize or publish the application. See [README](../../README.md#development).
+Release profiles and zip archives require the pinned Developer ID Application identity (Team H53Q22J4T3). Local/debug bundles without zip may use ad-hoc; `--identity` / `MUTEKI_CODESIGN_IDENTITY` selects an explicit identity. It verifies the complete bundle. Signing does not notarize or publish the application. See [development instructions](../../docs/development.md).
 
 ## macOS Bundle `Info.plist` Keys
 
@@ -83,8 +80,8 @@ the packaged `Muteki.app/Contents/Info.plist` should include:
 node scripts/dev.mjs --hot
 ```
 
-打开连接 `http://127.0.0.1:3103` 的桌面开发窗口，TSX/CSS 保存后由 Next Fast Refresh 更新。首次进入页面会按需编译；不需要 `next build` 或重新打包 `.app`。开发输出独立保存在 `apps/frontend/.next-dev`，不会覆盖发布用的 `.next`。
+打开连接 `http://127.0.0.1:3103` 的桌面开发窗口，TSX/CSS 保存后由 Vite HMR 热更新；不需要 `vite build` 或重新打包 `.app`。
 
-该模式优先复用已有 debug Rust 程序，否则使用 release；仅在程序缺失时构建 Rust。`--release` 可显式选择 release，`--skip-build` 禁止自动构建。修改 Rust 后仍需重新构建并重启开发窗口。`node scripts/dev.mjs --hot --web` 仅启动浏览器预览服务。
+该模式优先复用已有 local profile Rust 程序，仅在程序缺失时构建 Rust。`--skip-build` 禁止自动构建。修改 Rust 后仍需重新构建并重启开发窗口。`node scripts/dev.mjs --hot --web` 仅启动浏览器预览服务。
 
 保留命令运行即可持续预览；Ctrl+C 停止本次启动的窗口和服务，已在运行的后端会保留。预览端口被占用时先停止上一次预览。开发窗口与正式应用使用同一份本机数据；需要隔离时设置 `MUTEKI_STATE_DIR` 并使用独立后端。现有正式窗口不会自动切换到开发服务，首次使用此命令打开开发窗口后，日常前端修改无需重启窗口。

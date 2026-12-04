@@ -98,22 +98,20 @@ fn direct_children(doc: &Value) -> Vec<String> {
         .collect()
 }
 fn descendants(s: &AppState, ancestor_id: &str) -> Result<Vec<String>, Failure> {
-    let docs = s.store.list(chat::COLLECTION).map_err(storage)?;
+    let edges = s.store.conversation_lineage_edges().map_err(storage)?;
     let mut by_parent = std::collections::HashMap::<String, Vec<String>>::new();
-    for doc in &docs {
-        let tid = text(&doc["thread"], "thread_id");
+    for (tid, parent, children) in edges {
         if tid.is_empty() {
             continue;
         }
-        let parent = text(lineage(doc), "parent_thread_id");
         if !parent.is_empty() {
-            let entry = by_parent.entry(parent.to_owned()).or_default();
-            if !entry.iter().any(|id| id == tid) {
-                entry.push(tid.to_owned());
+            let entry = by_parent.entry(parent).or_default();
+            if !entry.iter().any(|id| id == &tid) {
+                entry.push(tid.clone());
             }
         }
-        for child in direct_children(doc) {
-            let entry = by_parent.entry(tid.to_owned()).or_default();
+        for child in children {
+            let entry = by_parent.entry(tid.clone()).or_default();
             if !entry.iter().any(|id| id == &child) {
                 entry.push(child);
             }
@@ -340,21 +338,32 @@ pub fn snapshot(s: &AppState, child_id: &str, include_text: bool) -> Result<Valu
 
 fn active_in_root(s: &AppState, root: &str) -> Result<usize, Failure> {
     let mut count = 0;
-    for doc in s.store.list(chat::COLLECTION).map_err(storage)? {
+    let mut parents: std::collections::HashMap<String, Option<Value>> =
+        std::collections::HashMap::new();
+    for id in s
+        .store
+        .conversation_thread_ids_by_root(root)
+        .map_err(storage)?
+    {
+        let Some(doc) = s.store.get(chat::COLLECTION, &id).map_err(storage)? else {
+            continue;
+        };
         if lineage(&doc)["root_thread_id"] != root {
             continue;
         }
-        let id = text(&doc["thread"], "thread_id");
-        if id.is_empty() {
-            continue;
+        let parent_id = text(lineage(&doc), "parent_thread_id").to_owned();
+        if !parents.contains_key(&parent_id) {
+            let parent = if parent_id.is_empty() {
+                None
+            } else {
+                s.store.get(chat::COLLECTION, &parent_id).map_err(storage)?
+            };
+            parents.insert(parent_id.clone(), parent);
         }
-        let parent = s
-            .store
-            .get(chat::COLLECTION, text(lineage(&doc), "parent_thread_id"))
-            .map_err(storage)?;
-        let node = parent
-            .as_ref()
-            .and_then(|row| parent_node(row, id))
+        let node = parents
+            .get(&parent_id)
+            .and_then(|parent| parent.as_ref())
+            .and_then(|row| parent_node(row, &id))
             .cloned()
             .unwrap_or(Value::Null);
         let (status, _, _, _) = live_status(&doc, &node);
@@ -372,6 +381,16 @@ async fn wait_for_terminal(
 ) -> Result<(Value, bool, f64), Failure> {
     let start = Instant::now();
     let mut updates = s.chat.subscribe();
+    let parent_id = s
+        .store
+        .conversation_metadata_doc(child_id)
+        .ok()
+        .flatten()
+        .and_then(|meta| {
+            meta["thread"]["state"]["lineage"]["parent_thread_id"]
+                .as_str()
+                .map(str::to_owned)
+        });
     loop {
         let current = snapshot(s, child_id, true)?;
         let waited = start.elapsed().as_secs_f64();
@@ -381,8 +400,29 @@ async fn wait_for_terminal(
         if waited >= seconds {
             return Ok((current, false, waited));
         }
-        let remaining = Duration::from_secs_f64((seconds - waited).min(5.0));
-        let _ = tokio::time::timeout(remaining, updates.recv()).await;
+        loop {
+            let now_waited = start.elapsed().as_secs_f64();
+            if now_waited >= seconds {
+                break;
+            }
+            let remaining = Duration::from_secs_f64((seconds - now_waited).min(5.0));
+            match tokio::time::timeout(remaining, updates.recv()).await {
+                Ok(Ok((thread, _, _))) => {
+                    if thread == child_id || parent_id.as_deref() == Some(thread.as_str()) {
+                        break;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    break;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -554,30 +594,22 @@ async fn runtimes(s: &Arc<AppState>, parent: &Value, params: &Value) -> Result<V
         ));
     }
     let instances = runtime_api::list_views(s, "", true, "structured")?;
+    let state_dir = crate::native_chat::state_dir(s);
     let saved_catalogs = s.store.list("model_catalogs").map_err(storage)?;
+    let saved_tests = s.store.list("model_test_results").map_err(storage)?;
     let mut accounts = Vec::new();
     for account in s.store.list("credential_accounts").map_err(storage)? {
         let id = text(&account, "account_id");
         let id = if id.is_empty() {
-            text(&account, "id")
+            text(&account, "id").to_owned()
         } else {
-            id
+            id.to_owned()
         };
         if id.is_empty() {
             continue;
         }
-        let engine = text(&account["details"], "target_engine");
-        let engine = if engine.is_empty() {
-            text(&account, "worker_engine")
-        } else {
-            engine
-        };
-        let engine = if engine.is_empty() {
-            text(&account, "engine")
-        } else {
-            engine
-        };
-        let mut row = account.clone();
+        let engine = crate::compat::account_engine(&account);
+        let mut row = crate::compat::public_account_with_state_dir(account, Some(&state_dir));
         row["engine"] = json!(engine);
         row["credential_id"] = json!(format!("account:{id}"));
         accounts.push(row);
@@ -591,40 +623,123 @@ async fn runtimes(s: &Arc<AppState>, parent: &Value, params: &Value) -> Result<V
             continue;
         }
         let allowed = instance["access_modes"].as_array().cloned().unwrap_or_default();
+        let http_runtime_key = format!("{engine}-http:text");
         for account in accounts
             .iter()
             .filter(|account| account["engine"] == engine)
         {
             let credential_id = text(account, "credential_id");
             let runtime_key = text(&instance, "key");
-            let stored = saved_catalogs.iter().find(|catalog| {
-                catalog["credential_id"] == credential_id
-                    && catalog["runtime_instance"] == runtime_key
-            });
-            let catalog = stored.unwrap_or_else(|| {
-                if account["model_catalog"].is_object() {
-                    &account["model_catalog"]
-                } else {
-                    &account["model_catalogs"][runtime_key]
-                }
-            });
+            let local_primary: Vec<&Value> = saved_catalogs
+                .iter()
+                .filter(|catalog| {
+                    catalog["credential_id"] == credential_id
+                        && catalog["environment"].as_str().unwrap_or("local") == "local"
+                        && catalog["runtime_instance"] == runtime_key
+                })
+                .collect();
+            let local_http: Vec<&Value> = saved_catalogs
+                .iter()
+                .filter(|catalog| {
+                    catalog["credential_id"] == credential_id
+                        && catalog["environment"].as_str().unwrap_or("local") == "local"
+                        && catalog["runtime_instance"] == http_runtime_key
+                })
+                .collect();
+            let account_fallback_catalog = if account["model_catalog"].is_object() {
+                &account["model_catalog"]
+            } else {
+                &account["model_catalogs"][runtime_key]
+            };
+            let catalogs: Vec<&Value> = if local_primary.is_empty() && local_http.is_empty() {
+                vec![account_fallback_catalog]
+            } else {
+                local_primary.iter().chain(local_http.iter()).copied().collect()
+            };
+            let verified_ids: std::collections::HashSet<String> = catalogs
+                .iter()
+                .flat_map(|catalog| {
+                    catalog["verified_models"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row.as_str().or_else(|| row["id"].as_str()))
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect();
             let mut models = Vec::<Value>::new();
-            for field in ["discovered_models", "configured_models", "verified_models"] {
-                for model in catalog[field].as_array().into_iter().flatten() {
-                    add_model(&mut models, model, catalog);
+            for catalog in &catalogs {
+                for field in ["discovered_models", "configured_models", "verified_models"] {
+                    for model in catalog[field].as_array().into_iter().flatten() {
+                        add_model(&mut models, model, &catalogs, &verified_ids);
+                    }
                 }
             }
             for field in ["models", "candidate_models"] {
                 for model in account[field].as_array().into_iter().flatten() {
-                    add_model(&mut models, model, catalog);
+                    add_model(&mut models, model, &catalogs, &verified_ids);
                 }
             }
+            let primary_catalog = local_primary
+                .iter()
+                .copied()
+                .find(|c| {
+                    c["refresh_status"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s != "missing")
+                })
+                .or_else(|| local_primary.first().copied())
+                .or_else(|| local_http.first().copied())
+                .unwrap_or(account_fallback_catalog);
+            let default_model = catalogs
+                .iter()
+                .filter_map(|catalog| {
+                    catalog["default_model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                })
+                .next()
+                .unwrap_or_else(|| text(account, "default_model"));
+            let latest_test = if credential_id.starts_with("account:") {
+                let local_tests: Vec<&Value> = saved_tests
+                    .iter()
+                    .filter(|test| {
+                        test["credential_id"] == credential_id
+                            && test["backend"].as_str().unwrap_or("local") == "local"
+                    })
+                    .collect();
+                local_tests
+                    .iter()
+                    .copied()
+                    .filter(|test| test["runtime_instance"] == runtime_key)
+                    .max_by(|a, b| {
+                        a["tested_at"]
+                            .as_f64()
+                            .unwrap_or(0.0)
+                            .total_cmp(&b["tested_at"].as_f64().unwrap_or(0.0))
+                    })
+                    .or_else(|| {
+                        local_tests.into_iter().max_by(|a, b| {
+                            a["tested_at"]
+                                .as_f64()
+                                .unwrap_or(0.0)
+                                .total_cmp(&b["tested_at"].as_f64().unwrap_or(0.0))
+                        })
+                    })
+            } else {
+                None
+            };
+            let failed_test = latest_test.is_some_and(|test| test["ok"] == false);
             let mut reasons = Vec::new();
             if instance["enabled"] != true {
                 reasons.push("Runtime 未启用或尚未通过探测");
             }
             if account["present"] != true
                 || matches!(account["status"].as_str(), Some("failed" | "missing"))
+                || failed_test
             {
                 reasons.push("凭据不可用，请在设置中检查登录或测试结果");
             }
@@ -636,8 +751,8 @@ async fn runtimes(s: &Arc<AppState>, parent: &Value, params: &Value) -> Result<V
             }
             rows.push(json!({"engine":engine,"adapter_id":instance["adapter_id"],"instance_id":instance["instance_id"],
                 "credential_id":account["credential_id"],"available":reasons.is_empty(),"reason":reasons.join("；"),
-                "models":models,"default_model":catalog["default_model"].as_str().filter(|v|!v.is_empty()).unwrap_or(text(account,"default_model")),
-                "access_modes":allowed,"catalog_status":catalog["refresh_status"],"catalog_error_code":catalog["error_code"]}));
+                "models":models,"default_model":default_model,
+                "access_modes":allowed,"catalog_status":primary_catalog["refresh_status"],"catalog_error_code":primary_catalog["error_code"]}));
         }
     }
     let providers: Vec<Value> = rows.iter().map(|row| {
@@ -652,19 +767,37 @@ async fn runtimes(s: &Arc<AppState>, parent: &Value, params: &Value) -> Result<V
     )
 }
 
-fn add_model(models: &mut Vec<Value>, model: &Value, catalog: &Value) {
-    let id = model.as_str().unwrap_or_else(|| text(model, "id"));
-    if id.is_empty() || models.iter().any(|row| row["id"] == id) {
+fn add_model(
+    models: &mut Vec<Value>,
+    model: &Value,
+    catalogs: &[&Value],
+    verified_ids: &std::collections::HashSet<String>,
+) {
+    let id = model
+        .as_str()
+        .unwrap_or_else(|| text(model, "id"))
+        .trim();
+    if id.is_empty() {
         return;
     }
-    let verified = catalog["verified_models"]
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|row| row == id));
-    let metadata = catalog["discovered_models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["id"] == id);
+    let metadata = catalogs.iter().find_map(|catalog| {
+        catalog["discovered_models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == id)
+    });
+    if let Some(existing) = models.iter_mut().find(|row| row["id"] == id) {
+        if existing.get("reasoning").is_none()
+            && let Some(reasoning) = metadata
+                .and_then(|row| row.get("reasoning"))
+                .or_else(|| model.get("reasoning"))
+        {
+            existing["reasoning"] = reasoning.clone();
+        }
+        return;
+    }
+    let verified = verified_ids.contains(id);
     let mut row = json!({"id":id,"verified":verified});
     if let Some(reasoning) = metadata
         .and_then(|row| row.get("reasoning"))
@@ -682,42 +815,44 @@ fn patch_node(
     patch: &Value,
     event_type: &str,
 ) -> Result<(), Failure> {
-    let mut parent = thread(s, parent_id)?;
-    let before = parent.clone();
-    let node = parent_node_mut(&mut parent, child_id).ok_or_else(|| {
-        fail(
-            StatusCode::NOT_FOUND,
-            "conversation.subagent.not_found",
-            "Parent subagent node is missing",
-        )
-    })?;
-    for (key, value) in patch.as_object().into_iter().flatten() {
-        if event_type == "core.subagent.cancel_requested"
-            && matches!(
-                key.as_str(),
-                "reason" | "requested_by_thread_id" | "cascade_from"
-            )
-        {
-            continue;
-        }
-        node[key] = value.clone();
-    }
-    let mut payload = patch.clone();
-    payload["subagent_id"] = json!(child_id);
-    chat::emit(s, parent_id, &mut parent, event_type, payload);
-    let (events, watermark) = s
-        .store
-        .chat_commit_checked(parent_id, &parent, Some(&before), None)
-        .map_err(storage)?
-        .ok_or_else(|| {
+    for _ in 0..12 {
+        let mut parent = thread(s, parent_id)?;
+        let before = parent.clone();
+        let node = parent_node_mut(&mut parent, child_id).ok_or_else(|| {
             fail(
-                StatusCode::CONFLICT,
-                "conversation.subagent.concurrent_update",
-                "Parent Thread changed while updating its subagent",
+                StatusCode::NOT_FOUND,
+                "conversation.subagent.not_found",
+                "Parent subagent node is missing",
             )
         })?;
-    chat::finish_save(s, parent_id, &mut parent, events, watermark);
-    Ok(())
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            if event_type == "core.subagent.cancel_requested"
+                && matches!(
+                    key.as_str(),
+                    "reason" | "requested_by_thread_id" | "cascade_from"
+                )
+            {
+                continue;
+            }
+            node[key] = value.clone();
+        }
+        let mut payload = patch.clone();
+        payload["subagent_id"] = json!(child_id);
+        chat::emit(s, parent_id, &mut parent, event_type, payload);
+        if let Some((events, watermark)) = s
+            .store
+            .chat_commit_checked(parent_id, &parent, Some(&before), None)
+            .map_err(storage)?
+        {
+            chat::finish_save(s, parent_id, &mut parent, events, watermark);
+            return Ok(());
+        }
+    }
+    Err(fail(
+        StatusCode::CONFLICT,
+        "conversation.subagent.concurrent_update",
+        "Parent Thread changed while updating its subagent",
+    ))
 }
 
 pub fn sync_node(s: &AppState, child_id: &str) -> Result<(), Failure> {
@@ -738,6 +873,30 @@ pub fn sync_node(s: &AppState, child_id: &str) -> Result<(), Failure> {
     ))
 }
 
+const SUBAGENT_INLINE_PREVIEW_CHARS: usize = 2048;
+const SUBAGENT_INLINE_PREVIEW_BYTES: usize = 4096;
+
+fn bound_subagent_preview(text: &str) -> String {
+    if text.len() <= SUBAGENT_INLINE_PREVIEW_BYTES
+        && text.chars().count() <= SUBAGENT_INLINE_PREVIEW_CHARS
+    {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for ch in text.chars() {
+        if chars >= SUBAGENT_INLINE_PREVIEW_CHARS
+            || out.len() + ch.len_utf8() > SUBAGENT_INLINE_PREVIEW_BYTES
+        {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out.push('…');
+    out
+}
+
 fn sync_node_once(s: &AppState, child_id: &str) -> Result<(), Failure> {
     let child = thread(s, child_id)?;
     let parent_id = text(lineage(&child), "parent_thread_id");
@@ -750,19 +909,21 @@ fn sync_node_once(s: &AppState, child_id: &str) -> Result<(), Failure> {
     };
     let (status, turn_id, message_id, error) = live_status(&child, node);
     let mut patch = json!({});
-    let result = if let Some(report) = child["thread"]["state"]["subagent_report"]["last_report"]["text"].as_str() {
-        json!(report)
+    let raw_result = if let Some(report) = child["thread"]["state"]["subagent_report"]["last_report"]["text"].as_str() {
+        Some(report)
     } else if message_id.is_null() {
-        Value::Null
+        None
     } else {
         child["messages"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|message| message["message_id"] == message_id)
-            .map(|message| message["text"].clone())
-            .unwrap_or(Value::Null)
+            .and_then(|message| message["text"].as_str())
     };
+    let result = raw_result
+        .map(|text| json!(bound_subagent_preview(text)))
+        .unwrap_or(Value::Null);
     let mut activity = match status {
         "running" => "正在执行",
         "pending" => "等待执行",
@@ -1163,6 +1324,19 @@ async fn spawn(
     let child_id = Uuid::new_v4().to_string();
     let parent_turn = parent["thread"]["state"]["running_turn_id"].clone();
     let project_id = payload["project_id"].as_str().filter(|id|!id.is_empty()).unwrap_or_else(||text(&parent["thread"],"project_id"));
+    if crate::control::is_src_scoped_caller(&s, &parent_id)
+        && payload["project_id"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty())
+        && !crate::control::src_isolation_allows_project(&s, &parent_id, project_id)
+    {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "control.scope.outside",
+            format!("project {project_id} is outside your SRC Project isolation scope."),
+        ));
+    }
     let mut workspace_id = if project_id == text(&parent["thread"],"project_id") { parent["thread"]["workspace_id"].clone() } else {
         if let Some(workspace) = s.store.list("workspaces").map_err(storage)?.into_iter().find(|workspace|workspace["project_id"]==project_id && workspace["settings"]["mode"].as_str().is_none_or(str::is_empty)) {
             workspace["workspace_id"].clone()
@@ -1232,7 +1406,6 @@ async fn spawn(
         workspace_id = json!(id);
         parent_workspace_root = json!(root_path);
     }
-    let before = parent.clone();
     let display_title = if title.is_empty() {
         prompt.lines().next().unwrap_or(prompt)
     } else {
@@ -1300,9 +1473,13 @@ async fn spawn(
         "core.thread.lineage_set",
         json!({"thread_id":child_id,"lineage":line}),
     );
+    let request_preview = bound_subagent_preview(&effective_prompt);
+    if request_preview != effective_prompt {
+        child["pending_spawn_request"] = json!(effective_prompt);
+    }
     let node = json!({"agent_id":child_id,"origin":"app_owned","title":display_title,
         "turn_id":parent_turn,"session_ref":child_id,"thread_id":child_id,"status":"pending",
-        "request":effective_prompt,"result":null,"depth":depth,"adapter_id":runtime["adapter_id"],
+        "request":request_preview,"result":null,"depth":depth,"adapter_id":runtime["adapter_id"],
         "role":payload["role"],"routing":routing,"todo_id":payload["todo_id"],
         "delegation_profile":payload["delegation_profile"],
         "model":runtime["model"],"effort":runtime["effort"],"access_mode":runtime["access_mode"],
@@ -1311,49 +1488,71 @@ async fn spawn(
         "parent_workspace_root":parent_workspace_root,"worktree_state":null,
         "spawn_state":"planned","spawn_command_id":command_id,
         "principal_id":body["actor"]["id"],"cancel_requested":false});
-    if !parent["thread"]["state"]["subagents"].is_array() {
-        parent["thread"]["state"]["subagents"] = json!([]);
-    }
-    parent["thread"]["state"]["subagents"]
-        .as_array_mut()
-        .unwrap()
-        .push(node.clone());
-    chat::emit(
-        &s,
-        &parent_id,
-        &mut parent,
-        "core.subagent.spawned",
-        json!({"subagent_id":child_id,"node":node}),
-    );
     let initial = json!({"receipt":{"command_id":command_id,"state":"pending",
         "aggregate":{"type":"thread","id":parent_id},"output":{"subagent_id":child_id,
             "thread_id":child_id,"conversation_url":format!("/chat/{child_id}"),"status":"pending",
             "wait":{"requested":false}}}});
     let record = json!({"request":body.clone(),"response":initial});
-    let commit_res = s
-        .store
-        .chat_commit_subagent_spawn(
-            &parent_id,
-            &parent,
-            &before,
-            expected.flatten(),
-            &child_id,
-            &child,
-            &key,
-            &record,
-        )
-        .map_err(storage);
-    let Some((parent_events, child_events, watermark)) = (match commit_res {
-        Ok(Some(committed)) => Some(committed),
-        Ok(None) => None,
-        Err(error) => {
-            if bound_src_delegation {
-                let _ = crate::runs::src_api::revoke_subthread_delegation_for_task(&s, Some(&bound_src_task_id), &child_id, "subagent_spawn_aborted");
+    let expected_ver = expected.flatten();
+    let max_attempts = if expected_ver.is_some() { 1 } else { 12 };
+    let mut committed_result = None;
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            parent = thread(&s, &parent_id)?;
+            if parent["thread"]["archived"] == true {
+                if bound_src_delegation {
+                    let _ = crate::runs::src_api::revoke_subthread_delegation_for_task(&s, Some(&bound_src_task_id), &child_id, "subagent_spawn_aborted");
+                }
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "conversation.subagent.parent_archived",
+                    "The parent Thread is archived",
+                ));
             }
-            return Err(error);
         }
-    })
-    else {
+        let before = parent.clone();
+        if !parent["thread"]["state"]["subagents"].is_array() {
+            parent["thread"]["state"]["subagents"] = json!([]);
+        }
+        parent["thread"]["state"]["subagents"]
+            .as_array_mut()
+            .unwrap()
+            .push(node.clone());
+        chat::emit(
+            &s,
+            &parent_id,
+            &mut parent,
+            "core.subagent.spawned",
+            json!({"subagent_id":child_id,"node":node}),
+        );
+        match s
+            .store
+            .chat_commit_subagent_spawn(
+                &parent_id,
+                &parent,
+                &before,
+                expected_ver,
+                &child_id,
+                &child,
+                &key,
+                &record,
+            )
+            .map_err(storage)
+        {
+            Ok(Some(committed)) => {
+                committed_result = Some(committed);
+                break;
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                if bound_src_delegation {
+                    let _ = crate::runs::src_api::revoke_subthread_delegation_for_task(&s, Some(&bound_src_task_id), &child_id, "subagent_spawn_aborted");
+                }
+                return Err(error);
+            }
+        }
+    }
+    let Some((parent_events, child_events, watermark)) = committed_result else {
         if bound_src_delegation {
             let _ = crate::runs::src_api::revoke_subthread_delegation_for_task(&s, Some(&bound_src_task_id), &child_id, "subagent_spawn_aborted");
         }
@@ -1511,7 +1710,10 @@ async fn dispatch_first(s: &Arc<AppState>, child_id: &str) -> Result<(), Failure
         )?;
     }
     let acceptance = text(node, "acceptance_criteria");
-    let prompt = text(node, "request");
+    let prompt = child["pending_spawn_request"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(node, "request"));
     let prompt = if acceptance.is_empty() {
         prompt.to_owned()
     } else {
@@ -1526,6 +1728,16 @@ async fn dispatch_first(s: &Arc<AppState>, child_id: &str) -> Result<(), Failure
         Json(send),
     ))
     .await?;
+    if !child["pending_spawn_request"].is_null() {
+        let guard = s.chat.active.lock().await;
+        if let Ok(mut current) = thread(s, child_id)
+            && let Some(obj) = current.as_object_mut()
+            && obj.remove("pending_spawn_request").is_some()
+        {
+            let _ = chat::save(s, child_id, &mut current);
+        }
+        drop(guard);
+    }
     patch_node(
         s,
         parent_id,
@@ -2032,7 +2244,7 @@ pub async fn cascade(
 
 pub async fn recover(s: Arc<AppState>)->Result<(),String> {
     let _ = configured_limits();
-    let rows=s.store.list(chat::COLLECTION).map_err(|error|error.to_string())?;
+    let candidate_ids=s.store.conversation_thread_ids_for_subagent_recovery().map_err(|error|error.to_string())?;
     let mut failures=Vec::new();
         {let records=s.store.list("conversation_commands").map_err(|error|error.to_string())?;
             for record in records.into_iter().filter(|row|(row["request"]["command_type"]=="conversation.subagent.cancel" || row["request"]["type"]=="conversation.subagent.cancel") && row["response"]["receipt"]["state"]=="pending") {
@@ -2040,11 +2252,10 @@ pub async fn recover(s: Arc<AppState>)->Result<(),String> {
                 if !caller.is_empty() && let Err((_,Json(error)))=cancel(&s,caller,text(body,"command_id"),&body["payload"],Some(body)).await {failures.push(format!("{caller}: {error}"));}
             }
         }
-        for parent in rows {
-            let parent_id = text(&parent["thread"], "thread_id").to_owned();
-            if parent_id.is_empty() {
+        for parent_id in candidate_ids {
+            let Some(parent) = s.store.get(chat::COLLECTION, &parent_id).map_err(|error|error.to_string())? else {
                 continue;
-            }
+            };
             if parent["thread"]["archived"] == true {
                 if let Err((_, Json(body))) = cascade(
                     s.clone(),

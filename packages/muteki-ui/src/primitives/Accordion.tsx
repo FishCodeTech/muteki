@@ -90,7 +90,7 @@ export function AccordionTrigger({
         {trailing}
         <Icon
           name="chevronDown"
-          size={15}
+          size={16}
           data-slot="accordion-indicator"
           className="shrink-0 text-cx-fg-3 transition-transform duration-150 ease-cx-out group-data-[open]:rotate-180 [[aria-expanded='true']_&]:rotate-180"
         />

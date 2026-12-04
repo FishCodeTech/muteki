@@ -19,7 +19,7 @@ export type { ConversationHomeSuggestion };
 import { PromptBar, type PromptBarAttachment } from "@/components/chat/composer/MutekiPromptBar";
 import { stripPillClass } from "../chat/composer/stripPill";
 import { ConversationModelPicker, type ProjectDefaultControl } from "./ConversationModelPicker";
-import { ConversationComposerModes, type ConversationComposerModesHandle } from "./ConversationComposerModes";
+import { ComposerPlanModeHint, ConversationComposerModes, type ConversationComposerModesHandle } from "./ConversationComposerModes";
 import { allCredentialModels } from "@/lib/useConversation";
 import { ComposerContextStrip } from "./ComposerContextStrip";
 import type {
@@ -333,6 +333,7 @@ export function ConversationHome({
             busy={busy}
             submitDisabled={readiness?.blockers.some(blocker => blocker.kind === "model_unavailable")}
             placeholder={resolvedPlaceholder}
+            planMode={interactionMode === "plan"}
             attachments={attachments}
             onAddAttachment={onAddAttachment}
             undoScope={undoScope}
@@ -423,7 +424,7 @@ export function ConversationHome({
                     aria-label="研究项目"
                     className={stripPillClass(true)}
                   >
-                    <Icon name="folder" size={13} className="shrink-0" />
+                    <Icon name="folder" size={14} className="shrink-0" />
                     <span className="max-w-[220px] truncate">
                       {projects.find((project) => project.project_id === selectedProjectId)?.name ?? "独立研究"}
                     </span>
@@ -438,7 +439,7 @@ export function ConversationHome({
                   onClick={onOpenRepoLessProjectDialog}
                   className={stripPillClass(true)}
                 >
-                  <Icon name="plus" size={13} className="shrink-0" />
+                  <Icon name="plus" size={14} className="shrink-0" />
                   <span>新建研究项目</span>
                 </button>
               ) : null}
@@ -474,11 +475,20 @@ export function ConversationHome({
             onWorktreeBranchChange={onWorktreeBranchChange}
             existingWorktreePath={existingWorktreePath}
             onExistingWorktreePathChange={onExistingWorktreePathChange}
+            trailing={(
+              <ComposerPlanModeHint
+                interactionMode={interactionMode}
+                planModeAvailable={planModeAvailable}
+                planModeReason={planModeReason}
+                onInteractionModeChange={onInteractionModeChange}
+              />
+            )}
           /> : null}
-          {!hideReadinessGuide && readiness && onRetryReadiness && onProbeAgent && onDismissGuide ? (
-            <div className="mt-3">
+          {!hideReadinessGuide && onRetryReadiness && onProbeAgent && onDismissGuide ? (
+            <div className="mt-3 min-h-8">
               <ConversationReadinessBanner
-                readiness={readiness}
+                compactSlot
+                readiness={readiness ?? null}
                 probing={probing}
                 onRetry={onRetryReadiness}
                 onProbe={onProbeAgent}
@@ -512,7 +522,7 @@ export function ConversationHome({
               onClick={() => applySuggestion(item.prompt)}
               className="cx-press inline-flex h-8 items-center gap-1.5 rounded-xl bg-cx-hover px-3 text-cx-sm text-cx-fg-2 hover:bg-cx-active hover:text-cx-fg disabled:opacity-50"
             >
-              <Icon name={item.icon} size={13} className="text-cx-fg-4" />
+              <Icon name={item.icon} size={14} className="text-cx-fg-4" />
               {item.label}
             </button>
           ))}

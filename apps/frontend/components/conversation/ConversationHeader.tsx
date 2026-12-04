@@ -13,10 +13,12 @@ import {
   type LiveGitBranchStatus,
 } from "@/lib/workspaceBranchDisplay";
 import { copyToClipboard } from "@/lib/clipboard";
+import { resolveAppUrl } from "@/lib/appOrigin";
 import { formatWakeTime, snoozePresets } from "@/lib/sidebarInbox";
 import { sendSidebarCommand, useSidebarThreadState } from "@/lib/sidebarThreadBridge";
 import { Icon, type IconName } from "@muteki/ui";
 import { SnoozeDialog } from "@/components/chat/sidebar/SnoozeDialog";
+import { statusPresentation } from "@/components/chat/surfaces/shared";
 import { ThreadGitActions } from "./ThreadGitActions";
 import { ConversationControlShield } from "./ConversationControlShield";
 import { ConversationRouteLink } from "./ConversationNavigation";
@@ -31,7 +33,6 @@ import {
   Spinner,
   Tooltip,
   toast,
-  type Tone,
 } from "@muteki/ui";
 
 export interface ConversationHeaderProps {
@@ -49,7 +50,6 @@ export interface ConversationHeaderProps {
   onOpenReadingPrefs?: () => void;
   readingPrefsOpen?: boolean;
   onOpenShortcuts?: () => void;
-  sidebarToggle?: React.ReactNode;
   sidebarId?: string;
   threadHref?: (threadId: string) => string;
   onOpenPendingSend?: () => void;
@@ -60,25 +60,6 @@ export interface ConversationHeaderProps {
   onExport?: () => void;
   busy?: boolean;
   className?: string;
-}
-
-type HeaderStatus = { label: string; tone: Tone; running: boolean };
-
-function headerStatus(view: ConversationView): HeaderStatus {
-  if (view.state.running_turn_id) return { label: "执行中", tone: "running", running: true };
-  if (view.state.last_error && Object.keys(view.state.last_error).length > 0) {
-    return { label: "失败", tone: "danger", running: false };
-  }
-  const lastStatus = String(view.turns.at(-1)?.status || "").toLowerCase();
-  if (lastStatus === "failed") return { label: "失败", tone: "danger", running: false };
-  if (["cancelled", "canceled"].includes(lastStatus)) {
-    return { label: "已取消", tone: "neutral", running: false };
-  }
-  if (["interrupted", "aborted"].includes(lastStatus)) {
-    return { label: "已中断", tone: "neutral", running: false };
-  }
-  if (lastStatus === "completed") return { label: "已完成", tone: "success", running: false };
-  return { label: "就绪", tone: "neutral", running: false };
 }
 
 function workspaceChip(
@@ -219,7 +200,6 @@ export function ConversationHeader({
   onOpenReadingPrefs,
   readingPrefsOpen = false,
   onOpenShortcuts,
-  sidebarToggle,
   sidebarId,
   threadHref,
   onOpenPendingSend,
@@ -257,7 +237,7 @@ export function ConversationHeader({
 
   const title = view.thread.title || "未命名对话";
   const isArchived = view.state.status === "archived";
-  const status = headerStatus(view);
+  const status = statusPresentation(view);
   const workspace = workspaceChip(view, {
     status: git.status,
     error: git.error,
@@ -269,6 +249,7 @@ export function ConversationHeader({
   const inbox = parentId ? undefined : sidebarState;
   const rootPath = view.workspace?.root_path || "";
   const backgroundCount = view.state.background_tasks || 0;
+  const hasBackgroundCommands = view.state.background_task_list?.some((task) => task.kind === "command");
   const prList = pullRequests.result?.state === "ok" ? pullRequests.result.pull_requests : [];
   const prPrimary = prList.find((pr) => pr.state === "open" || pr.state === "draft") || prList[0];
   const headerPillClass = "cx-press hidden h-6 max-w-[220px] flex-none items-center gap-1 rounded-full border border-cx-border px-2 text-cx-xs leading-none text-cx-fg-3 no-underline outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] @[600px]/header:inline-flex";
@@ -295,7 +276,6 @@ export function ConversationHeader({
         className,
       )}
     >
-      {sidebarToggle ? <div className="-ml-1 flex flex-none items-center">{sidebarToggle}</div> : null}
       <div className="flex min-w-0 flex-1 items-center gap-1">
         {!editing && parentId ? (
           <nav aria-label="对话位置" className="flex min-w-0 flex-none items-center gap-1">
@@ -306,7 +286,7 @@ export function ConversationHeader({
                 data-testid="conversation-parent-link"
                 className="cx-press flex h-7 max-w-[200px] items-center gap-1.5 rounded-xl px-1.5 text-cx-sm text-cx-fg-3 no-underline outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
               >
-                <Icon name="arrowLeft" size={13} className="shrink-0" />
+                <Icon name="arrowLeft" size={14} className="shrink-0" />
                 <span className="hidden truncate @[520px]/header:inline">{parentTitle}</span>
               </ConversationRouteLink>
             </Tooltip>
@@ -321,7 +301,7 @@ export function ConversationHeader({
                 onClick={() => { if (projectId) command({ kind: "filter-project", projectId }); }}
                 className="cx-press flex h-7 max-w-[180px] items-center gap-1.5 rounded-xl px-1.5 text-cx-sm text-cx-fg-3 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] disabled:hover:bg-transparent"
               >
-                <Icon name="folder" size={13} className="shrink-0 text-cx-fg-4" />
+                <Icon name="folder" size={14} className="shrink-0 text-cx-fg-4" />
                 <span className="truncate">{projectLabel}</span>
               </button>
             </Tooltip>
@@ -378,9 +358,6 @@ export function ConversationHeader({
                   <MenuItem icon={inbox.pinned ? "pinOff" : "pin"} shortcut="mod+shift+p" onSelect={() => command({ kind: inbox.pinned ? "unpin" : "pin" })}>
                     {inbox.pinned ? "取消置顶" : "置顶对话"}
                   </MenuItem>
-                  <MenuItem icon="checkCheck" shortcut="mod+shift+s" onSelect={() => command({ kind: inbox.placement === "settled" ? "unsettle" : "settle" })}>
-                    {inbox.placement === "settled" ? "移回列表" : "归置对话"}
-                  </MenuItem>
                   {inbox.placement === "snoozed" ? (
                     <MenuItem icon="bell" onSelect={() => command({ kind: "wake" })}>立即唤醒</MenuItem>
                   ) : null}
@@ -405,7 +382,7 @@ export function ConversationHeader({
                 </MenuItem>
               ) : null}
               <MenuSub icon="copy" label="复制">
-                <MenuItem icon="link" onSelect={() => copyText(new URL(threadHref ? threadHref(threadId) : `/chat/${encodeURIComponent(threadId)}`, window.location.origin).toString(), "对话链接")}>对话链接</MenuItem>
+                <MenuItem icon="link" onSelect={() => copyText(resolveAppUrl(threadHref ? threadHref(threadId) : `/chat/${encodeURIComponent(threadId)}`).toString(), "对话链接")}>对话链接</MenuItem>
                 <MenuItem icon="hash" onSelect={() => copyText(threadId, "对话 ID")}>对话 ID</MenuItem>
                 <MenuItem icon="quote" onSelect={() => copyText(title, "对话标题")}>对话标题</MenuItem>
                 {rootPath ? <MenuItem icon="folder" onSelect={() => copyText(rootPath, "工作区路径")}>工作区路径</MenuItem> : null}
@@ -473,21 +450,21 @@ export function ConversationHeader({
               data-testid="conversation-fork-source"
               className={cn("ml-1", headerPillClass)}
             >
-              <Icon name="gitFork" size={11} className="shrink-0" />
+              <Icon name="gitFork" size={12} className="shrink-0" />
               <span className="truncate">派生自《{forkSource.title || "原对话"}》</span>
             </ConversationRouteLink>
           </Tooltip>
         ) : null}
 
         {!editing && backgroundCount > 0 ? (
-          <Tooltip content="仍有后台任务在运行，点击查看子代理与后台工作" placement="bottom">
+          <Tooltip content={hasBackgroundCommands ? "查看后台进程" : "查看子代理与后台工作"} placement="bottom">
             <button
               type="button"
               data-testid="header-background-pill"
-              onClick={() => chatPanel.open(threadId, "agents")}
+              onClick={() => chatPanel.open(threadId, hasBackgroundCommands ? "overview" : "agents")}
               className={cn("ml-1", headerPillClass)}
             >
-              <Icon name="layers" size={11} className="shrink-0" />
+              <Icon name="layers" size={12} className="shrink-0" />
               <span className="cx-tabular">后台 {backgroundCount}</span>
             </button>
           </Tooltip>
@@ -504,7 +481,7 @@ export function ConversationHeader({
               onClick={() => chatPanel.open(threadId, "pull-request")}
               className={cn("ml-1", headerPillClass)}
             >
-              <Icon name="gitPullRequest" size={11} className="shrink-0" />
+              <Icon name="gitPullRequest" size={12} className="shrink-0" />
               <span className="cx-tabular">#{prPrimary.number}</span>
               <span>{PR_STATE_LABEL[prPrimary.state] || "等待状态"}</span>
               {prList.length > 1 ? <span className="cx-tabular text-cx-fg-4">+{prList.length - 1}</span> : null}

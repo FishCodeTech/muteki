@@ -40,8 +40,8 @@ export function formatThinkingDuration(ms?: number): string {
 
 function RowStatus({ status }: { status?: ThinkingRow["status"] }) {
   if (status === "running") return <Spinner size={12} className="text-cx-accent" />;
-  if (status === "failed") return <Icon name="x" size={13} className="text-cx-danger" />;
-  return <Icon name="check" size={13} className="text-cx-fg-4" />;
+  if (status === "failed") return <Icon name="x" size={14} className="text-cx-danger" />;
+  return <Icon name="check" size={14} className="text-cx-fg-4" />;
 }
 
 export function Thinking({

@@ -2,7 +2,7 @@
 import { type IconName } from "@muteki/ui";
 
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { randomUuid } from "@/lib/browserCrypto";
 
 import {
@@ -809,7 +809,7 @@ function MonitorsDrillIn({ active }: { active: boolean }) {
               value={monChain}
               onChange={setMonChain}
               ariaLabel="监控类型"
-
+             
               options={[{ value: "asset", label: "资产变化" }, { value: "rule", label: "规则/代码仓" }]}
             />
           </div>
@@ -820,7 +820,7 @@ function MonitorsDrillIn({ active }: { active: boolean }) {
                 ariaLabel="数据源连接器"
                 value={monConnector}
                 onChange={(next) => { setMonConnector(next); setPreflightResult(null); }}
-
+               
                 options={ONLINE_MONITOR_CONNECTORS.map((id) => {
                   const status = connectors.find((c) => c.connector_id === id)?.readiness;
                   return {
@@ -1679,18 +1679,29 @@ interface ProjectMemoryRecord {
   updated_at?: string;
 }
 
+function normalizeDisplayMemoryText(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(/(?<!\\)\\r\\n/g, "\n").replace(/(?<!\\)\\n/g, "\n");
+}
+
 function ProjectMemoryCard({ taskId }: { taskId: string }) {
   const [memory, setMemory] = useState<ProjectMemoryRecord | null>(null);
   const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [prefDraft, setPrefDraft] = useState("");
   const [notesDraft, setNotesDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const memoryInFlightRef = useRef(false);
 
   const loadMemory = useCallback(async () => {
+    if (memoryInFlightRef.current) return;
+    memoryInFlightRef.current = true;
     try {
       const res = await querySrc<ProjectMemoryRecord>(taskId, "src.project.memory.get", {});
       setMemory(res);
     } catch {
+    } finally {
+      memoryInFlightRef.current = false;
     }
   }, [taskId]);
 
@@ -1702,9 +1713,14 @@ function ProjectMemoryCard({ taskId }: { taskId: string }) {
     return () => { window.clearInterval(timer); };
   }, [loadMemory]);
 
+  const prefText = normalizeDisplayMemoryText(memory?.preferences).trim();
+  const notesText = normalizeDisplayMemoryText(memory?.notes).trim();
+  const notesLineCount = notesText ? notesText.split("\n").length : 0;
+  const isLongNotes = notesText.length > 480 || notesLineCount > 10;
+
   const startEdit = () => {
-    setPrefDraft(memory?.preferences ?? "");
-    setNotesDraft(memory?.notes ?? "");
+    setPrefDraft(normalizeDisplayMemoryText(memory?.preferences));
+    setNotesDraft(normalizeDisplayMemoryText(memory?.notes));
     setEditing(true);
   };
 
@@ -1731,7 +1747,7 @@ function ProjectMemoryCard({ taskId }: { taskId: string }) {
     }
   };
 
-  const hasContent = Boolean((memory?.preferences ?? "").trim() || (memory?.notes ?? "").trim());
+  const hasContent = Boolean(prefText || notesText);
 
   return (
     <section className="space-y-2" data-testid="overview-project-memory">
@@ -1764,7 +1780,7 @@ function ProjectMemoryCard({ taskId }: { taskId: string }) {
             <div>
               <Label className="mb-1 block text-cx-xs text-cx-fg-2">笔记（notes · 项目上下文与增量备忘）</Label>
               <TextArea
-                rows={3}
+                rows={6}
                 value={notesDraft}
                 onChange={(e) => setNotesDraft(e.target.value)}
                 placeholder="例如：环境特征、已确认排除项、关键路由记录"
@@ -1779,16 +1795,35 @@ function ProjectMemoryCard({ taskId }: { taskId: string }) {
           </div>
         ) : hasContent ? (
           <div className="space-y-2 text-cx-xs">
-            {(memory?.preferences ?? "").trim() ? (
+            {prefText ? (
               <div>
                 <div className="text-cx-2xs font-medium text-cx-fg-3">偏好（preferences）</div>
-                <p className="mt-0.5 whitespace-pre-wrap text-cx-fg">{memory?.preferences}</p>
+                <p className="mt-0.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-cx-fg">{prefText}</p>
               </div>
             ) : null}
-            {(memory?.notes ?? "").trim() ? (
+            {notesText ? (
               <div>
-                <div className="text-cx-2xs font-medium text-cx-fg-3">笔记（notes）</div>
-                <p className="mt-0.5 whitespace-pre-wrap text-cx-fg-2">{memory?.notes}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-cx-2xs font-medium text-cx-fg-3">
+                    笔记（notes · {notesLineCount} 行 / {notesText.length} 字）
+                  </div>
+                  {isLongNotes ? (
+                    <button
+                      type="button"
+                      className="text-cx-2xs font-medium text-cx-accent hover:underline"
+                      onClick={() => setExpanded((prev) => !prev)}
+                    >
+                      {expanded ? "收起" : "展开全部"}
+                    </button>
+                  ) : null}
+                </div>
+                <p
+                  className={`mt-0.5 overflow-y-auto whitespace-pre-wrap break-words text-cx-fg-2 ${
+                    expanded ? "max-h-[32rem]" : "max-h-56"
+                  }`}
+                >
+                  {notesText}
+                </p>
               </div>
             ) : null}
           </div>

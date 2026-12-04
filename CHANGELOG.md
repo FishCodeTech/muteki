@@ -2,6 +2,38 @@
 
 All notable public release changes are tracked here.
 
+## 0.5.4 - 2026-12-04
+
+### Added
+
+- Migrated the frontend to a prebuilt Vite static SPA served directly by `muteki-server` (`apps/frontend/`, `crates/server/`). Standalone Web archives and container images no longer bundle Node.js or Next.js; start directly with `./bin/muteki-server web`.
+- Split the UI client and headless engine over a single byte-stream channel (`crates/channel/`), enabling pure desktop client mode (`--client` / `--connect`) against remote Muteki engines.
+- Added server-side Android remote client pairing, QUIC keep-alive, and mobile WebView support (`crates/server/`).
+- Refactored the SRC bounty harness to an AI-native coordinator with surgical pentest deep-dives, execution proxy, browser network body capture, shared graph, per-project task isolation, live sidebar MCP controls, and normalized report drafts.
+- Added chat working-state groups with layered expansion, scroll follow, working header, and sidebar quick actions; added segmented context usage zones with a secondary compaction history view, composer mode shortcuts, moving chat threads across projects, radial theme-toggle reveal, custom theme-tinted icon sets (`packages/muteki-ui/`), hollow anime icons, and AgentBot avatars.
+
+### Changed
+
+- Added lossless log and storage compaction across Chat, Runs, and SRC to keep long-running disk and memory footprints bounded.
+- Stabilized cross-agent prompt caching across heterogeneous CLI engines, refined Codex typography, and added shared worktree `sccache` build caching.
+
+### Fixed
+
+- Eliminated multi-layer memory leaks across the desktop channel, streaming turn compaction / VACUUM guards, bounded `AppState` caches, multi-agent drivers, WebKit IOSurface, headless Chrome, WAL retention, and frontend subscriptions.
+- Fixed 17 load and interaction layout shifts (CLS) across the workbench and prevented Worker runtime crashes when the Runner is offline.
+- Added AGY native subagent (`invoke_subagent` / workflow) discovery and display, fixed AGY dual-approval races and host login detection, added Droid background process tracking and display, suppressed no-op Devin ACP compaction notifications, and fixed Pi credential availability and MCP gateway handling.
+- Hardened chat follow-up render paths with explicit workspace error details, stabilized model picker height across endpoint tabs, rendered local Markdown images whose paths contain spaces, and fixed split-pane navigation/streaming, control legacy grant isolation, macOS fullscreen titlebar visibility, live stream continuity when switching chats, temporary tool file previews, focus-aware notification sounds, and Vite viewport height constraints.
+
+### Upgrade
+
+- Existing managed Web installations (`v0.4.7` / `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.5.3`) can run `muteki upgrade v0.5.4` directly.
+- Docker Compose deployments: drain active Workers, then switch `MUTEKI_WEB_IMAGE` and `MUTEKI_WORKER_IMAGE` to `v0.5.4` (`ghcr.io/fishcodetech/muteki-web:v0.5.4` and `ghcr.io/fishcodetech/muteki-worker:v0.5.4`).
+
+### Validation
+
+- Custom lint, TypeScript, ESLint, frontend & Rust property tests, and Rust Clippy passed.
+- Public release workflows validate native macOS arm64 / Linux amd64 / Linux arm64 single-binary Web archives (verified free of legacy Node/Next artifacts), signed macOS desktop zip, multi-architecture Web and Worker container images, and direct `v0.4.7` → `v0.5.4` upgrade/rollback.
+
 ## 0.5.3 - 2026-11-27
 
 ### Changed

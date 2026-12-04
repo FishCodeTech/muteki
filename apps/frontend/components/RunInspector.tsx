@@ -138,13 +138,13 @@ function WorkerRow({
           {display.model && <span className="rv-wk-model">{display.model}</span>}
         </span>
         <span className={`rv-wk-act kind-${activity.kind}`}>
-          <Icon name={activity.icon} size={11} />
+          <Icon name={activity.icon} size={12} />
           <span className={activity.kind === "tool" ? "rv-wk-cmd" : undefined}>{activity.text}</span>
         </span>
       </span>
       <span className="rv-wk-side">
-        {facts > 0 && <span className="rv-wk-facts" data-tooltip={t("rv.insp.facts", { n: facts })}><Icon name="check" size={10} />{facts}</span>}
-        {isWinner && <span className="rv-wk-win" data-tooltip={t("insp.run.winner")}><Icon name="flag" size={13} /></span>}
+        {facts > 0 && <span className="rv-wk-facts" data-tooltip={t("rv.insp.facts", { n: facts })}><Icon name="check" size={12} />{facts}</span>}
+        {isWinner && <span className="rv-wk-win" data-tooltip={t("insp.run.winner")}><Icon name="flag" size={14} /></span>}
         <span className="rv-wk-actions">
           {running && online && onToggleFreezeWorker && <Button iconOnly size="sm" variant="ghost" className="rv-wk-btn"
             aria-label={lane.paused ? "解冻" : "冻结"} data-tooltip={lane.paused ? "解冻" : "冻结"}
@@ -352,14 +352,14 @@ export function RunInspector({
       <span>真实证据：{pentestFactCount} 条 Fact</span>
       {reportGenerating ? (
         <div className="insp-panel-writeup is-generating" role="status" data-report-generating="true">
-          <span className="insp-panel-writeup-icon"><Icon name="loader" size={15} className="cx-spin" /></span>
+          <span className="insp-panel-writeup-icon"><Icon name="loader" size={16} className="cx-spin" /></span>
           <span className="insp-panel-writeup-copy">
             <strong>正在生成测试报告…</strong>
             <small>正在汇总已验证证据与报告内容</small>
           </span>
         </div>
       ) : onOpenReport ? <Button className="insp-panel-writeup" onClick={onOpenReport}>
-        <span className="insp-panel-writeup-icon"><Icon name="rows" size={15} /></span>
+        <span className="insp-panel-writeup-icon"><Icon name="rows" size={16} /></span>
         <span className="insp-panel-writeup-copy"><strong>查看测试报告</strong><small>目标判断、证据与定制内容</small></span>
         <Icon name="chevronRight" size={14} />
       </Button> : null}
@@ -368,7 +368,7 @@ export function RunInspector({
     <>
       {!isPentest && writeupGenerating ? (
         <div className="insp-panel-writeup is-generating" role="status" data-writeup-generating="true">
-          <span className="insp-panel-writeup-icon"><Icon name="loader" size={15} className="cx-spin" /></span>
+          <span className="insp-panel-writeup-icon"><Icon name="loader" size={16} className="cx-spin" /></span>
           <span className="insp-panel-writeup-copy">
             <strong>正在生成 Writeup…</strong>
             <small>{writeupDetail}</small>
@@ -376,7 +376,7 @@ export function RunInspector({
         </div>
       ) : !isPentest && deck.hasWriteup && onOpenWriteup ? (
         <Button className="insp-panel-writeup" onClick={() => onOpenWriteup()}>
-          <span className="insp-panel-writeup-icon"><Icon name="file" size={15} /></span>
+          <span className="insp-panel-writeup-icon"><Icon name="file" size={16} /></span>
           <span className="insp-panel-writeup-copy">
             <strong>查看 Writeup</strong>
             <small>前往 Writeup 工作区查看与编辑</small>
@@ -412,7 +412,7 @@ export function RunInspector({
                     data-tooltip={t("quick.markFalseTitle")} aria-label={t("quick.markFalseTitle")}
                     onClick={() => onMarkFalseFlag(f)}
                   >
-                    <Icon name="xCircle" size={13} />
+                    <Icon name="xCircle" size={14} />
                   </Button>
                 )}
               </div>
@@ -425,7 +425,7 @@ export function RunInspector({
         </Button>
       ) : (
         <div className="rv-pending t-flag-target" data-tooltip={t("insp.run.pendingHint")}>
-          <Icon name="flag" size={13} />
+          <Icon name="flag" size={14} />
           <span>{deck.finished ? t("rv.insp.noFlagFinished") : t("rv.insp.noFlag")}</span>
           {flagFormat && <code className="rv-pending-format">{t("rv.insp.format", { format: flagFormat })}</code>}
         </div>
@@ -567,7 +567,7 @@ export function RunInspector({
               ariaLabel={t("workerDock.addTitle")}
               trigger={(
                 <button type="button" className="rv-spawn-btn" disabled={spawnPending} aria-busy={spawnPending || undefined}>
-                  <Icon name="plus" size={13} />
+                  <Icon name="plus" size={14} />
                   <span>{spawnPending ? t("workerDock.adding") : t("workerDock.add")}</span>
                 </button>
               )}

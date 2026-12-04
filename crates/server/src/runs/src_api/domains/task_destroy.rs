@@ -23,18 +23,36 @@ pub(super) fn cleanup_cas(s: &AppState, id: &str) -> Api<()> {
         return Err(Error::invalid("invalid Task CAS namespace"));
     }
     let Some(root) = s.store.get("system", "state_dir").map_err(db)?.and_then(|value| value.as_str().map(std::path::PathBuf::from)) else { return Ok(()) };
-    let cas = root.join("src-cas");
-    let directory = cas.join(id);
-    for path in [&cas, &directory] {
-        match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {},
-            result => return Err(Error::new(StatusCode::CONFLICT, "src.cas_cleanup_failed",
-                format!("Task CAS cleanup requires an owned directory: {result:?}"))),
+    let mut dirs = vec![
+        (root.join("src-cas"), root.join("src-cas").join(id)),
+        (root.join("src-graphs"), crate::runs::graph::src_task_graph_dir(s, id)),
+        (root.join("src-traffic"), root.join("src-traffic").join(id)),
+        (root.join("src-vault"), root.join("src-vault").join(id)),
+        (root.join("src-proxy-ca"), root.join("src-proxy-ca").join(id)),
+        (root.join("src-browser"), root.join("src-browser").join(super::browser_runtime::token(id))),
+    ];
+    if id != "project" {
+        dirs.push((root.join("_secrets").join("src"), root.join("_secrets").join("src").join(id)));
+    }
+    for (base, directory) in dirs {
+        let mut ready = true;
+        for path in [&base, &directory] {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ready = false;
+                    break;
+                }
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {},
+                result => return Err(Error::new(StatusCode::CONFLICT, "src.cas_cleanup_failed",
+                    format!("Task CAS cleanup requires an owned directory: {result:?}"))),
+            }
+        }
+        if ready {
+            std::fs::remove_dir_all(&directory).map_err(|error| Error::new(StatusCode::INTERNAL_SERVER_ERROR,
+                "src.cas_cleanup_failed", format!("Task records are destroyed but CAS cleanup must be retried: {error}")))?;
         }
     }
-    std::fs::remove_dir_all(&directory).map_err(|error| Error::new(StatusCode::INTERNAL_SERVER_ERROR,
-        "src.cas_cleanup_failed", format!("Task records are destroyed but CAS cleanup must be retried: {error}")))
+    Ok(())
 }
 
 fn completed(s: &AppState, command_id: &str) -> Api<Option<Value>> {
@@ -261,6 +279,53 @@ pub(super) async fn apply(
                             .is_some_and(|value| value[0] == id)
                         {
                             deletes.push((super::super::CHAT_CONFIG_KEYS.to_owned(), key));
+                        }
+                    }
+                    let id_colon = format!("{id}:");
+                    let array_prefix = format!("[{},", serde_json::to_string(id).unwrap_or_default());
+                    let task_secret_prefix = format!("task:{id}:");
+                    let task_memory_id = format!("task:{id}");
+                    let scope = format!("src:{id}");
+                    let scheduler_id = format!("src-monitor-scheduler:{id}");
+                    {
+                        let mut outbox_stmt = transaction.prepare(
+                            "SELECT id,COALESCE(json_extract(value,'$.command_id'),'') FROM documents WHERE collection='src_domain_outbox' AND json_extract(value,'$.aggregate_id')=?1 AND COALESCE(json_extract(value,'$.command_id'),'')!=?2",
+                        )?;
+                        for row in outbox_stmt.query_map(rusqlite::params![id, command_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })? {
+                            let (oid, cid) = row?;
+                            deletes.push(("src_domain_outbox".to_owned(), oid));
+                            if !cid.is_empty() {
+                                deletes.push(("src_domain_outbox_keys".to_owned(), cid));
+                            }
+                        }
+                    }
+                    {
+                        let mut aux_stmt = transaction.prepare(
+                            "SELECT collection,id FROM documents WHERE
+                             (collection='src_task_events' AND (json_extract(value,'$.aggregate_id')=?1 OR instr(id,?2)=1) AND COALESCE(json_extract(value,'$.command_id'),'')!=?3)
+                             OR (collection='src_domain_effect_receipts' AND json_extract(value,'$.aggregate.id')=?1 AND COALESCE(json_extract(value,'$.command_id'),'')!=?3)
+                             OR (collection='src_source_watermarks' AND (json_extract(value,'$.task_id')=?1 OR instr(id,?4)=1))
+                             OR (collection='src_credential_metadata' AND (json_extract(value,'$.task_id')=?1 OR instr(id,?5)=1))
+                             OR (collection='src_project_memory' AND (id=?6 OR json_extract(value,'$.task_id')=?1))
+                             OR (collection IN ('src_monitor_leases','src_resource_leases') AND json_extract(value,'$.values.scope')=?7)
+                             OR (collection='system' AND id=?8)",
+                        )?;
+                        for row in aux_stmt.query_map(
+                            rusqlite::params![
+                                id,
+                                id_colon,
+                                command_id,
+                                array_prefix,
+                                task_secret_prefix,
+                                task_memory_id,
+                                scope,
+                                scheduler_id,
+                            ],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )? {
+                            deletes.push(row?);
                         }
                     }
                     Ok(Some(deletes))

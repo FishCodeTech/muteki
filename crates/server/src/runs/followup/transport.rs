@@ -606,11 +606,11 @@ async fn pi(
         )
         .await?;
     let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut stderr = child.stderr.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let errors = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut text = String::new();
-        stderr.read_to_string(&mut text).await.map(|_| text)
+        stderr.take(1024 * 1024).read_to_string(&mut text).await.map(|_| text)
     });
     let _errors = Bridge(errors.abort_handle());
     let mut observer = usage::Observer::new(&job.id, &job.kind);

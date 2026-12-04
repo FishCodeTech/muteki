@@ -173,7 +173,7 @@ export function CollaborationToolbar({
         aria-label={anomalyCount > 0 ? `${t("collab.anomalies")} · ${t("collab.tabAnomalyCount", { n: anomalyCount })}` : t("collab.anomalies")}
         onClick={onToggleAnomalies}
       >
-        <Icon name="alert" size={13} /><span className="collab-tool-label">{t("collab.anomalies")}</span>
+        <Icon name="alert" size={14} /><span className="collab-tool-label">{t("collab.anomalies")}</span>
         <b className="collab-tool-badge">{anomalyCount}</b>
       </Button>
       <Popover
@@ -182,7 +182,7 @@ export function CollaborationToolbar({
         ariaLabel={t("collab.relations")}
         trigger={
           <button type="button" className={`collab-tool ${relationsFiltered ? "on" : ""}`} aria-label={relationsLabel} title={relationsLabel}>
-            <Icon name="network" size={13} />
+            <Icon name="network" size={14} />
             <span className="collab-tool-label">{t("collab.relations")}</span>
             {relationsFiltered && <b className="collab-tool-badge">{relationKinds.size}/{relationTotal}</b>}
             <span className="collab-tool-caret" aria-hidden="true"><Icon name="chevronDown" size={12} /></span>
@@ -214,7 +214,7 @@ export function CollaborationToolbar({
         ariaLabel={t("collab.viewMenu")}
         trigger={
           <button type="button" className={`collab-tool collab-view-menu ${viewAdjusted ? "on" : ""}`} aria-label={t("collab.viewMenu")} title={t("collab.viewMenu")}>
-            <Icon name="sliders" size={13} />
+            <Icon name="sliders" size={14} />
             <span className="collab-tool-label">{t("collab.viewMenu")}</span>
             <span className="collab-tool-caret" aria-hidden="true"><Icon name="chevronDown" size={12} /></span>
           </button>
@@ -224,67 +224,67 @@ export function CollaborationToolbar({
           <span className="collab-menu-label">{t("collab.scope")}</span>
           {(["current", "all"] as const).map((value) => (
             <Button key={value} className={scope === value ? "on" : ""} aria-pressed={scope === value} onClick={() => onScopeChange(value)}>
-              <Icon name={value === "current" ? "play" : "history"} size={13} />
+              <Icon name={value === "current" ? "play" : "history"} size={14} />
               <span>{t(`collab.scope.${value}`)}</span>
               <Icon name={scope === value ? "check" : "minus"} size={12} />
             </Button>
           ))}
           <span className="collab-menu-label">{t("collab.layout")}</span>
           <Button className={layoutMode === "hierarchy" ? "on" : ""} aria-pressed={layoutMode === "hierarchy"} onClick={() => onLayoutChange("hierarchy")}>
-            <Icon name="layers" size={13} />
+            <Icon name="layers" size={14} />
             <span>{t("collab.layout.hierarchy")}</span>
             <Icon name={layoutMode === "hierarchy" ? "check" : "minus"} size={12} />
           </Button>
           <Button className={layoutMode === "timeline" ? "on" : ""} aria-pressed={layoutMode === "timeline"} onClick={() => onLayoutChange("timeline")}>
-            <Icon name="clock" size={13} />
+            <Icon name="clock" size={14} />
             <span>{t("collab.layout.timeline")}</span>
             <Icon name={layoutMode === "timeline" ? "check" : "minus"} size={12} />
           </Button>
           <span className="collab-menu-label">{t("collab.viewOptions")}</span>
           <Button className={recentOnly ? "on" : ""} aria-pressed={recentOnly} onClick={onToggleRecent}>
-            <Icon name="radio" size={13} />
+            <Icon name="radio" size={14} />
             <span>{t("collab.recentOnly")}</span>
             <Icon name={recentOnly ? "check" : "minus"} size={12} />
           </Button>
           <Button className={flowView ? "on" : ""} aria-pressed={flowView} onClick={onToggleFlow}>
-            <Icon name="grid" size={13} />
+            <Icon name="grid" size={14} />
             <span>{t("collab.flow")}</span>
             <Icon name={flowView ? "check" : "minus"} size={12} />
           </Button>
           <Button className={followNew ? "on" : ""} aria-pressed={followNew} onClick={onToggleFollow}>
-            <Icon name="target" size={13} />
+            <Icon name="target" size={14} />
             <span>{t("collab.followNew")}</span>
             <Icon name={followNew ? "check" : "minus"} size={12} />
           </Button>
           <Button onClick={onFit}>
-            <Icon name="crosshair" size={13} />
+            <Icon name="crosshair" size={14} />
             <span>{t("collab.fit")}</span>
           </Button>
           <span className="collab-menu-label">{t("collab.panels")}</span>
           <Button className={indexOpen ? "on" : ""} aria-pressed={indexOpen} onClick={onToggleIndex}>
-            <Icon name="panelLeft" size={13} />
+            <Icon name="panelLeft" size={14} />
             <span>{indexLabel}</span>
             <Icon name={indexOpen ? "check" : "minus"} size={12} />
           </Button>
           <Button className={detailOpen ? "on" : ""} aria-pressed={detailOpen} onClick={onToggleDetail}>
-            <Icon name="panel" size={13} />
+            <Icon name="panel" size={14} />
             <span>{detailLabel}</span>
             <Icon name={detailOpen ? "check" : "minus"} size={12} />
           </Button>
           <span className="collab-menu-label">{t("collab.export")}</span>
           {runId && (["jsonl", "timeline", "sqlite"] as const).map((format) => (
             <Button key={format} disabled={exporting} onClick={() => void exportGraph(format)}>
-              <Icon name="download" size={13} />
+              <Icon name="download" size={14} />
               <span>{t(`collab.export.graph.${format}`)}</span>
             </Button>
           ))}
           {exportError && <p className="tone-danger" role="alert">{exportError}</p>}
           <Button onClick={onExportJson}>
-            <Icon name="file" size={13} />
+            <Icon name="file" size={14} />
             <span>{t("collab.export.json")}</span>
           </Button>
           <Button onClick={onExportPng}>
-            <Icon name="image" size={13} />
+            <Icon name="image" size={14} />
             <span>{t("collab.export.png")}</span>
           </Button>
         </div>

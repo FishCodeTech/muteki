@@ -5,8 +5,24 @@ struct Preview{host:Retained<AnyObject>,stage:Retained<AnyObject>,web:Retained<A
 thread_local!{static PREVIEWS:RefCell<HashMap<String,Preview>>=RefCell::new(HashMap::new());static TARGET:RefCell<String>=RefCell::new(String::from("main"));}
 pub(super) fn view()->Option<Retained<AnyObject>>{let window=TARGET.with(|target|target.borrow().clone());PREVIEWS.with(|previews|previews.borrow().get(&window).map(|preview|retain(&preview.web)))}
 fn with_target<T>(window:&str,work:impl FnOnce()->T)->T{struct Restore(String);impl Drop for Restore{fn drop(&mut self){TARGET.with(|target|*target.borrow_mut()=self.0.clone());}}let restore=Restore(TARGET.with(|target|std::mem::replace(&mut *target.borrow_mut(),window.into())));let result=work();drop(restore);result}
-pub(crate) fn dispose(window:&str){let previous=PREVIEWS.with(|previews|previews.borrow_mut().remove(window));if let Some(preview)=previous{HOLES.with(|holes|holes.borrow_mut().remove(&key(&preview.host)));unsafe{let _:()=msg_send![&preview.web,stopLoading];let _:()=msg_send![&preview.host,removeFromSuperview];}}}
-pub(crate) fn hide_inactive(window:&str,document:&str,thread:Option<&str>){PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();if let Some(preview)=previews.get_mut(window){if preview.document!=document{drop(previews);dispose(window);return}let hidden=Some(preview.thread.as_str())!=thread;preview.hidden=hidden;unsafe{let _:()=msg_send![&preview.host,setHidden:hidden];}}});}
+pub(crate) fn dispose(window: &str) {
+    let previous = PREVIEWS.with(|previews| previews.borrow_mut().remove(window));
+    if let Some(preview) = previous {
+        HOLES.with(|holes| holes.borrow_mut().remove(&key(&preview.host)));
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let _: () = msg_send![&preview.web, stopLoading];
+            let config: Retained<AnyObject> = msg_send![&preview.web, configuration];
+            let controller: Retained<AnyObject> = msg_send![&config, userContentController];
+            let _: () = msg_send![&controller, removeAllUserScripts];
+            let _: () = msg_send![&preview.web, setUIDelegate: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&preview.web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&preview.web, removeFromSuperview];
+            let _: () = msg_send![&preview.stage, removeFromSuperview];
+            let _: () = msg_send![&preview.host, removeFromSuperview];
+        });
+    }
+}
+pub(crate) fn hide_inactive(window:&str,document:&str,visible_threads:&[String]){PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();if let Some(preview)=previews.get_mut(window){if preview.document!=document{drop(previews);dispose(window);return}let hidden=!visible_threads.iter().any(|thread|thread==&preview.thread);preview.hidden=hidden;unsafe{let _:()=msg_send![&preview.host,setHidden:hidden];}}});}
 pub(crate) fn state(window:&str)->Outcome{PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).ok_or_else(||BridgeError::new("desktop.browser_preview_missing","右侧浏览器当前不可见。"))?;unsafe{let title:Option<Retained<NSString>>=msg_send![&preview.web,title];let loading:bool=msg_send![&preview.web,isLoading];let back:bool=msg_send![&preview.web,canGoBack];let forward:bool=msg_send![&preview.web,canGoForward];let zoom:f64=msg_send![&preview.web,pageZoom];let zoom=if zoom.is_finite()&&zoom>0.{zoom}else{1.};Ok(json!({"id":preview.id,"url":url_text(msg_send![&preview.web,URL]),"title":title.map(|title|title.to_string()).unwrap_or_default(),"loading":loading,"can_go_back":back,"can_go_forward":forward,"canGoBack":back,"canGoForward":forward,"hidden":preview.hidden,"requestedUrl":preview.requested,"width":preview.viewport_width/zoom,"height":preview.viewport_height/zoom,"viewportWidth":preview.viewport_width,"viewportHeight":preview.viewport_height,"visualWidth":preview.visual_width,"visualHeight":preview.visual_height,"pageZoom":zoom,"threadId":preview.thread,"generation":preview.generation,"status":preview.status,"error":preview.error,"message":preview.error.as_deref().unwrap_or("")}))}})}
 pub(super) fn changed(window:&str,web:&AnyObject,status:&str,error:Option<&AnyObject>){
     let owner=PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();let preview=previews.get_mut(window).filter(|preview|same(&preview.web,web))?;preview.status=status.into();if status=="loading"{preview.error=None;}else if status=="error"{preview.error=Some(error.map(script_error).unwrap_or_else(||"网页导航失败或被拒绝。".into()));}Some(preview.document.clone())});
@@ -58,7 +74,7 @@ fn create(window:&str,document:&str,thread:&str,surface:&str,scope:&str,url:&str
     }with_target(window,||load(url))?;Ok(id)
 }
 pub(crate) fn open(window:&str,document:&str,p:&Value,scope:&str)->Outcome{
-    let url=policy::string(p,"url").and_then(policy::web_url).ok_or_else(||BridgeError::new("desktop.preview_url_invalid","预览仅支持 HTTP/HTTPS 地址。"))?.to_string();policy::preview_url(&url,UI_ORIGIN.get().map_or("",String::as_str),crate::backend::backend_port())?;let thread=policy::string(p,"threadId").filter(|value|!value.is_empty()).ok_or_else(||BridgeError::new("desktop.preview_scope_invalid","预览须属于当前聊天。"))?;let surface=policy::string(p,"surfaceId").unwrap_or("");let rect=&p["rect"];
+    let url=policy::string(p,"url").and_then(policy::web_url).ok_or_else(||BridgeError::new("desktop.preview_url_invalid","预览仅支持 HTTP/HTTPS 地址。"))?.to_string();policy::preview_url(&url,UI_ORIGIN.get().map_or("",String::as_str),0)?;let thread=policy::string(p,"threadId").filter(|value|!value.is_empty()).ok_or_else(||BridgeError::new("desktop.preview_scope_invalid","预览须属于当前聊天。"))?;let surface=policy::string(p,"surfaceId").unwrap_or("");let rect=&p["rect"];
     let mut coordinates=[0.;4];for(index,key)in ["x","y","width","height"].iter().enumerate(){coordinates[index]=rect[*key].as_f64().filter(|value|value.is_finite()&&*value>=0.).ok_or_else(||BridgeError::new("desktop.preview_bounds_invalid","预览区域无效。"))?;}if coordinates[2]<=0.||coordinates[3]<=0.{return Err(BridgeError::new("desktop.preview_bounds_invalid","预览区域须大于零。"));}
     let viewport=if p["viewport"].is_null(){NSSize::new(coordinates[2],coordinates[3])}else{
         let vw=p["viewport"]["width"].as_f64().filter(|value|value.is_finite()&&(1.0..=3840.0).contains(value)).ok_or_else(||BridgeError::new("desktop.preview_bounds_invalid","预览区域无效。"))?;
@@ -96,13 +112,28 @@ pub(crate) fn invoke(window:&str,document:&str,method:&str,p:Value,reply:impl Fn
                 "logs"=>{
                     let kind=p["kind"].as_str().unwrap_or("console").to_owned();
                     if !matches!(kind.as_str(),"console"|"network"){return reply(Err(BridgeError::new("desktop.browser_logs_invalid","日志类型无效。")))}
-                    let name=if kind=="network"{"__mutekiNetwork"}else{"__mutekiConsole"};
-                    let script=format!("window.{name} ? {{rows:window.{name}.rows.slice(),dropped:window.{name}.dropped,error:window.{name}.error}} : null");
+                    let include_bodies=kind=="network"&&p["include_bodies"]==true;
+                    let script=if kind=="network"{
+                        if include_bodies{
+                            "window.__mutekiNetwork ? {rows:window.__mutekiNetwork.rows.map(r=>{const d=window.__mutekiNetwork.detail?window.__mutekiNetwork.detail(r.id):null;return d?Object.assign({},r,d):r;}),dropped:window.__mutekiNetwork.dropped,error:window.__mutekiNetwork.error} : null".to_owned()
+                        }else{
+                            "window.__mutekiNetwork ? {rows:window.__mutekiNetwork.rows.slice(),dropped:window.__mutekiNetwork.dropped,error:window.__mutekiNetwork.error} : null".to_owned()
+                        }
+                    }else{
+                        "window.__mutekiConsole ? {rows:window.__mutekiConsole.rows.slice(),dropped:window.__mutekiConsole.dropped,error:window.__mutekiConsole.error} : null".to_owned()
+                    };
                     let offset=p["offset"].as_u64().unwrap_or(0)as usize;let limit=p["limit"].as_u64().unwrap_or(100).clamp(1,1000)as usize;let failed_only=p["failed_only"]==true;
+                    let url_contains=p["url_contains"].as_str().map(|s|s.to_ascii_lowercase()).filter(|s|!s.is_empty());
+                    let want_method=p["method"].as_str().map(|s|s.to_ascii_uppercase()).filter(|s|!s.is_empty());
                     return exec(&script,move|result|reply(result.and_then(|value|{
                         if value.is_null(){return Err(BridgeError::new("desktop.browser_logs_unavailable","日志尚未就绪，请重新打开网页。"))}
                         if !value["error"].is_null(){return Err(BridgeError::new("desktop.browser_logs_capture_limit",value["error"]["message"].as_str().map(str::to_owned).unwrap_or_else(||value["error"].to_string())))}
-                        let rows=value["rows"].as_array().into_iter().flatten().map(|row|if kind=="network"{policy::normalize_network_log(row)}else{policy::normalize_console_log(row)}).filter(|row|kind!="network"||!failed_only||row["ok"]!=true).collect::<Vec<_>>();
+                        let rows=value["rows"].as_array().into_iter().flatten().map(|row|if kind=="network"{policy::normalize_network_log(row)}else{policy::normalize_console_log(row)}).filter(|row|{
+                            if kind!="network"{return true;}
+                            (!failed_only||row["ok"]!=true)
+                                &&url_contains.as_deref().is_none_or(|needle|row["url"].as_str().is_some_and(|u|u.to_ascii_lowercase().contains(needle)))
+                                &&want_method.as_deref().is_none_or(|m|row["method"].as_str().is_some_and(|rm|rm.eq_ignore_ascii_case(m)))
+                        }).collect::<Vec<_>>();
                         let mut page=policy::paginate_logs(&rows,offset,limit);page["kind"]=json!(kind);page["dropped"]=value["dropped"].clone();Ok(page)
                     })))
                 },

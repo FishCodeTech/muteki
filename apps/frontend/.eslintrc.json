@@ -1,6 +1,9 @@
 {
-  "extends": ["next/core-web-vitals", "next/typescript"],
-  "ignorePatterns": ["lib/contracts/openapi.ts", "next-env.d.ts", ".next*/**", "out/**"],
+  "root": true,
+  "parser": "@typescript-eslint/parser",
+  "plugins": ["@typescript-eslint", "react-hooks"],
+  "extends": ["plugin:@typescript-eslint/recommended", "plugin:react-hooks/recommended"],
+  "ignorePatterns": ["lib/contracts/openapi.ts", "dist/**", ".next*/**", "out/**"],
   "rules": {
     "@typescript-eslint/no-explicit-any": "off",
     "@typescript-eslint/no-unused-vars": ["warn", { "ignoreRestSiblings": true }],
@@ -46,7 +49,7 @@
           },
           {
             "name": "lucide-react",
-            "message": "Use <Icon name=... /> from @muteki/ui instead of raw lucide-react."
+            "message": "Use <Icon name=... /> from @muteki/ui — the custom icon set lives in packages/muteki-ui/src/icons/set."
           },
           {
             "name": "shiki",

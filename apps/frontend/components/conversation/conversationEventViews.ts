@@ -212,12 +212,77 @@ export const EMPTY_TURN_RUNTIME: ConversationTurnRuntime = {
   accessMode: "",
 };
 
+export const MAX_TOOL_PROGRESS_CHARS = 32_768;
+const MAX_TOOL_OUTPUT_CHARS = 65_536;
+const TOOL_OUTPUT_ELLIPSIS = "\n… (已省略中间输出) …\n";
+
+function isSortedBySeq(events: readonly ConversationEvent[]): boolean {
+  for (let i = 1; i < events.length; i += 1) {
+    if (events[i].seq < events[i - 1].seq) return false;
+  }
+  return true;
+}
+
+function orderedEvents(
+  events: ConversationEvent[],
+  options?: { sorted?: boolean },
+): readonly ConversationEvent[] {
+  if (options?.sorted || events.length <= 1 || isSortedBySeq(events)) return events;
+  return [...events].sort((left, right) => left.seq - right.seq);
+}
+
+export function truncateToolOutput(
+  text: string,
+  maxChars = MAX_TOOL_PROGRESS_CHARS,
+): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= TOOL_OUTPUT_ELLIPSIS.length + 2) return text.slice(-Math.max(0, maxChars));
+  const headChars = Math.floor((maxChars - TOOL_OUTPUT_ELLIPSIS.length) / 3);
+  const tailChars = maxChars - TOOL_OUTPUT_ELLIPSIS.length - headChars;
+  return `${text.slice(0, headChars)}${TOOL_OUTPUT_ELLIPSIS}${text.slice(-tailChars)}`;
+}
+
+export function appendBoundedToolOutput(
+  previous: string,
+  chunk: string,
+  maxChars = MAX_TOOL_PROGRESS_CHARS,
+): string {
+  if (!chunk) return previous.length <= maxChars ? previous : truncateToolOutput(previous, maxChars);
+  if (previous.length + chunk.length <= maxChars) return `${previous}${chunk}`;
+  if (maxChars <= TOOL_OUTPUT_ELLIPSIS.length + 2) {
+    if (chunk.length >= maxChars) return chunk.slice(-Math.max(0, maxChars));
+    return `${previous.slice(-(maxChars - chunk.length))}${chunk}`;
+  }
+  const headChars = Math.floor((maxChars - TOOL_OUTPUT_ELLIPSIS.length) / 3);
+  const tailChars = maxChars - TOOL_OUTPUT_ELLIPSIS.length - headChars;
+  let head: string;
+  let tailBase: string;
+  if (
+    previous.length >= headChars + TOOL_OUTPUT_ELLIPSIS.length
+    && previous.startsWith(TOOL_OUTPUT_ELLIPSIS, headChars)
+  ) {
+    head = previous.slice(0, headChars);
+    tailBase = previous.slice(headChars + TOOL_OUTPUT_ELLIPSIS.length);
+  } else if (previous.length >= headChars) {
+    head = previous.slice(0, headChars);
+    tailBase = previous;
+  } else {
+    head = `${previous}${chunk.slice(0, headChars - previous.length)}`;
+    tailBase = previous;
+  }
+  const tail = chunk.length >= tailChars
+    ? chunk.slice(-tailChars)
+    : `${tailBase.slice(-(tailChars - chunk.length))}${chunk}`;
+  return `${head}${TOOL_OUTPUT_ELLIPSIS}${tail}`;
+}
+
 export function buildConversationTurnRuntimeMap(
   events: ConversationEvent[] = [],
+  options?: { sorted?: boolean },
 ): Record<string, ConversationTurnRuntime> {
   let current = { ...EMPTY_TURN_RUNTIME };
   const byTurn: Record<string, ConversationTurnRuntime> = {};
-  const ordered = [...events].sort((left, right) => left.seq - right.seq);
+  const ordered = orderedEvents(events, options);
 
   for (const event of ordered) {
     const payload = event.payload || {};
@@ -301,9 +366,10 @@ function reportedTurnDurationMs(
 
 export function buildConversationTurnTimingMap(
   events: ConversationEvent[] = [],
+  options?: { sorted?: boolean },
 ): Record<string, ConversationTurnTiming> {
   const byTurn: Record<string, ConversationTurnTiming> = {};
-  const ordered = [...events].sort((left, right) => left.seq - right.seq);
+  const ordered = orderedEvents(events, options);
 
   for (const event of ordered) {
     const payload = event.payload || {};
@@ -362,9 +428,10 @@ export function buildConversationTurnTimingMap(
 
 export function buildConversationTurnRetryMap(
   events: ConversationEvent[] = [],
+  options?: { sorted?: boolean },
 ): Record<string, string> {
   const byTurn: Record<string, string> = {};
-  for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
+  for (const event of orderedEvents(events, options)) {
     if (event.event_type !== "core.turn.retry_scheduled") continue;
     const payload = event.payload || {};
     const turnId = String(payload.turn_id || "");
@@ -378,9 +445,10 @@ export function buildConversationTurnRetryMap(
 
 export function buildConversationTurnChangesMap(
   events: ConversationEvent[] = [],
+  options?: { sorted?: boolean },
 ): Record<string, { completeness?: string }> {
   const byTurn: Record<string, { completeness?: string }> = {};
-  for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
+  for (const event of orderedEvents(events, options)) {
     if (event.event_type !== "core.turn.changes_updated") continue;
     const payload = event.payload || {};
     const turnId = String(payload.turn_id || "");
@@ -601,7 +669,7 @@ export function settleConversationToolForTurn(
     return {
       ...tool,
       status: "failed",
-      error: tool.error || "回合失败",
+      error: tool.error || "本轮失败",
     };
   }
   if (normalized === "completed") {
@@ -699,8 +767,8 @@ function mergeConversationTool(
       previous?.argsSummary ||
       "",
     outputSummary:
-      suppliedOutput != null ? serializeEventValue(suppliedOutput)
-        : typeof payload.chunk === "string" ? `${previous?.outputSummary || ""}${payload.chunk}`
+      suppliedOutput != null ? truncateToolOutput(serializeEventValue(suppliedOutput), MAX_TOOL_OUTPUT_CHARS)
+        : typeof payload.chunk === "string" ? appendBoundedToolOutput(previous?.outputSummary || "", payload.chunk, MAX_TOOL_PROGRESS_CHARS)
         : previous?.outputSummary || "",
     error: toolOutcomeError(status, payload, previous, failedHint),
     turnId: turnId || previous?.turnId,

@@ -179,8 +179,7 @@ fn pin_artifacts(
         let media_type = reference["media_type"]
             .as_str()
             .unwrap_or("application/octet-stream");
-        let saved = json!({"artifact_id":artifact_id,"version":1,"task_id":target,
-            "size":bytes.len(),"name":name,"media_type":media_type,"data":data,"created_at":now()});
+        let saved = build_cas_artifact_row(s, target, &artifact_id, &bytes, name, media_type, None)?;
         let pinned = json!({"artifact_id":artifact_id,"version":1,"task_id":target,
             "size":bytes.len(),"name":name,"media_type":media_type,
             "source_run_id":reference["source_run_id"],"source_event_seq":reference["source_event_seq"],

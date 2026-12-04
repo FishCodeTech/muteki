@@ -81,17 +81,30 @@ async fn output(program: &str, args: &[&str]) -> Option<std::process::Output> {
     tokio::time::timeout(COMMAND_TIMEOUT, child).await.ok()?.ok()
 }
 
-/// A macOS Keychain generic password, if one exists for `service`.
-async fn keychain(service: &str) -> Option<String> {
+async fn keychain_entry(service: &str, account: Option<&str>) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let out = output("/usr/bin/security", &["find-generic-password", "-s", service, "-w"]).await?;
+    let mut args = vec!["find-generic-password", "-s", service];
+    if let Some(account) = account {
+        args.extend(["-a", account]);
+    }
+    args.push("-w");
+    let out = output("/usr/bin/security", &args).await?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+/// A macOS Keychain generic password, if one exists for `service`.
+async fn keychain(service: &str) -> Option<String> {
+    keychain_entry(service, None).await
+}
+
+async fn keychain_account(service: &str, account: &str) -> Option<String> {
+    keychain_entry(service, Some(account)).await
 }
 
 /// Tokens stored by macOS CLIs must be explicitly projected for Linux Workers.
@@ -209,6 +222,9 @@ async fn agy() -> &'static str {
         && std::fs::metadata(home.join(".gemini/jetski-standalone-oauth-token"))
             .is_ok_and(|m| m.is_file() && m.len() > 0)
     {
+        return PRESENT;
+    }
+    if keychain_account("gemini", "antigravity").await.is_some() {
         return PRESENT;
     }
     if keychain("jetski-standalone-oauth-token").await.is_some() {

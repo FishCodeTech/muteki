@@ -38,11 +38,14 @@ fn settled_traffic_unchanged(path: &Path, stamp: Option<(SystemTime, u64)>) -> b
 
 fn remember_settled_traffic(path: &Path, stamp: Option<(SystemTime, u64)>) {
     if let Some(stamp) = stamp {
-        SETTLED_TRAFFIC
+        let mut cache = SETTLED_TRAFFIC
             .get_or_init(Default::default)
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(path.to_owned(), stamp);
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), stamp);
     }
 }
 
@@ -644,16 +647,22 @@ fn archive_gateway_traffic_root(
                         save_rec(s, id, "http_exchange", &key, value.clone(), Some(0))?;
                         super::traffic_index::index_exchange(s, id, &value, &req_bytes, Some(&resp_bytes))?;
                         super::advance_exchange_source(s, id, &key)?;
+                        for file in [&req_file, &resp_file, &path] {
+                            let _ = std::fs::remove_file(file);
+                        }
                         archived_count += 1;
                     }
                 }
             }
             if let Some(st) = stamp {
-                ARCHIVED
+                let mut archived = ARCHIVED
                     .get_or_init(Default::default)
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(path, st);
+                    .unwrap_or_else(|e| e.into_inner());
+                if archived.len() >= 4096 {
+                    archived.clear();
+                }
+                archived.insert(path, st);
             }
         } else if matches!(meta["capture_state"].as_str(), Some("partial" | "uninspected")) {
             if meta["errors"].as_array().is_some_and(|e| !e.is_empty()) {
@@ -680,11 +689,14 @@ fn archive_gateway_traffic_root(
                 );
             }
             if let Some(st) = stamp {
-                ARCHIVED
+                let mut archived = ARCHIVED
                     .get_or_init(Default::default)
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(path, st);
+                    .unwrap_or_else(|e| e.into_inner());
+                if archived.len() >= 4096 {
+                    archived.clear();
+                }
+                archived.insert(path, st);
             }
         }
     }

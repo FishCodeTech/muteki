@@ -26,7 +26,29 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[path="native_preview.rs"]
 mod window_preview;
-pub(crate) use window_preview::{open as open_window_preview,invoke as invoke_window_preview,dispose as dispose_window_preview,hide_inactive as hide_window_preview,cleared as window_preview_cleared};
+pub(crate) use window_preview::{
+    cleared as window_preview_cleared, invoke as invoke_window_preview, open as open_window_preview,
+};
+
+pub(crate) fn dispose_window_preview(window: &str) {
+    if MainThreadMarker::new().is_some() {
+        window_preview::dispose(window);
+    } else {
+        let window = window.to_owned();
+        on_main(move || window_preview::dispose(&window));
+    }
+}
+
+pub(crate) fn hide_window_preview(window: &str, document: &str, visible_threads: &[String]) {
+    if MainThreadMarker::new().is_some() {
+        window_preview::hide_inactive(window, document, visible_threads);
+    } else {
+        let window = window.to_owned();
+        let document = document.to_owned();
+        let visible_threads = visible_threads.to_vec();
+        on_main(move || window_preview::hide_inactive(&window, &document, &visible_threads));
+    }
+}
 #[path = "native_report_preview.rs"]
 mod report_preview;
 
@@ -70,6 +92,12 @@ pub enum Notice {
     WindowPreview(String,String,Value),
     ReportPreview(String, String, Value),
     WindowEvent(String,String,Value),
+    ChannelStreamEvent {
+        window_id: String,
+        name: String,
+        event: Value,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
     Connection(String),
     FocusChanged,
     PreviewDataCleared {
@@ -134,7 +162,7 @@ pub fn notify(notice: Notice) {
 }
 
 pub fn on_main(f: impl FnOnce() + Send + 'static) {
-    DispatchQueue::main().exec_async(f);
+    DispatchQueue::main().exec_async(move || objc2::rc::autoreleasepool(|_| f()));
 }
 
 fn class(name: &CStr) -> &'static AnyClass {
@@ -193,8 +221,14 @@ define_class!(
 
     impl NotificationDelegate {
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
-        fn will_present(&self, _center: &AnyObject, _notification: &AnyObject, done: &Block<dyn Fn(usize)>) {
-            done.call((24usize,));
+        fn will_present(&self, _center: &AnyObject, notification: &AnyObject, done: &Block<dyn Fn(usize)>) {
+            let has_sound = unsafe {
+                let request: Retained<AnyObject> = msg_send![notification, request];
+                let content: Retained<AnyObject> = msg_send![&request, content];
+                let sound: Option<Retained<AnyObject>> = msg_send![&content, sound];
+                sound.is_some()
+            };
+            done.call((if has_sound { 26usize } else { 24usize },));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -274,13 +308,21 @@ pub fn request_notification_authorization() -> Result<bool, BridgeError> {
     receiver.recv_timeout(Duration::from_secs(120)).map_err(|_| BridgeError::new("desktop.notification_status_timeout", "macOS 通知授权未及时返回。"))?
 }
 
-pub fn schedule_notification(identifier: &str, title: &str, body: &str) -> Result<(), BridgeError> {
+pub fn schedule_notification(identifier: &str, title: &str, body: &str, system_sound: bool) -> Result<(), BridgeError> {
     let center = notification_center()?;
     // SAFETY: A nil trigger schedules an immediate local notification.
     unsafe {
         let content: Retained<AnyObject> = msg_send![class(c"UNMutableNotificationContent"), new];
         let _: () = msg_send![&content, setTitle: &*ns(title)];
         let _: () = msg_send![&content, setBody: &*ns(body)];
+        if system_sound {
+            if let Some(sound_cls) = AnyClass::get(c"UNNotificationSound") {
+                let sound: Option<Retained<AnyObject>> = msg_send![sound_cls, defaultSound];
+                if let Some(sound) = sound {
+                    let _: () = msg_send![&content, setSound: &*sound];
+                }
+            }
+        }
         let request: Retained<AnyObject> = msg_send![class(c"UNNotificationRequest"),
             requestWithIdentifier: &*ns(identifier), content: &*content, trigger: std::ptr::null::<AnyObject>()];
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -578,25 +620,6 @@ pub fn navigate_window_route(window_id: &str, route: &str) -> Result<(), BridgeE
     Ok(())
 }
 
-pub fn notification_route(thread_id: &str, test: bool) -> String {
-    if test {
-        "/settings/notifications".to_owned()
-    } else {
-        let encoded = thread_id
-            .as_bytes()
-            .iter()
-            .map(|byte| {
-                if byte.is_ascii_alphanumeric() || b"-._~".contains(byte) {
-                    (*byte as char).to_string()
-                } else {
-                    format!("%{byte:02X}")
-                }
-            })
-            .collect::<String>();
-        format!("/chat/{encoded}")
-    }
-}
-
 /// A modal alert; the index of the button chosen.
 pub fn alert(warning: bool, message: &str, detail: &str, buttons: &[&str]) -> usize {
     // SAFETY: NSAlert on the main thread; runModal returns
@@ -785,7 +808,7 @@ define_class!(
                 (request, url)
             };
             if !self.ivars().main && reqwest::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-                && policy::preview_url(&url, UI_ORIGIN.get().map_or("", String::as_str), crate::backend::backend_port()).is_err() {
+                && policy::preview_url(&url, UI_ORIGIN.get().map_or("", String::as_str), 0).is_err() {
                 window_preview::changed(&self.ivars().window_id, web, "error", None);
                 return std::ptr::null_mut();
             }
@@ -827,7 +850,7 @@ define_class!(
                 (main_frame, url_text(msg_send![&request, URL]))
             };
             if !self.ivars().main && reqwest::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-                && policy::preview_url(&url, UI_ORIGIN.get().map_or("", String::as_str), crate::backend::backend_port()).is_err() {
+                && policy::preview_url(&url, UI_ORIGIN.get().map_or("", String::as_str), 0).is_err() {
                 window_preview::changed(&self.ivars().window_id, web, "error", None);
                 return decide.call((0,));
             }
@@ -902,17 +925,74 @@ define_class!(
             // SAFETY: NSView's window.
             let window: Option<Retained<AnyObject>> = unsafe { msg_send![web, window] };
             let Some(window) = window else { return };
-            CHILDREN.with(|children| {
+            let removed = CHILDREN.with(|children| {
                 let mut children = children.borrow_mut();
-                if let Some(index) = children.iter().position(|child| same(child, &window)) {
-                    let child = children.remove(index);
-                    // SAFETY: closing a window this delegate opened.
-                    let _: () = unsafe { msg_send![&child, close] };
-                }
+                children
+                    .iter()
+                    .position(|child| same(&child.window, &window))
+                    .map(|index| children.remove(index))
             });
+            if let Some(child) = removed {
+                teardown_child_window(&child.window);
+                // SAFETY: closing a window this delegate opened.
+                let _: () = unsafe { msg_send![&child.window, close] };
+            }
         }
     }
 );
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MutekiChildWindowDelegate"]
+    struct ChildWindowDelegate;
+
+    unsafe impl NSObjectProtocol for ChildWindowDelegate {}
+
+    impl ChildWindowDelegate {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, notification: &AnyObject) {
+            let _keep_alive = retain(self);
+            let window: Option<Retained<AnyObject>> = unsafe { msg_send![notification, object] };
+            if let Some(window) = window {
+                release_child_window(&window);
+            }
+        }
+    }
+);
+
+impl ChildWindowDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn teardown_child_window(window: &AnyObject) {
+    unsafe {
+        let _: () = msg_send![window, setDelegate: std::ptr::null::<AnyObject>()];
+        let content: Option<Retained<AnyObject>> = msg_send![window, contentView];
+        if let Some(web) = content {
+            let _: () = msg_send![&web, stopLoading];
+            let _: () = msg_send![&web, setUIDelegate: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
+        }
+        let _: () = msg_send![window, setContentView: std::ptr::null::<AnyObject>()];
+    }
+}
+
+fn release_child_window(window: &AnyObject) {
+    let removed = CHILDREN.with(|children| {
+        let mut children = children.borrow_mut();
+        children
+            .iter()
+            .position(|entry| same(&entry.window, window))
+            .map(|index| children.remove(index))
+    });
+    if let Some(entry) = removed {
+        teardown_child_window(&entry.window);
+    }
+}
 
 pub struct ScriptMessageIvars {
     window_id: String,
@@ -974,9 +1054,14 @@ struct WorkbenchWindowEntry {
     _handler: Retained<ScriptMessageHandler>,
 }
 
+struct ChildWindowEntry {
+    window: Retained<AnyObject>,
+    _delegate: Retained<ChildWindowDelegate>,
+}
+
 thread_local! {
     static DELEGATE: RefCell<Option<Retained<UiDelegate>>> = const { RefCell::new(None) };
-    static CHILDREN: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    static CHILDREN: RefCell<Vec<ChildWindowEntry>> = const { RefCell::new(Vec::new()) };
     static WORKBENCH_WINDOWS: RefCell<HashMap<String, WorkbenchWindowEntry>> = RefCell::new(HashMap::new());
     static CLOSE_ALLOWED: Cell<bool> = const { Cell::new(false) };
     static CLOSE_PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -984,6 +1069,33 @@ thread_local! {
     static QUIT_OR_CLOSE_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
     static QUIT_CONFIRMATION: RefCell<Option<Value>> = const { RefCell::new(None) };
     static FOCUS_OBSERVERS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    static FULL_SCREEN_TOOLBAR_OBSERVERS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_CUE_SOUND: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+pub fn play_cue_sound_native() {
+    on_main(|| {
+        unsafe {
+            let Some(sound_cls) = AnyClass::get(c"NSSound") else {
+                return;
+            };
+            let sound = ["Glass", "Ping", "Pop"]
+                .into_iter()
+                .find_map(|name| -> Option<Retained<AnyObject>> {
+                    msg_send![sound_cls, soundNamed: &*ns(name)]
+                });
+            let Some(sound) = sound else {
+                return;
+            };
+            ACTIVE_CUE_SOUND.with(|slot| {
+                if let Some(previous) = slot.borrow_mut().take() {
+                    let _: Bool = msg_send![&previous, stop];
+                }
+                let _: Bool = msg_send![&sound, play];
+                *slot.borrow_mut() = Some(sound);
+            });
+        }
+    });
 }
 
 fn workbench_web_view(window_id: &str) -> Option<Retained<AnyObject>> {
@@ -1047,12 +1159,90 @@ pub fn window_action(window_id: &str, action: &str) -> Result<Value, BridgeError
 }
 
 pub fn send_to_window(window_id: &str, script: &str) {
-    let Some(web) = workbench_web_view(window_id) else {
-        return;
-    };
-    let script = ns(script);
+    send_to_window_with_permit(window_id, script, None);
+}
+
+pub fn send_to_window_with_permit(
+    window_id: &str,
+    script: &str,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    objc2::rc::autoreleasepool(|_| {
+        let Some(web) = workbench_web_view(window_id) else {
+            return;
+        };
+        let script = ns(script);
+        unsafe {
+            if let Some(permit) = permit {
+                let slot = Mutex::new(Some(permit));
+                let block = RcBlock::new(move |_result: *mut AnyObject, _error: *mut AnyObject| {
+                    if let Ok(mut guard) = slot.lock() {
+                        let _ = guard.take();
+                    }
+                });
+                let _: () = msg_send![&web, evaluateJavaScript: &*script, completionHandler: &*block];
+            } else {
+                let _: () = msg_send![&web, evaluateJavaScript: &*script, completionHandler: std::ptr::null::<AnyObject>()];
+            }
+        }
+    });
+}
+
+pub fn configure_main_webview(config: &AnyObject) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        crate::scheme::configure_webview(mtm, config, Some("main"));
+    }
+}
+
+pub fn clipboard_write_text(text: &str) -> Result<(), BridgeError> {
     unsafe {
-        let _: () = msg_send![&web, evaluateJavaScript: &*script, completionHandler: std::ptr::null::<AnyObject>()];
+        let pasteboard: Option<Retained<AnyObject>> =
+            msg_send![class(c"NSPasteboard"), generalPasteboard];
+        let pasteboard = pasteboard
+            .ok_or_else(|| BridgeError::new("desktop.clipboard_unavailable", "系统剪贴板不可用。"))?;
+        let _: isize = msg_send![&pasteboard, clearContents];
+        let ok: Bool = msg_send![&pasteboard, setString: &*ns(text), forType: &*ns("public.utf8-plain-text")];
+        if ok.as_bool() {
+            Ok(())
+        } else {
+            Err(BridgeError::new("desktop.clipboard_write_failed", "写入剪贴板失败。"))
+        }
+    }
+}
+
+pub fn clipboard_read_text() -> Result<String, BridgeError> {
+    unsafe {
+        let pasteboard: Option<Retained<AnyObject>> =
+            msg_send![class(c"NSPasteboard"), generalPasteboard];
+        let pasteboard = pasteboard
+            .ok_or_else(|| BridgeError::new("desktop.clipboard_unavailable", "系统剪贴板不可用。"))?;
+        let text: Option<Retained<NSString>> =
+            msg_send![&pasteboard, stringForType: &*ns("public.utf8-plain-text")];
+        Ok(text.map(|s| s.to_string()).unwrap_or_default())
+    }
+}
+
+pub fn clipboard_write_image(bytes: &[u8]) -> Result<(), BridgeError> {
+    if bytes.is_empty() {
+        return Err(BridgeError::new("desktop.clipboard_invalid", "剪贴板图片数据为空。"));
+    }
+    unsafe {
+        let pasteboard: Option<Retained<AnyObject>> =
+            msg_send![class(c"NSPasteboard"), generalPasteboard];
+        let pasteboard = pasteboard
+            .ok_or_else(|| BridgeError::new("desktop.clipboard_unavailable", "系统剪贴板不可用。"))?;
+        let data: Retained<AnyObject> = msg_send![
+            class(c"NSData"),
+            dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
+            length: bytes.len()
+        ];
+        let _: isize = msg_send![&pasteboard, clearContents];
+        let ok: Bool = msg_send![&pasteboard, setData: &*data, forType: &*ns("public.png")];
+        if ok.as_bool() {
+            Ok(())
+        } else {
+            Err(BridgeError::new("desktop.clipboard_write_failed", "写入剪贴板图片失败。"))
+        }
     }
 }
 
@@ -1061,6 +1251,7 @@ pub fn spawn_workbench_window(window_id: &str, url: &str, bridge_script: &str) -
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1280.0, 860.0));
     unsafe {
         let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
+        crate::scheme::configure_webview(mtm, &config, Some(window_id));
         let controller: Retained<AnyObject> = msg_send![&config, userContentController];
         let handler = ScriptMessageHandler::new(mtm, window_id.to_owned());
         let _: () = msg_send![&controller, addScriptMessageHandler: &*handler, name: &*ns("nsh")];
@@ -1134,9 +1325,15 @@ impl UiDelegate {
     /// configuration, as WebKit requires.
     fn child_window(&self, configuration: &AnyObject) -> Retained<AnyObject> {
         CHILDREN.with(|children| {
-            // SAFETY: NSWindow's isVisible.
-            children.borrow_mut().retain(|child| unsafe { msg_send![&**child, isVisible] });
+            children.borrow_mut().retain(|child| {
+                let visible: bool = unsafe { msg_send![&child.window, isVisible] };
+                if !visible {
+                    teardown_child_window(&child.window);
+                }
+                visible
+            });
         });
+        let mtm = MainThreadMarker::new().expect("child_window runs on main thread");
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1000.0, 760.0));
         // SAFETY: WKWebView and NSWindow designated initializers on the main thread.
         unsafe {
@@ -1146,12 +1343,19 @@ impl UiDelegate {
             let _: () = msg_send![&web, setUIDelegate: self];
             let window: Allocated<AnyObject> = msg_send![class(c"NSWindow"), alloc];
             let window: Retained<AnyObject> = msg_send![window, initWithContentRect: frame, styleMask: 15usize, backing: 2usize, defer: false];
+            let close_delegate = ChildWindowDelegate::new(mtm);
             let _: () = msg_send![&window, setReleasedWhenClosed: false];
+            let _: () = msg_send![&window, setDelegate: &*close_delegate];
             let _: () = msg_send![&window, setTitle: &*ns(crate::APP_NAME)];
             let _: () = msg_send![&window, setContentView: &*web];
             let _: () = msg_send![&window, center];
             let _: () = msg_send![&window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
-            CHILDREN.with(|children| children.borrow_mut().push(window));
+            CHILDREN.with(|children| {
+                children.borrow_mut().push(ChildWindowEntry {
+                    window,
+                    _delegate: close_delegate,
+                });
+            });
             web
         }
     }
@@ -1520,9 +1724,26 @@ fn finish_window_close(window: &AnyObject, secondary_id: Option<String>) {
         let _: () = msg_send![window, orderOut: std::ptr::null::<AnyObject>()];
     }
     if let Some(id) = secondary_id {
-        WORKBENCH_WINDOWS.with(|windows| {
-            windows.borrow_mut().remove(&id);
-        });
+        let removed = WORKBENCH_WINDOWS.with(|windows| windows.borrow_mut().remove(&id));
+        if let Some(entry) = removed {
+            unsafe {
+                let _: () = msg_send![&entry.web, stopLoading];
+                let config: Retained<AnyObject> = msg_send![&entry.web, configuration];
+                let controller: Retained<AnyObject> = msg_send![&config, userContentController];
+                let _: () = msg_send![&controller, removeScriptMessageHandlerForName: &*ns("nsh")];
+                let world: Retained<AnyObject> = msg_send![class(c"WKContentWorld"), pageWorld];
+                let _: () = msg_send![
+                    &controller,
+                    removeScriptMessageHandlerForName: &*ns("mutekiBody"),
+                    contentWorld: &*world
+                ];
+                let _: () = msg_send![&controller, removeAllUserScripts];
+                let _: () = msg_send![&entry.web, setUIDelegate: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![&entry.web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![&entry.window, setDelegate: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![&entry.window, setContentView: std::ptr::null::<AnyObject>()];
+            }
+        }
         notify(Notice::WindowClosed(id));
     }
     report_focus_state_on_main();
@@ -1682,6 +1903,45 @@ fn install_focus_observers() {
     });
 }
 
+fn install_full_screen_toolbar_observers() {
+    FULL_SCREEN_TOOLBAR_OBSERVERS.with(|slot| {
+        if !slot.borrow().is_empty() {
+            return;
+        }
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![class(c"NSNotificationCenter"), defaultCenter];
+            for (name, visible) in [
+                ("NSWindowDidEnterFullScreenNotification", Bool::NO),
+                ("NSWindowDidExitFullScreenNotification", Bool::YES),
+            ] {
+                let block = RcBlock::new(move |note: &AnyObject| {
+                    let window: Retained<AnyObject> = msg_send![note, object];
+                    let is_workbench = WORKBENCH_WINDOWS.with(|windows| {
+                        windows.borrow().values().any(|entry| same(&entry.window, &window))
+                    }) || web_view(MAIN_ID)
+                        .and_then(|web| -> Option<Retained<AnyObject>> { msg_send![&web, window] })
+                        .is_some_and(|main| same(&main, &window));
+                    if !is_workbench {
+                        return;
+                    }
+                    let toolbar: Option<Retained<AnyObject>> = msg_send![&window, toolbar];
+                    if let Some(toolbar) = toolbar {
+                        let _: () = msg_send![&toolbar, setVisible: visible];
+                    }
+                });
+                let token: Retained<AnyObject> = msg_send![
+                    &center,
+                    addObserverForName: &*ns(name),
+                    object: std::ptr::null::<AnyObject>(),
+                    queue: std::ptr::null::<AnyObject>(),
+                    usingBlock: &*block
+                ];
+                slot.borrow_mut().push(token);
+            }
+        }
+    });
+}
+
 /// Takes over the main web view's delegates and the close path, once the
 /// web view exists. Main-window navigation stays on `origin`.
 pub fn install(origin: String) {
@@ -1690,6 +1950,7 @@ pub fn install(origin: String) {
     let _ = UI_ORIGIN.set(origin);
     install_close_barrier();
     install_focus_observers();
+    install_full_screen_toolbar_observers();
     report_focus_state_on_main();
     if DELEGATE.with(|delegate| delegate.borrow().is_some()) {
         return;
@@ -1704,7 +1965,7 @@ pub fn install(origin: String) {
 
 /// Loads `url` in the preview, keeping its history.
 pub fn load(url: &str) -> Result<(), BridgeError> {
-    policy::preview_url(url, UI_ORIGIN.get().map_or("", String::as_str), crate::backend::backend_port())?;
+    policy::preview_url(url, UI_ORIGIN.get().map_or("", String::as_str), 0)?;
     let web = preview_view()?;
     // SAFETY: NSURL/NSURLRequest and WKWebView's loadRequest:.
     unsafe {

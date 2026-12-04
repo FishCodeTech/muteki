@@ -56,6 +56,7 @@ pub async fn activate(state:Arc<AppState>)->Result<(),String>{
     }
     if !state.lifecycle.loops_started.swap(true,Ordering::SeqCst) {
         state.computer.spawn_reaper().await;
+        crate::terminal::Terminals::spawn_reaper(state.clone());
         crate::runtime_api::spawn_refresh_loop(state.clone());
         crate::model_settings_api::spawn_catalog_refresh_loop(state.clone());
         crate::chat_metadata::spawn(state.clone());
@@ -67,11 +68,95 @@ pub async fn activate(state:Arc<AppState>)->Result<(),String>{
         crate::runner_remote::controller::spawn_recovery(state.clone());
         crate::runs::progress::spawn(state.clone());
         tokio::spawn(crate::control_tools::watch_loop(state.clone()));
+        spawn_storage_maintenance_loop(state.clone());
     }
     crate::business::activate(state.clone());
     state.lifecycle.ready.store(true,Ordering::SeqCst);
     state.admission.set_draining(false);
     Ok(())
+}
+fn spawn_storage_maintenance_loop(state: Arc<AppState>) {
+    if std::env::var("MUTEKI_STORAGE_COMPACT_DISABLED")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        let mut full_vacuum_failures: u32 = 0;
+        let mut full_vacuum_backoff_until: Option<std::time::Instant> = None;
+        loop {
+            if state.admission.draining() {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
+            }
+            let st = state.clone();
+            let batch = tokio::task::spawn_blocking(move || {
+                st.store.compact_historical_chat_events_batch(20, 500)
+            })
+            .await;
+            match batch {
+                Ok(Ok((turns, turn_changes, compressed))) if turns > 0 || compressed > 0 => {
+                    if turn_changes > 0 || compressed > 0 {
+                        tracing::info!(turns, turn_changes, compressed, "Compacted historical chat events");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Ok(Ok(_)) => {
+                    let vacuum_backoff_ready = full_vacuum_backoff_until
+                        .is_none_or(|until| std::time::Instant::now() >= until);
+                    let st = state.clone();
+                    let reclaim = tokio::task::spawn_blocking(move || {
+                        let allow_vacuum = vacuum_backoff_ready
+                            && st
+                                .store
+                                .active_turn_threads(st.chat.epoch())
+                                .map(|v| v.is_empty())
+                                .unwrap_or(false);
+                        st.store.reclaim_sqlite_space(allow_vacuum)
+                    })
+                    .await;
+                    let apply_backoff = |failures: &mut u32, until: &mut Option<std::time::Instant>| -> u64 {
+                        *failures = failures.saturating_add(1).min(5);
+                        let secs = (3600u64 << (*failures - 1)).min(86_400);
+                        *until = Some(std::time::Instant::now() + std::time::Duration::from_secs(secs));
+                        secs
+                    };
+                    match reclaim {
+                        Ok(Ok(report)) => match report["mode"].as_str() {
+                            Some("full_vacuum") => {
+                                full_vacuum_failures = 0;
+                                full_vacuum_backoff_until = None;
+                                tracing::info!(%report, "Reclaimed SQLite space with full VACUUM");
+                            }
+                            Some("incremental") => {
+                                tracing::info!(%report, "Reclaimed SQLite space incrementally");
+                            }
+                            Some("skipped_low_disk") => {
+                                let backoff_secs = apply_backoff(&mut full_vacuum_failures, &mut full_vacuum_backoff_until);
+                                tracing::warn!(%report, backoff_secs, "Deferred full SQLite VACUUM due to insufficient free disk space");
+                            }
+                            _ => {}
+                        },
+                        Ok(Err(error)) => {
+                            let backoff_secs = apply_backoff(&mut full_vacuum_failures, &mut full_vacuum_backoff_until);
+                            tracing::warn!(%error, backoff_secs, "SQLite space reclamation failed");
+                        }
+                        Err(error) => {
+                            let backoff_secs = apply_backoff(&mut full_vacuum_failures, &mut full_vacuum_backoff_until);
+                            tracing::warn!(%error, backoff_secs, "SQLite space reclamation task failed");
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Historical chat event compaction batch failed");
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(300)).await,
+            }
+        }
+    });
 }
 async fn initialize(state:&Arc<AppState>)->Result<(),String>{
     macro_rules! step {($name:literal,$work:expr)=>{if !state.lifecycle.done($name){
@@ -81,6 +166,7 @@ async fn initialize(state:&Arc<AppState>)->Result<(),String>{
     let root=state.store.get("system","state_dir").map_err(|error|error.to_string())?
         .and_then(|v|v.as_str().map(std::path::PathBuf::from)).ok_or("State directory is missing")?;
     step!("native_processes",crate::runtime_guardian::reap(&root).map(|_|()).and_then(|_|crate::runtime_guardian::configure(&root)).map_err(|error|error.to_string()));
+    step!("browser_headless_cleanup",crate::browser_headless::cleanup_orphaned_profiles(&root));
     step!("credential_materials",crate::account_material::recover(&state.store,&root).map(|_|()).map_err(|error|error.to_string()));
     step!("runner_resources",crate::runner_resources::reconcile_restart(state));
     step!("worktree_removals",crate::workspaces::recover_removals(state).await);

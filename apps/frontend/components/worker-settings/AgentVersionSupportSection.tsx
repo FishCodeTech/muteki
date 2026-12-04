@@ -43,6 +43,20 @@ const MODE_ROWS: { mode: PolicyModeId; label: string }[] = [
   { mode: "src", label: "SRC" },
 ];
 
+const PLACEHOLDER_VERSION_ENGINES: ReadonlyArray<{ engine: string; display_name: string; worker_capable: boolean }> = [
+  { engine: "codex", display_name: "Codex", worker_capable: true },
+  { engine: "claude", display_name: "Claude Code", worker_capable: true },
+  { engine: "cursor", display_name: "Cursor", worker_capable: true },
+  { engine: "grok", display_name: "Grok", worker_capable: true },
+  { engine: "opencode", display_name: "OpenCode", worker_capable: true },
+  { engine: "pi", display_name: "Pi", worker_capable: true },
+  { engine: "kimi", display_name: "Kimi Code", worker_capable: true },
+  { engine: "omp", display_name: "OMP", worker_capable: true },
+  { engine: "devin", display_name: "Devin CLI", worker_capable: true },
+  { engine: "droid", display_name: "Droid", worker_capable: true },
+  { engine: "agy", display_name: "Antigravity (agy)", worker_capable: false },
+];
+
 export function AgentVersionSupportSection({
   focusMode,
   activeBackend,
@@ -110,7 +124,7 @@ export function AgentVersionSupportSection({
 
   const enforced = Boolean(snapshot?.policy.enforce);
   const engines = snapshot?.engines ?? [];
-  const showContainer = engines.some((row) => row.worker_capable);
+  const showContainer = !snapshot || engines.some((row) => row.worker_capable);
   const gridCols = showContainer
     ? "@[560px]:grid-cols-[minmax(0,1.25fr)_minmax(6.5rem,9rem)_minmax(6.5rem,9rem)_minmax(5.5rem,7.5rem)]"
     : "@[560px]:grid-cols-[minmax(0,1.25fr)_minmax(6.5rem,9.5rem)_minmax(6.5rem,9.5rem)]";
@@ -162,7 +176,36 @@ export function AgentVersionSupportSection({
             {showContainer ? <span>容器镜像</span> : null}
           </div>
           <div className="divide-y divide-cx-border-subtle">
-            {engines.map((row) => {
+            {!snapshot ? PLACEHOLDER_VERSION_ENGINES.map((row) => (
+              <div
+                key={row.engine}
+                data-engine-version-row={row.engine}
+                className="px-4 py-2.5"
+              >
+                <div className={cn("grid grid-cols-2 items-center gap-x-4 gap-y-1.5 text-cx-sm tabular-nums @[560px]:gap-3", gridCols)}>
+                  <span className="col-span-2 flex min-w-0 items-center gap-2.5 @[560px]:col-span-1">
+                    <EngineLogo engine={row.engine} size={16} />
+                    <span className="truncate font-medium text-cx-fg">{row.display_name}</span>
+                  </span>
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 text-cx-xs text-cx-fg-3 @[560px]:hidden">最低</span>
+                    <code className="truncate whitespace-nowrap font-cx-mono text-cx-fg-3">—</code>
+                  </span>
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 text-cx-xs text-cx-fg-3 @[560px]:hidden">本机</span>
+                    <StatusDot tone="neutral" />
+                    <code className="truncate font-cx-mono text-cx-fg-3">检测中</code>
+                  </span>
+                  {showContainer ? (
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <span className="shrink-0 text-cx-xs text-cx-fg-3 @[560px]:hidden">容器</span>
+                      {row.worker_capable ? <StatusDot tone="neutral" /> : null}
+                      <code className="truncate font-cx-mono text-cx-fg-3">{row.worker_capable ? "检测中" : "—"}</code>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            )) : engines.map((row) => {
               const local = versionCell(row, row.local);
               const container = versionCell(row, row.container);
               const localBelow = isBelow(row, row.local);
@@ -341,7 +384,7 @@ export function SrcVersionPolicyCard({ workerSettingsHref = "/pentest/workers?re
       >
         <div className="min-w-0 flex-1 leading-5">
           <div className="flex flex-wrap items-center gap-2 font-medium text-cx-fg">
-            <Icon name="shield" size={13} className="shrink-0 text-cx-accent" />
+            <Icon name="shield" size={14} className="shrink-0 text-cx-accent" />
             <span>Agent 最低版本</span>
             <Badge tone={enforced ? "success" : "neutral"}>
               {enforced ? "拦截已开启" : "仅提示"}
@@ -366,7 +409,7 @@ export function SrcVersionPolicyCard({ workerSettingsHref = "/pentest/workers?re
             className="cx-press inline-flex h-6 items-center gap-1 rounded-md border border-cx-border bg-cx-elevated px-2 text-cx-xs font-medium text-cx-fg no-underline hover:border-cx-border-strong"
           >
             出战 Worker 配置
-            <Icon name="arrowUpRight" size={11} />
+            <Icon name="arrowUpRight" size={12} />
           </a>
         </div>
       </div>

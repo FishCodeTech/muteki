@@ -1197,7 +1197,7 @@ function SourceRow({
   const lead = (
     <span className="relative grid size-8 shrink-0 place-items-center" onPointerDownCapture={(e) => { shiftRef.current = e.shiftKey; }}>
       <span className={cn("absolute inset-0 grid place-items-center rounded-lg bg-cx-hover text-cx-fg-3", (selecting || checked) && "hidden", "group-hover/row:hidden")}>
-        <Icon name={KIND_ICON[source.kind]} size={15} />
+        <Icon name={KIND_ICON[source.kind]} size={16} />
       </span>
       <span className={cn("absolute inset-0 place-items-center", (selecting || checked) ? "grid" : "hidden group-hover/row:grid")}>
         <Checkbox
@@ -1884,7 +1884,7 @@ function ConflictRow({ source, conf }: { source: StudioSource; conf: NonNullable
   return (
     <div className="rounded-xl px-2 py-1.5" data-testid={`studio-conflict-${conf.id}`}>
       <button type="button" onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-3 text-left">
-        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-cx-hover text-cx-fg-3"><Icon name="gitCompare" size={15} /></span>
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-cx-hover text-cx-fg-3"><Icon name="gitCompare" size={16} /></span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-cx-sm font-medium text-cx-fg">{conf.fieldLabel}</span>
           <span className="truncate text-cx-xs text-cx-fg-4">

@@ -59,13 +59,13 @@ function StatusGlyph({ status }: { status: PresentableTool["status"] }) {
     case "running":
       return <Spinner size={12} className="text-cx-accent" />;
     case "completed":
-      return <Icon name="check" size={13} className="text-cx-fg-3/55" />;
+      return <Icon name="check" size={14} className="text-cx-fg-3/55" />;
     case "failed":
-      return <Icon name="x" size={13} className="text-cx-danger" />;
+      return <Icon name="x" size={14} className="text-cx-danger" />;
     case "cancelled":
-      return <Icon name="minus" size={13} className="text-cx-fg-3/55" />;
+      return <Icon name="minus" size={14} className="text-cx-fg-3/55" />;
     case "declined":
-      return <Icon name="minus" size={13} className="text-cx-warning" />;
+      return <Icon name="minus" size={14} className="text-cx-warning" />;
     case "pending":
       return <span aria-hidden="true" className="grid size-3 place-items-center"><span className="size-1.5 rounded-full bg-cx-fg-3/45" /></span>;
     default: {
@@ -127,7 +127,7 @@ export function ToolEntry({
       <div className="min-w-0 px-1.5" data-testid="cx-tool-entry" data-status={tool.status} data-tool-kind={kind} data-timeline-node>
         <ToolResult
           kind="terminal"
-          icon={<Icon name={toolKindIcon(kind)} size={15} className={cn(failed ? "text-cx-danger" : "text-cx-fg-3/70")} />}
+          icon={<Icon name={toolKindIcon(kind)} size={16} className={cn(failed ? "text-cx-danger" : "text-cx-fg-3/70")} />}
           title={label}
           tool={summary}
           meta={duration || undefined}

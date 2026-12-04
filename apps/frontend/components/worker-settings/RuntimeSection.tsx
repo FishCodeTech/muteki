@@ -128,14 +128,26 @@ export function RuntimeSection({
   onQuota: (key: keyof WorkerQuotas, value: string) => void;
   onOpenNodes: () => void;
 }) {
-  const versionStatus = imageStatus?.version.status;
+  const versionInfo = imageStatus?.version;
+  const versionStatus = versionInfo?.status ?? "unknown";
+  const daemonOk = Boolean(imageStatus?.daemon?.ok);
+  const pulledOk = Boolean(imageStatus?.pulled?.ok);
+  const runnerOffline = Boolean(
+    imageStatus && (
+      imageStatus.runner?.ok === false
+      || (!daemonOk && !versionInfo)
+    ),
+  );
+  const runnerDetail = imageStatus?.runner?.detail || imageStatus?.daemon?.detail || "";
   const checking = (ok: boolean, okText: string, badText: string): { value: string; tone: Tone } =>
     imageLoading ? { value: "检查中", tone: "neutral" } : ok ? { value: okText, tone: "success" } : { value: badText, tone: "danger" };
-  const daemon = checking(Boolean(imageStatus?.daemon.ok), "可用", "不可用");
-  const pulled = checking(Boolean(imageStatus?.pulled.ok), "已存在", "未找到");
+  const daemon = checking(daemonOk, "可用", runnerOffline ? "Runner 离线" : "不可用");
+  const pulled = checking(pulledOk, "已存在", runnerOffline ? "无法检查" : "未找到");
   const version: { value: string; tone: Tone } = imageLoading
     ? { value: "检查中", tone: "neutral" }
-    : { value: imageStatus?.version.actual || "未标记", tone: versionStatus === "match" ? "success" : versionStatus === "mismatch" ? "danger" : "neutral" };
+    : runnerOffline
+      ? { value: "不可用", tone: "danger" }
+      : { value: versionInfo?.actual || "未标记", tone: versionStatus === "match" ? "success" : versionStatus === "mismatch" ? "danger" : "neutral" };
   const networkDetail = NETWORKS.find((option) => option.value === network)?.detail;
   const remote = nodeId !== "local";
   const selectedNode = nodes?.find((node) => node.id === nodeId);
@@ -155,6 +167,22 @@ export function RuntimeSection({
 
   return (
     <div className="flex flex-col gap-8">
+      {!imageLoading && runnerOffline ? (
+        <Callout
+          tone="danger"
+          icon="alert"
+          role="alert"
+          title="本机 Runner 不可用"
+          action={
+            <Button size="xs" variant="secondary" icon="refresh" loading={imageLoading} disabled={imageLoading || pulling} onClick={onRefreshImage}>
+              重试
+            </Button>
+          }
+        >
+          无法连接本机 Runner 服务，暂时无法读取 Worker 镜像状态或启动容器任务；其他设置仍可继续查看与修改。
+          {runnerDetail ? <span className="mt-1 block break-all font-cx-mono text-cx-2xs text-cx-fg-3">{runnerDetail}</span> : null}
+        </Callout>
+      ) : null}
       {inContainer ? (
         <Callout tone="warning" icon="layers" title="当前只能使用容器 Worker">当前部署无法直接调用宿主机 CLI。</Callout>
       ) : null}
@@ -258,19 +286,37 @@ export function RuntimeSection({
           >
             <div className="flex flex-col gap-3 p-4">
               <code className="block truncate rounded-lg border border-cx-border-subtle bg-cx-code px-3 py-2 font-cx-mono text-cx-xs text-cx-fg-2" title={imageStatus?.image}>
-                {imageStatus?.image || "读取中…"}
+                {imageStatus?.image || (imageLoading ? "读取中…" : "暂无法读取镜像信息")}
               </code>
               <div className="grid gap-2 @[560px]:grid-cols-3">
                 <ImageCheck label="Docker 服务" {...daemon} />
                 <ImageCheck label="本地镜像" {...pulled} />
                 <ImageCheck label="镜像版本" {...version} />
               </div>
-              {versionStatus === "mismatch" && imageStatus?.version.expected ? (
-                <Callout tone="warning" title={`期望版本 ${imageStatus.version.expected}`}>当前镜像版本与期望版本不一致，建议重新拉取镜像。</Callout>
+              {!imageLoading && !runnerOffline && !daemonOk && imageStatus?.daemon?.detail ? (
+                <Callout
+                  tone="warning"
+                  title="Docker 服务暂不可用"
+                  action={<Button size="xs" variant="secondary" icon="refresh" disabled={imageLoading || pulling} onClick={onRefreshImage}>重试</Button>}
+                >
+                  {imageStatus.daemon.detail}
+                </Callout>
               ) : null}
-              {imageStatus?.pulled.ok && !imageLoading ? <ImageCapabilities status={imageStatus} /> : null}
+              {!imageLoading && !imageStatus ? (
+                <Callout
+                  tone="warning"
+                  title="无法读取 Worker 镜像状态"
+                  action={<Button size="xs" variant="secondary" icon="refresh" disabled={imageLoading || pulling} onClick={onRefreshImage}>重试</Button>}
+                >
+                  请确认 Muteki 服务与 Runner 可用后重试。
+                </Callout>
+              ) : null}
+              {versionStatus === "mismatch" && versionInfo?.expected ? (
+                <Callout tone="warning" title={`期望版本 ${versionInfo.expected}`}>当前镜像版本与期望版本不一致，建议重新拉取镜像。</Callout>
+              ) : null}
+              {pulledOk && imageStatus && !imageLoading ? <ImageCapabilities status={imageStatus} /> : null}
               <div>
-                <Button size="sm" variant="primary" icon="download" loading={pulling} disabled={pulling || !imageStatus?.daemon.ok} onClick={onPullImage}>
+                <Button size="sm" variant="primary" icon="download" loading={pulling} disabled={pulling || !daemonOk} onClick={onPullImage}>
                   {pulling ? "拉取中…" : "拉取镜像"}
                 </Button>
               </div>

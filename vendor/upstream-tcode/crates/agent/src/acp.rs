@@ -216,10 +216,11 @@ impl Dialect for Registry {
             Ok(json!({"action":"accept","content":content}))
         }
     }
-    fn notification(&self,_state:&mut State,method:&str,params:Value)->Vec<AgentEvent>{
-        if self.agent.id=="devin" && method=="_cognition.ai/compaction" {
-            let status=params["status"].as_str().unwrap_or("");if matches!(status,"started"|"completed"|"failed"){return vec![AgentEvent::ContextCompacted(crate::Compaction{in_progress:status=="started",status:Some(status.into()),trigger:Some("auto".into()),summary:params["summary"].as_str().map(str::to_owned),..Default::default()})];}
-        }Vec::new()
+    fn notification(&self, state: &mut State, method: &str, params: Value) -> Vec<AgentEvent> {
+        if self.agent.id == "devin" && method == "_cognition.ai/compaction" {
+            return state.devin_compaction(&params);
+        }
+        Vec::new()
     }
 
     async fn steer(

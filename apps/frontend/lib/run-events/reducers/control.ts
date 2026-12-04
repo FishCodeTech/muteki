@@ -227,9 +227,22 @@ export function reduceControl(ev: MutekiEvent, s: DeckState): DeckState | undefi
         pausesBehavior,
         ts: existingReq?.ts ?? ev.ts,
       };
-      s.hitlRequests = existingReq
+      const nextHitl = existingReq
         ? s.hitlRequests.map((r) => r.id === requestId ? row : r)
         : [...s.hitlRequests, row];
+      if (nextHitl.length > 100) {
+        const pendingRows = nextHitl.filter((r) => classifyHitlRequest(r) === "pending");
+        const otherRows = nextHitl.filter((r) => classifyHitlRequest(r) !== "pending");
+        const keepOther = Math.max(0, 100 - pendingRows.length);
+        const keptOthers = keepOther > 0 ? otherRows.slice(-keepOther) : [];
+        const keepIds = new Set([
+          ...pendingRows.map((r) => r.id),
+          ...keptOthers.map((r) => r.id),
+        ]);
+        s.hitlRequests = nextHitl.filter((r) => keepIds.has(r.id));
+      } else {
+        s.hitlRequests = nextHitl;
+      }
       if (pausesBehavior && classifyHitlRequest(row) === "pending" && !s.awaitingOperator) {
         s.awaitingOperator = row.prompt;
       }

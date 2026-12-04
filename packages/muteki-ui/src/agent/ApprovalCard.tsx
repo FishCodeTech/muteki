@@ -556,7 +556,7 @@ export function ApprovalCard({
         {command ? (
           <div className="overflow-hidden rounded-[10px] border border-cx-border bg-cx-hover/60">
             <div className="flex h-8 items-center gap-2 border-b border-cx-border-subtle pl-3 pr-1">
-              <Icon name="terminal" size={13} className="text-cx-fg-3/70" />
+              <Icon name="terminal" size={14} className="text-cx-fg-3/70" />
               <span className="flex-1 text-cx-xs font-medium text-cx-fg-3">完整命令</span>
               <CopyButton text={command} label="复制命令" />
             </div>
@@ -580,7 +580,7 @@ export function ApprovalCard({
                   className="flex items-start gap-2 rounded-[6px] px-2 py-1.5 font-cx-mono text-cx-xs text-cx-fg"
                   data-approval-path={file.path}
                 >
-                  <Icon name="file" size={13} className="mt-[3px] shrink-0 text-cx-fg-4" />
+                  <Icon name="file" size={14} className="mt-[3px] shrink-0 text-cx-fg-4" />
                   <span className="min-w-0 flex-1 break-all">{file.path}</span>
                   {file.status ? (
                     <span className="shrink-0 rounded bg-cx-bg px-1.5 font-cx-sans text-cx-xs leading-5 text-cx-fg-3">

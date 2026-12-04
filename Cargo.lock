@@ -3296,19 +3296,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "muteki-desktop"
-version = "0.5.3"
+name = "muteki-channel"
+version = "0.5.4"
 dependencies = [
- "axum",
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.11",
+ "zstd",
+]
+
+[[package]]
+name = "muteki-desktop"
+version = "0.5.4"
+dependencies = [
  "base64 0.22.1",
  "block2",
+ "bytes",
  "cc",
  "chrono",
  "ctrlc",
  "dispatch2",
  "futures-util",
+ "http",
  "libc",
  "miniz_oxide 0.8.9",
+ "muteki-channel",
+ "muteki-server",
  "nsh-core",
  "nsh-platform-macos",
  "objc2",
@@ -3316,13 +3350,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-tungstenite 0.28.0",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "muteki-server"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "agent 0.1.0",
  "agent 0.1.0 (git+https://github.com/Tryanks/tcode?rev=ee22483c402f5f05350e60ac513d33ee9347df26)",
@@ -3342,11 +3376,13 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hmac",
+ "http-body-util",
  "httparse",
  "image",
  "jsonc-parser",
  "jsonschema",
  "libc",
+ "muteki-channel",
  "parking_lot",
  "proptest",
  "rcgen",

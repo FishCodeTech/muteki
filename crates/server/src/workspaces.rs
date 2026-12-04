@@ -360,6 +360,13 @@ fn effective_project_scope(project: &Value, has_local_ws: bool) -> &'static str 
     }
 }
 
+pub(crate) fn chat_workspace<'a>(workspaces: &'a [Value], project_id: &str) -> Option<&'a Value> {
+    workspaces
+        .iter()
+        .rev()
+        .find(|ws| ws["project_id"] == project_id && ws["kind"] == "local")
+}
+
 pub(crate) async fn list_projects(
     State(s): State<Arc<AppState>>,
     Query(q): Query<ProjectListQuery>,
@@ -373,10 +380,7 @@ pub(crate) async fn list_projects(
     workspaces.sort_by_key(|v| v["created_at"].as_str().unwrap_or("").to_owned());
     let mut rows = Vec::new();
     for mut project in s.store.list(PROJECTS).map_err(db)? {
-        let local_ws = workspaces
-            .iter()
-            .rev()
-            .find(|ws| ws["project_id"] == project["project_id"] && ws["kind"] == "local");
+        let local_ws = chat_workspace(&workspaces, project["project_id"].as_str().unwrap_or(""));
         let scope = effective_project_scope(&project, local_ws.is_some());
         match requested_scope {
             Some("src") => {
@@ -707,11 +711,20 @@ async fn worktree_rows(s: &AppState, root: &std::path::Path) -> Result<Vec<Value
     if !row.is_null() {
         rows.push(row);
     }
+    let workspaces = s.store.list("workspaces").map_err(db)?;
+    let occupancy_rows = s.store.conversation_occupancy_rows().map_err(db)?;
     for row in &mut rows {
         let path = std::path::PathBuf::from(row["path"].as_str().unwrap_or(""));
         let path = path.canonicalize().unwrap_or(path);
         row["path"] = json!(path);
-        crate::workspace_read_api::status_occupancy(s, &path, "", row)?;
+        crate::workspace_read_api::status_occupancy_from_rows(
+            s,
+            &path,
+            "",
+            row,
+            &workspaces,
+            &occupancy_rows,
+        )?;
     }
     Ok(rows)
 }
@@ -1135,10 +1148,16 @@ pub(crate) async fn update_workspace(
     }
     let previous = load(&s, WORKSPACES, &id)?;
     if s.store
-        .list("conversation_threads")
+        .conversation_thread_ids_containing(&id)
         .map_err(db)?
-        .iter()
-        .any(|v| v["thread"]["workspace_id"] == id)
+        .into_iter()
+        .any(|tid| {
+            s.store
+                .conversation_metadata_doc(&tid)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v["thread"]["workspace_id"] == id)
+        })
     {
         return Err(error(
             StatusCode::CONFLICT,
@@ -1416,10 +1435,16 @@ pub(crate) async fn delete_workspace(State(s): State<Arc<AppState>>, Path(id): P
     let _guard = WRITES.lock().await;
     load(&s, WORKSPACES, &id)?;
     if s.store
-        .list("conversation_threads")
+        .conversation_thread_ids_containing(&id)
         .map_err(db)?
-        .iter()
-        .any(|v| v["thread"]["workspace_id"] == id)
+        .into_iter()
+        .any(|tid| {
+            s.store
+                .conversation_metadata_doc(&tid)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v["thread"]["workspace_id"] == id)
+        })
     {
         return Err(error(
             StatusCode::CONFLICT,

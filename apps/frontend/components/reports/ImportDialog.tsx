@@ -347,7 +347,7 @@ export function ImportDialog({ open, mode, runs, reports, folders, defaultFolder
                   trigger={
                     <button type="button" className="flex h-7 min-w-0 items-center gap-1 rounded-lg border border-cx-border px-2 text-cx-xs text-cx-fg-2 hover:bg-cx-hover disabled:opacity-50" disabled={busy}>
                       <span className="truncate">{r.folderId ? pathLabel(folderPath(r.folderId, byId), t("reports.import.root")) : t("reports.import.root")}</span>
-                      <Icon name="chevronDown" size={11} />
+                      <Icon name="chevronDown" size={12} />
                     </button>
                   }
                 />
@@ -357,7 +357,7 @@ export function ImportDialog({ open, mode, runs, reports, folders, defaultFolder
                   </Badge>
                   {r.missingImages.length > 0 && (
                     <span className="cursor-help text-cx-warning" title={r.missingImages.join("\n")}>
-                      <Icon name="image" size={13} />
+                      <Icon name="image" size={14} />
                     </span>
                   )}
                   {r.error && <span className="max-w-[9rem] truncate text-cx-2xs text-cx-danger" title={r.error}>{r.error}</span>}

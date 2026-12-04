@@ -7,7 +7,7 @@ import { conversationStorageScope, subscribeConversationStorageScope } from "@/l
 import { useSyncExternalStore } from "react";
 import { SETTINGS_PAGES, SETTINGS_GROUP_LABELS, settingsGroups, settingsPageFromPath, type SettingsClient } from "./catalog";
 import { localizedSettingsEntries, settingsAnchorFromHash } from "./settingsIndex";
-import { SettingsNav, SettingsPage, revealSettingsAnchor, type SettingsNavLinkProps } from "./primitives";
+import { SettingsNav, revealSettingsAnchor, type SettingsNavLinkProps } from "./primitives";
 import { SettingsCompatibility } from "./SettingsCompatibility";
 import { SettingsPages } from "./SettingsContent";
 import { taskManagementGroups } from "./taskManagementLinks";
@@ -88,12 +88,15 @@ export function SettingsHost({ children, back, ...host }: SettingsHostValue & {
         groups={groups} entries={entries} activeId={active || undefined} link={NavLink} collapsible
         onNavigate={href => host.navigation.router[host.client === "desktop" ? "replace" : "push"](href)}
         labels={{search: en ? "Search settings" : "搜索设置", clear: en ? "Clear search" : "清除搜索", empty: en ? "No matching settings" : "没有匹配的设置", nav: en ? "Settings categories" : "设置分类", items: en ? "Settings" : "设置项"}} />
-      <div ref={scroller} id="settings-main" className="cx-settings-content">
-        <SettingsPage title={meta?.label[en ? 1 : 0] || (en ? "Page not found" : "设置页面不存在")}
-          description={meta?.description[en ? 1 : 0]}>
-          <SettingsCompatibility key={scope} page={shown}>{shown ? <SettingsPages active={shown} /> : children}</SettingsCompatibility>
-        </SettingsPage>
-      </div>
+      <SettingsCompatibility
+        key={scope}
+        page={shown}
+        scrollRef={scroller}
+        title={meta?.label[en ? 1 : 0] || (en ? "Page not found" : "设置页面不存在")}
+        description={meta?.description[en ? 1 : 0]}
+      >
+        {shown ? <SettingsPages active={shown} /> : children}
+      </SettingsCompatibility>
     </div>
   </Context.Provider>;
 }

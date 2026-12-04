@@ -40,10 +40,10 @@ function RemoveButton({ name, onRemove }: { name: string; onRemove: () => void }
       className={cn(
         "cx-press absolute -right-1.5 -top-1.5 z-10 grid size-[18px] place-items-center rounded-full bg-cx-fg text-cx-bg shadow-cx-sm",
         "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100",
-        "[@media(hover:none)]:opacity-100",
+        "[@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:-right-2 [@media(pointer:coarse)]:-top-2 [@media(pointer:coarse)]:size-6",
       )}
     >
-      <Icon name="x" size={10} />
+      <Icon name="x" size={12} />
     </button>
   );
 }
@@ -97,11 +97,10 @@ function ImageThumb({
             className="block size-full cursor-zoom-in overflow-hidden rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-cx-focus disabled:cursor-default"
           >
             {src ? (
-              // eslint-disable-next-line @next/next/no-img-element
               <img src={src} alt={attachment.name} draggable={false} className="size-full object-cover" />
             ) : (
               <div className="grid size-full place-items-center text-cx-fg-4">
-                <Icon name="image" size={18} />
+                <Icon name="image" size={16} />
               </div>
             )}
           </button>
@@ -182,7 +181,7 @@ function FileCard({
         {uploading ? (
           <ProgressRing value={uploadProgress(attachment)} size={18} label="正在上传" />
         ) : (
-          <Icon name={failed ? "alert" : "file"} size={17} />
+          <Icon name={failed ? "alert" : "file"} size={16} />
         )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
@@ -239,7 +238,7 @@ export function CapabilityRefPill({
       title={title}
       data-ref-status={tone}
       className={cn(
-        "cx-ref-pill group inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full pl-2 text-cx-sm font-medium",
+        "cx-ref-pill group inline-flex h-7 max-w-[min(240px,100%)] items-center gap-1.5 rounded-full pl-2 text-cx-sm font-medium",
         onRemove ? "pr-1" : "pr-2.5",
         tone === "ok" && "bg-cx-accent-soft text-cx-accent",
         tone === "stale" && "bg-cx-warning-soft text-cx-warning",
@@ -256,7 +255,7 @@ export function CapabilityRefPill({
           onClick={onRemove}
           className="grid size-5 shrink-0 place-items-center rounded-full opacity-60 transition-opacity hover:bg-[color-mix(in_srgb,currentColor_14%,transparent)] hover:opacity-100"
         >
-          <Icon name="x" size={10} />
+          <Icon name="x" size={12} />
         </button>
       ) : null}
     </span>
@@ -354,7 +353,7 @@ function AnnotationsPill({
           type="button"
           data-testid="composer-annotations-pill"
           title="查看或编辑注释"
-          className="cx-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-full bg-cx-accent-soft px-2.5 text-cx-sm font-medium text-cx-accent hover:brightness-95"
+          className="cx-press inline-flex h-7 max-w-[min(220px,100%)] items-center gap-1.5 rounded-full bg-cx-accent-soft px-2.5 text-cx-sm font-medium text-cx-accent hover:brightness-95"
         >
           <Icon name="quote" size={12} className="shrink-0" />
           <span className="truncate">{count} 条注释</span>
@@ -466,7 +465,7 @@ export function AttachmentTray({
               type="button"
               onClick={contextPill.onClick}
               title={contextPill.tooltip}
-              className="cx-press inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-full bg-cx-hover px-2.5 text-cx-sm font-medium text-cx-fg-2 hover:bg-cx-active hover:text-cx-fg"
+              className="cx-press inline-flex h-7 max-w-[min(220px,100%)] items-center gap-1.5 rounded-full bg-cx-hover px-2.5 text-cx-sm font-medium text-cx-fg-2 hover:bg-cx-active hover:text-cx-fg"
             >
               <span className="size-1.5 shrink-0 rounded-full bg-cx-accent" />
               <span className="truncate">{contextPill.label}</span>

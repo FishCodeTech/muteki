@@ -1,13 +1,30 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ConversationStreamTimeline } from "@/components/conversation/ConversationStreamBindings";
 import { ConversationDetailsDrawer, type DrawerDetailPayload } from "@/components/conversation/ConversationDetailsDrawer";
 import { useConversation, sendConversationCommand } from "@/lib/useConversation";
 import { classifyCommandReceipt } from "@/lib/commandReceiptState";
 
-export function CtfPiChat({ threadId }: { threadId: string }) {
+export function CtfPiChat({ threadId, onStreamScroll }: { threadId: string; onStreamScroll?: (stream: HTMLElement | null) => void }) {
   const conversation = useConversation(threadId);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const hasView = Boolean(conversation.view);
+  useEffect(() => {
+    const stream = rootRef.current?.querySelector<HTMLElement>(".cx-chat-stream");
+    if (!stream || !onStreamScroll || typeof ResizeObserver === "undefined") return;
+    const sync = () => onStreamScroll(stream);
+    sync();
+    stream.addEventListener("scroll", sync, { passive: true });
+    const observer = new ResizeObserver(sync);
+    observer.observe(stream);
+    if (stream.firstElementChild) observer.observe(stream.firstElementChild);
+    return () => {
+      stream.removeEventListener("scroll", sync);
+      observer.disconnect();
+      onStreamScroll(null);
+    };
+  }, [hasView, onStreamScroll]);
   const [detail, setDetail] = useState<DrawerDetailPayload | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -22,9 +39,9 @@ export function CtfPiChat({ threadId }: { threadId: string }) {
     finally { setBusy(false); }
   };
   if (!conversation.view) return <p role="status">{conversation.error || "正在读取 Pi 会话…"}</p>;
-  return <div className="flex flex-col" aria-label="Pi 会话记录">
+  return <div ref={rootRef} className="flex min-h-[min(200px,60vh)] flex-1 flex-col" aria-label="Pi 会话记录">
     <ConversationStreamTimeline stream={conversation.stream} streamThreadId={threadId} threadId={threadId}
-      className="min-h-[min(200px,60vh)] max-h-[60vh] [&_.cx-chat-viewport]:flex [&_.cx-chat-viewport]:flex-auto [&_.cx-chat-viewport]:flex-col [&_.cx-chat-stream]:relative [&_.cx-chat-stream]:flex-auto [&_.cx-timeline]:pb-3"
+      className="[&_.cx-timeline]:pb-0"
       view={conversation.view} running={Boolean(conversation.view.state.running_turn_id)}
       connected={conversation.connected} streamStatus={conversation.streamStatus} busy={busy}
       contentError={conversation.error} contentLoading={conversation.loading}

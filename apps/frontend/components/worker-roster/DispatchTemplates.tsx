@@ -238,7 +238,7 @@ export function DispatchTemplates({
                     </div>
                     {issue ? (
                       <p className="flex items-center gap-1.5 px-1 text-cx-xs text-cx-warning">
-                        <Icon name="circleAlert" size={13} className="shrink-0" />{issue.text}
+                        <Icon name="circleAlert" size={14} className="shrink-0" />{issue.text}
                       </p>
                     ) : null}
                   </div>

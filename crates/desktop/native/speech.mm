@@ -90,27 +90,33 @@ static MutekiSpeechSession *activeSession;
     __weak MutekiSpeechSession *weakSelf = self;
     self.task = [self.recognizer recognitionTaskWithRequest:self.request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
       dispatch_async(dispatch_get_main_queue(), ^{
-        MutekiSpeechSession *owner = weakSelf;
-        if (!owner || owner.finished) return;
-        if (error) { [owner fail:@"desktop.speech.recognition_failed" message:error.localizedDescription error:error]; return; }
-        if (!result) return;
-        NSString *transcript = result.bestTranscription.formattedString ?: @"";
-        if (result.isFinal) {
-          if ([transcript stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length == 0) {
-            if (owner.lastPartial.length) {
-              [owner finish:@{@"type": @"result", @"text": owner.lastPartial, @"locale": owner.recognizer.locale.localeIdentifier, @"onDevice": @YES, @"isFinal": @NO}];
-            } else {
-              [owner fail:@"desktop.speech.no_speech" message:@"未收到语音内容，请重试。" error:nil];
-            }
-          } else [owner finish:@{@"type": @"result", @"text": transcript, @"locale": owner.recognizer.locale.localeIdentifier, @"onDevice": @YES}];
-        } else {
-          if ([transcript stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) owner.lastPartial = transcript;
-          [owner emit:@{@"type": @"partial", @"text": transcript}];
+        @autoreleasepool {
+          MutekiSpeechSession *owner = weakSelf;
+          if (!owner || owner.finished) return;
+          if (error) { [owner fail:@"desktop.speech.recognition_failed" message:error.localizedDescription error:error]; return; }
+          if (!result) return;
+          NSString *transcript = result.bestTranscription.formattedString ?: @"";
+          if (result.isFinal) {
+            if ([transcript stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length == 0) {
+              if (owner.lastPartial.length) {
+                [owner finish:@{@"type": @"result", @"text": owner.lastPartial, @"locale": owner.recognizer.locale.localeIdentifier, @"onDevice": @YES, @"isFinal": @NO}];
+              } else {
+                [owner fail:@"desktop.speech.no_speech" message:@"未收到语音内容，请重试。" error:nil];
+              }
+            } else [owner finish:@{@"type": @"result", @"text": transcript, @"locale": owner.recognizer.locale.localeIdentifier, @"onDevice": @YES}];
+          } else {
+            if ([transcript stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) owner.lastPartial = transcript;
+            [owner emit:@{@"type": @"partial", @"text": transcript}];
+          }
         }
       });
     }];
     SFSpeechAudioBufferRecognitionRequest *request = self.request;
-    [input installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *) { [request appendAudioPCMBuffer:buffer]; }];
+    [input installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *) {
+      @autoreleasepool {
+        [request appendAudioPCMBuffer:buffer];
+      }
+    }];
     self.tapped = YES;
     [self.engine prepare];
     NSError *error = nil;
@@ -126,12 +132,14 @@ static MutekiSpeechSession *activeSession;
   __weak MutekiSpeechSession *weakSelf = self;
   [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      MutekiSpeechSession *owner = weakSelf;
-      if (!owner || owner.finished) return;
-      if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-        [owner fail:status == SFSpeechRecognizerAuthorizationStatusRestricted ? @"desktop.speech.recognition_restricted" : @"desktop.speech.recognition_denied" message:@"macOS 语音识别权限未获允许，请在系统隐私设置中允许 Muteki 使用语音识别。" error:nil]; return;
+      @autoreleasepool {
+        MutekiSpeechSession *owner = weakSelf;
+        if (!owner || owner.finished) return;
+        if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+          [owner fail:status == SFSpeechRecognizerAuthorizationStatusRestricted ? @"desktop.speech.recognition_restricted" : @"desktop.speech.recognition_denied" message:@"macOS 语音识别权限未获允许，请在系统隐私设置中允许 Muteki 使用语音识别。" error:nil]; return;
+        }
+        [owner recognize:locale];
       }
-      [owner recognize:locale];
     });
   }];
 }
@@ -140,22 +148,66 @@ static MutekiSpeechSession *activeSession;
   __weak MutekiSpeechSession *weakSelf = self;
   [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      MutekiSpeechSession *owner = weakSelf;
-      if (!owner || owner.finished) return;
-      if (!granted) { [owner fail:@"desktop.speech.microphone_denied" message:@"麦克风权限未获允许，请在系统隐私设置中允许 Muteki 使用麦克风。" error:nil]; return; }
-      [owner authorizeSpeech:locale];
+      @autoreleasepool {
+        MutekiSpeechSession *owner = weakSelf;
+        if (!owner || owner.finished) return;
+        if (!granted) { [owner fail:@"desktop.speech.microphone_denied" message:@"麦克风权限未获允许，请在系统隐私设置中允许 Muteki 使用麦克风。" error:nil]; return; }
+        [owner authorizeSpeech:locale];
+      }
     });
   }];
 }
 @end
 
+static void muteki_run_on_main_sync(dispatch_block_t block) {
+  if ([NSThread isMainThread]) {
+    @autoreleasepool {
+      block();
+    }
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+        block();
+      }
+    });
+  }
+}
 
 extern "C" int muteki_speech_start(const char *locale, MutekiSpeechCallback callback) {
-  if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] length] || ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"] length]) return 1;
-  if (activeSession) return 2;
-  NSString *language = [NSString stringWithUTF8String:locale]; if (!language.length || !callback) return 3;
-  MutekiSpeechSession *owner = [[MutekiSpeechSession alloc] init]; owner.callback = callback; activeSession = owner;
-  dispatch_async(dispatch_get_main_queue(), ^{ if (!owner.finished) [owner begin:language]; }); return 0;
+  @autoreleasepool {
+    if (!locale || !callback) return 3;
+    if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] length] || ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"] length]) return 1;
+    NSString *language = [NSString stringWithUTF8String:locale];
+    if (!language.length) return 3;
+    __block int status = 0;
+    muteki_run_on_main_sync(^{
+      if (activeSession) {
+        status = 2;
+        return;
+      }
+      MutekiSpeechSession *owner = [[MutekiSpeechSession alloc] init];
+      owner.callback = callback;
+      activeSession = owner;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+          if (!owner.finished) [owner begin:language];
+        }
+      });
+    });
+    return status;
+  }
 }
-extern "C" void muteki_speech_finish() { [activeSession endAudio]; }
-extern "C" void muteki_speech_cancel() { [activeSession finish:@{@"type": @"cancelled"}]; }
+extern "C" void muteki_speech_finish() {
+  @autoreleasepool {
+    muteki_run_on_main_sync(^{
+      [activeSession endAudio];
+    });
+  }
+}
+extern "C" void muteki_speech_cancel() {
+  @autoreleasepool {
+    muteki_run_on_main_sync(^{
+      [activeSession finish:@{@"type": @"cancelled"}];
+    });
+  }
+}

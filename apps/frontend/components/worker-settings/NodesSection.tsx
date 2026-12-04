@@ -40,15 +40,23 @@ function Mono({ children, title }: { children: string; title?: string }) {
   return <code className="min-w-0 truncate rounded bg-cx-hover px-1.5 py-px font-cx-mono text-cx-xs text-cx-fg-2" title={title ?? children}>{children}</code>;
 }
 
+const EMPTY_LISTENER_CONFIG: RunnerListenerConfig = {
+  enabled: false,
+  listen: "",
+  public_url: "",
+};
+
 function ListenerSection({ listener, onChange }: { listener: RunnerListener | null; onChange: (next: RunnerListener) => void }) {
   const [draft, setDraft] = useState<RunnerListenerConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => { if (listener && !draft) setDraft(listener.config); }, [draft, listener]);
-  if (!listener || !draft) return <SettingsSection title="远程接入"><SettingsEmpty>正在读取远程接入状态…</SettingsEmpty></SettingsSection>;
-  const { status } = listener;
-  const cli = status.managed_by_cli;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(listener.config);
+  const loading = !listener;
+  const activeDraft = draft ?? listener?.config ?? EMPTY_LISTENER_CONFIG;
+  const status = listener?.status;
+  const cli = status?.managed_by_cli;
+  const dirty = Boolean(listener && draft) && JSON.stringify(activeDraft) !== JSON.stringify(listener?.config);
+  const controlsDisabled = loading || saving || Boolean(cli);
 
   const apply = async (next: RunnerListenerConfig) => {
     setSaving(true); setError("");
@@ -79,26 +87,26 @@ function ListenerSection({ listener, onChange }: { listener: RunnerListener | nu
     <SettingsSection
       title="远程接入"
       description="开启后，Web 服务在单独的 HTTPS 端口接受远程 Runner 连接。证书由本机自动生成的私有 CA 签发，保存后立即生效。"
-      actions={<Badge tone={status.running ? "success" : status.error ? "danger" : "neutral"} dot>{status.running ? "监听中" : status.error ? "启动失败" : "未开启"}</Badge>}
+      actions={<Badge className="min-w-[68px] justify-center" tone={status?.running ? "success" : status?.error ? "danger" : "neutral"} dot>{loading ? "读取中…" : status?.running ? "监听中" : status?.error ? "启动失败" : "未开启"}</Badge>}
     >
       {cli ? <div className="px-5 pt-4"><Callout tone="neutral" title={`由启动参数管理（${cli}）`}>本进程使用 --runner-tls-listen 启动，远程接入端口不能在这里修改。</Callout></div> : null}
       <SettingsRow
         title="开启远程接入"
         description="关闭会立即断开所有远程节点；它们正在运行的 Worker 会按节点失联处理。"
-        control={<Switch ariaLabel="开启远程接入" checked={draft.enabled} disabled={saving || Boolean(cli)} onCheckedChange={(enabled) => setDraft({ ...draft, enabled })} />}
+        control={<Switch ariaLabel="开启远程接入" checked={activeDraft.enabled} disabled={controlsDisabled} onCheckedChange={(enabled) => setDraft({ ...activeDraft, enabled })} />}
       />
       <SettingsRow
         title="监听地址"
         description="Web 服务所在机器上的 IP:端口。0.0.0.0 表示所有网卡；仅本机测试可用 127.0.0.1。"
-        control={<Input className="w-56 font-cx-mono" size="sm" aria-label="监听地址" value={draft.listen} disabled={saving || Boolean(cli)} placeholder="0.0.0.0:8443" onChange={(event) => setDraft({ ...draft, listen: event.target.value })} />}
+        control={<Input className="w-56 font-cx-mono" size="sm" aria-label="监听地址" value={activeDraft.listen} disabled={controlsDisabled} placeholder="0.0.0.0:8443" onChange={(event) => setDraft({ ...activeDraft, listen: event.target.value })} />}
       />
       <SettingsRow
         title="对外地址"
         description="远程节点访问这台服务的 HTTPS 地址，证书会签发给其中的主机名或 IP。经过端口映射或反向代理时填写映射后的地址。"
-        control={<Input className="w-72 font-cx-mono" size="sm" aria-label="对外地址" value={draft.public_url} disabled={saving || Boolean(cli)} placeholder="https://192.168.1.10:8443" onChange={(event) => setDraft({ ...draft, public_url: event.target.value })} />}
+        control={<Input className="w-72 font-cx-mono" size="sm" aria-label="对外地址" value={activeDraft.public_url} disabled={controlsDisabled} placeholder="https://192.168.1.10:8443" onChange={(event) => setDraft({ ...activeDraft, public_url: event.target.value })} />}
       />
-      {error || status.error ? <div className="px-5 py-3"><Callout tone="danger" role="alert">{error || status.error}</Callout></div> : null}
-      {status.running ? (
+      {error || status?.error ? <div className="px-5 py-3"><Callout tone="danger" role="alert">{error || status?.error}</Callout></div> : null}
+      {status?.running ? (
         <SettingsRow
           title="证书"
           stacked
@@ -114,10 +122,10 @@ function ListenerSection({ listener, onChange }: { listener: RunnerListener | nu
       ) : null}
       <SettingsRow
         title="应用"
-        description={dirty ? "有未应用的修改。" : "当前设置已生效。"}
+        description={loading ? "正在读取远程接入状态…" : dirty ? "有未应用的修改。" : "当前设置已生效。"}
         control={<div className="flex gap-2">
-          {dirty ? <Button size="sm" variant="ghost" disabled={saving} onClick={() => { setDraft(listener.config); setError(""); }}>还原</Button> : null}
-          <Button size="sm" variant="primary" loading={saving} disabled={!dirty || saving || Boolean(cli)} onClick={() => void apply(draft)}>保存并应用</Button>
+          {dirty && listener ? <Button size="sm" variant="ghost" disabled={saving} onClick={() => { setDraft(listener.config); setError(""); }}>还原</Button> : null}
+          <Button size="sm" variant="primary" loading={saving} disabled={!dirty || controlsDisabled} onClick={() => void apply(activeDraft)}>保存并应用</Button>
         </div>}
       />
     </SettingsSection>
@@ -352,3 +360,4 @@ export function NodesSection({ selectedNodeId, onNodesChanged }: { selectedNodeI
     </div>
   );
 }
+

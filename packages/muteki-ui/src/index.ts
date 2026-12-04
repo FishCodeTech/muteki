@@ -22,7 +22,7 @@ export { toast, dismissToast, Toaster, type ToastTone, type ToastInput, type Toa
 export { OverlayVisibilityContext, RetainedOverlayScope, Portal, useOverlayContainer } from "./primitives/Portal";
 export * from "./primitives/motion";
 
-export { Icon, type IconName } from "./icons/Icon";
+export { Icon, snapIconSize, type IconName, type IconSize } from "./icons/Icon";
 export { cn } from "./utils/cn";
 export { copyToClipboard, writeClipboard } from "./utils/clipboard";
 export { setPaneResizing } from "./utils/paneResize";

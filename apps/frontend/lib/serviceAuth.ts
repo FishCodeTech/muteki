@@ -2,10 +2,11 @@
 
 import { setConversationStorageScope } from "./conversationStorageScope";
 import { desktopChatBridge } from "./desktopChatBridge";
+import { appOrigin, isSameAppOrigin } from "./appOrigin";
 
 const WEB_API = process.env.NEXT_PUBLIC_MUTEKI_API || "";
 export let API = WEB_API;
-let serviceOrigin = API || (typeof window !== "undefined" ? window.location.origin : "");
+let serviceOrigin = API || (typeof window !== "undefined" ? appOrigin() : "");
 let generation = 0;
 let scope = "";
 let persistenceWarning = "";
@@ -38,7 +39,7 @@ export function currentServiceOrigin(): string { return serviceOrigin; }
 export function isNativeAuth(): boolean { return Boolean(desktopChatBridge()); }
 export function apiRequestUrl(path: string): string {
   if (typeof window !== "undefined" && !isNativeAuth() && API
-      && new URL(API, window.location.origin).origin !== window.location.origin) {
+      && !isSameAppOrigin(API)) {
     return path;
   }
   return `${API}${path}`;

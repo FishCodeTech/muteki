@@ -20,10 +20,12 @@ function imageName(src: string): string {
   }
 }
 
-export function ChatImage({ src, alt, threadId, className }: {
+export function ChatImage({ src, alt, threadId, width, height, className }: {
   src: string;
   alt: string;
   threadId?: string;
+  width?: number | string;
+  height?: number | string;
   className?: string;
 }) {
   const [retry, setRetry] = useState(0);
@@ -76,7 +78,7 @@ export function ChatImage({ src, alt, threadId, className }: {
     </span>;
   }
   if (result.url) {
-    return <ExpandableImage src={result.url} alt={alt} name={name} className={className} onError={() => {
+    return <ExpandableImage src={result.url} alt={alt} name={name} width={width} height={height} fixedFrame={!width || !height} className={className} onError={() => {
       const url = objectUrlRef.current;
       if (url) URL.revokeObjectURL(url);
       objectUrlRef.current = null;
@@ -91,5 +93,5 @@ export function ChatImage({ src, alt, threadId, className }: {
       </span>
     );
   }
-  return <span className="cx-md-img-loading" role="status">正在加载图片 {name}…</span>;
+  return <span className="cx-md-img-frame cx-md-img-loading-frame" role="status"><span className="cx-md-img-loading">正在加载图片 {name}…</span></span>;
 }

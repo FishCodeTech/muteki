@@ -141,6 +141,12 @@ impl Plugins {
     pub fn opened(&self) -> Option<Arc<Registry>> {
         self.registry.lock().unwrap().clone()
     }
+
+    pub async fn release_scope(&self, scope_id: &str) {
+        if let Some(registry) = self.opened() {
+            registry.runtime.release_scope(scope_id).await;
+        }
+    }
 }
 
 impl Registry {
@@ -352,6 +358,17 @@ impl Registry {
                     }
             })
             .collect())
+    }
+
+    pub fn has_enabled_chat_mcp(&self, engine: &str) -> bool {
+        inspect::gateway_tools(engine)
+            && self.enabled(engine, "chat").is_ok_and(|rows| {
+                rows.iter().any(|r| {
+                    r["mcp"]
+                        .as_object()
+                        .is_some_and(|m| m.values().any(|cfg| cfg["disabled"] != true))
+                })
+            })
     }
 
     /// Changes whenever what a session of `engine` would receive changes.
@@ -713,6 +730,11 @@ impl Registry {
                     json!({"name": skill.row["name"], "description": description, "path": skill.path.to_string_lossy()})
                 }),
         );
+        rows.sort_by(|a, b| {
+            let ka = (a["name"].as_str().unwrap_or(""), a["path"].as_str().unwrap_or(""));
+            let kb = (b["name"].as_str().unwrap_or(""), b["path"].as_str().unwrap_or(""));
+            ka.cmp(&kb)
+        });
         if rows.is_empty() {
             return Ok(None);
         }
@@ -993,7 +1015,13 @@ pub fn native_revision(engine: &str) -> String {
     entries.push(("common-skills".into(), home.join(".agents/skills")));
     let mut observed = Vec::new();
     for (name, path) in entries {
-        for entry in walkdir::WalkDir::new(&path).max_depth(6).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+        for entry in walkdir::WalkDir::new(&path)
+            .max_depth(6)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
             let Ok(meta) = entry.metadata() else { continue };
             if engine == "cursor" && name == "cli-config.json" && entry.depth() == 0 && entry.path().is_file() {
                 let fingerprint = match std::fs::read(entry.path()) {

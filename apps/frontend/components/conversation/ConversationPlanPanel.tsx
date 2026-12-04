@@ -114,7 +114,7 @@ function todoStatus(status: string): TodoItemStatus {
 }
 
 function TaskGlyph({ status }: { status: string }) {
-  if (status === "blocked") return <Icon name="circleAlert" size={17} className="text-cx-warning" />;
+  if (status === "blocked") return <Icon name="circleAlert" size={16} className="text-cx-warning" />;
   return <TodoStatusIcon status={todoStatus(status)} />;
 }
 
@@ -327,7 +327,7 @@ export function ConversationPlanPanel({
                       onClick={() => onOpenDetails(toolPayload(evidenceTool))}
                       className="inline-flex items-center gap-1 text-cx-xs font-medium text-cx-accent opacity-80 hover:opacity-100"
                     >
-                      <Icon name="terminal" size={11} />
+                      <Icon name="terminal" size={12} />
                       查看工具日志
                     </button>
                   ) : null}

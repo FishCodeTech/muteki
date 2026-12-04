@@ -32,7 +32,11 @@
 .run-side-panel { --cx-header-h: 0px; }
 .run-side-panel .cx-context-strip { display: none; }
 
-:root[data-run-side-popout="true"] .workspace-frame { grid-template-columns: minmax(0, 1fr); }
+:root[data-run-side-popout="true"] .workspace-frame,
+.workspace-frame[data-run-side-popout="true"] { grid-template-columns: minmax(0, 1fr); }
+.workspace-frame[data-run-side-popout="true"] > .workspace-frame-content { margin: 0; border-radius: 0; box-shadow: none; }
 :root[data-run-side-popout="true"] .workspace-activity-rail,
-:root[data-run-side-popout="true"] .workspace-rail-control { display: none !important; }
+:root[data-run-side-popout="true"] .workspace-rail-control,
+.workspace-frame[data-run-side-popout="true"] .workspace-activity-rail,
+.workspace-frame[data-run-side-popout="true"] .workspace-rail-control { display: none !important; }
 .workspace-frame-content > .run-side-window { height: 100%; }

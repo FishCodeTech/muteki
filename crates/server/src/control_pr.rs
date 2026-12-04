@@ -102,17 +102,10 @@ fn checked(
     s: &AppState,
     caller: &str,
     id: &str,
-    write: bool,
+    _write: bool,
     mutation: bool,
 ) -> Result<Value, Value> {
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, id, &grant)?;
-    if mutation && !write && !grant.tiers.contains(&control::Tier::Operate) {
-        return Err(error("Operate permission is required to modify pull request links or watches"));
-    }
-    if write && !grant.categories.contains(&control::Category::PrWrite) {
-        return Err(error("pr_write permission is required"));
-    }
+    control::check_target(s, caller, id, &control::Grant::standard())?;
     let doc = chat::load(s, id).map_err(|(_, b)| b.0["error"].clone())?;
     if mutation && doc["thread"]["state"]["lineage"]["native_subagent"].is_string() {
         return Err(error("This thread is read-only"));

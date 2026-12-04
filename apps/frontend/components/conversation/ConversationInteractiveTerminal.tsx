@@ -239,7 +239,8 @@ export function ConversationInteractiveTerminal({
         const ticket = await authTicket();
         if (!acceptTerminalAttachAttempt(gen, attachGenRef.current, disposedRef.current)) return;
         const bridge = desktopChatBridge();
-        const socket = bridge
+        const hasNativeTerminal = Boolean(bridge?.terminalOpen && bridge.terminalSend && bridge.terminalClose && bridge.onTerminal);
+        const socket = hasNativeTerminal && bridge
           ? nativeTerminalSocket(bridge, threadId, `/api/threads/${encodeURIComponent(threadId)}/workspace/terminal/sessions/${encodeURIComponent(sessionId)}/stream?ticket=${encodeURIComponent(ticket)}`)
           : new WebSocket(terminalWebSocketUrl(threadId, sessionId, ticket, window.location.href, API));
         if (!acceptTerminalAttachAttempt(gen, attachGenRef.current, disposedRef.current)) {

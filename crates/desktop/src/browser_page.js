@@ -245,17 +245,25 @@ function pageConsole() {
   });
   return { rows, dropped: log.dropped || 0 };
 }
-function pageNetwork() {
+function pageNetwork(input) {
   const log = window.__mutekiNetwork;
   if (!log) return null;
   if (log.error) return { rows: [], dropped: log.dropped || 0, error: log.error };
-  const rows = log.rows.map((row) => {
+  const includeBodies = Boolean(input && input.include_bodies);
+  const urlContains = input && typeof input.url_contains === "string" && input.url_contains ? input.url_contains.toLowerCase() : "";
+  const wantMethod = input && typeof input.method === "string" && input.method ? input.method.toUpperCase() : "";
+  const rows = [];
+  for (const row of log.rows) {
+    const method = String(row.method || "GET").toUpperCase();
+    const url = String(row.url || location.href);
+    if (wantMethod && method !== wantMethod) continue;
+    if (urlContains && !url.toLowerCase().includes(urlContains)) continue;
     const status = Number(row.status) || 0;
     const timestamp = String(row.timestamp || row.at || "");
-    return {
+    const item = {
       id: row.id,
-      method: String(row.method || "GET").toUpperCase(),
-      url: String(row.url || location.href),
+      method,
+      url,
       status,
       statusText: String(row.statusText || ""),
       ok: typeof row.ok === "boolean" ? row.ok : status >= 200 && status < 300,
@@ -265,6 +273,27 @@ function pageNetwork() {
       at: timestamp,
       ...(row.error ? { error: String(row.error) } : {}),
     };
-  });
+    if (includeBodies && typeof log.detail === "function") {
+      const detail = log.detail(row.id);
+      if (detail && typeof detail === "object") {
+        for (const key of [
+          "requestHeaders",
+          "requestBody",
+          "requestBodyBytes",
+          "requestBodyTruncated",
+          "responseHeaders",
+          "responseBody",
+          "responseBodyBytes",
+          "responseBodyTruncated",
+          "responseBodySkipped",
+        ]) {
+          if (detail[key] !== undefined && detail[key] !== null) {
+            item[key] = detail[key];
+          }
+        }
+      }
+    }
+    rows.push(item);
+  }
   return { rows, dropped: log.dropped || 0 };
 }

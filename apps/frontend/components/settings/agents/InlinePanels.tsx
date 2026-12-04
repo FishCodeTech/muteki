@@ -23,7 +23,7 @@ export function DeleteConfirm({ credential, busy, error, onCancel, onConfirm }: 
   return (
     <div ref={reveal} role="alertdialog" aria-label="确认删除接入方式" className="flex flex-col gap-3 border-b border-cx-border-subtle bg-cx-danger-soft/40 px-4 py-3.5">
       <p className="flex items-start gap-2 text-cx-sm text-cx-fg">
-        <Icon name="trash" size={15} className="mt-0.5 shrink-0 text-cx-danger" />
+        <Icon name="trash" size={16} className="mt-0.5 shrink-0 text-cx-danger" />
         <span>删除 <b className="font-medium">{credentialName(credential)}</b>？不会删除对应的 Agent 引擎。</span>
       </p>
       <p className="text-cx-xs leading-5 text-cx-fg-3">
@@ -65,7 +65,7 @@ export function TestSummary({ result, testing, onClose }: { result: WorkerModelT
   return (
     <div ref={reveal} role="status" aria-live="polite" className="border-b border-cx-border-subtle bg-cx-bg-subtle">
       <div className="flex items-center gap-2 px-4 py-2.5">
-        <Icon name={testing ? "loader" : result?.ok ? "checkCircle" : "alert"} size={15}
+        <Icon name={testing ? "loader" : result?.ok ? "checkCircle" : "alert"} size={16}
           className={cn("shrink-0", testing ? "cx-spin text-cx-fg-3" : result?.ok ? "text-cx-success" : "text-cx-danger")} />
         <span className="min-w-0 flex-1 truncate text-cx-xs text-cx-fg">
           {testing ? "正在向模型发起真实请求…" : <><b className="font-medium">{result?.ok ? "连通可用" : "连通失败"}</b>{meta ? <span className="text-cx-fg-3"> · {meta}</span> : null}</>}

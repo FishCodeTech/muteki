@@ -18,7 +18,7 @@ mod platform_events;
 mod run_queries;
 mod src_queries;
 pub(crate) use src_queries::run_list_projection;
-pub(crate) fn src_tool_query(
+pub fn src_tool_query(
     state: &Arc<AppState>, token: &str, owner: &str, kind: &str, args: &Value,
 ) -> Result<Value, Value> {
     src_queries::tool_query(state, token, owner, kind, args)
@@ -121,6 +121,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/effects/{id}", get(effect))
         .route("/api/effects/{id}/retry", post(retry_effect))
         .route("/api/effects/{id}/cancel", post(cancel_effect))
+}
+
+pub(crate) fn mcp_gateway_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/commands", post(command))
+        .route("/api/queries", post(query))
+        .merge(platform_events::router())
 }
 
 type Failure = (StatusCode, Json<Value>);
@@ -406,8 +413,9 @@ async fn receipt_trace(
     match state.store.command_receipt(&id).map_err(storage)? {
         Some(receipt) => {
             let mut effects = platform_effects::receipt_effects(&state, &id)?.0["effects"].clone();
-            effects.as_array_mut().unwrap().extend(state.store.list("src_domain_effect_receipts")
-                .map_err(storage)?.into_iter().filter(|row|row["command_id"] == id));
+            effects.as_array_mut().unwrap().extend(
+                state.store.src_effect_receipts_for_command(&id).map_err(storage)?,
+            );
             let outbox = outbox_view::OutboxView::load(&state)?.for_command(&id);
             let competition = outbox.iter().any(|row|row["domain"] == "competition")
                 || effects.as_array().is_some_and(|rows|rows.iter().any(|effect|effect["domain"] == "competition"));
@@ -655,6 +663,7 @@ async fn maintenance(
         })
         .collect();
     let audit = root.join("operations/maintenance.jsonl");
+    crate::host_process::rotate_log_if_over(&audit, 8 * 1024 * 1024);
     let line =
         json!({"at": now(), "actor": "local-user", "candidate_ids": selected, "results": results});
     append_private(&audit, &format!("{line}\n")).map_err(storage)?;
@@ -1238,13 +1247,15 @@ const ENVELOPE_FIELDS: [&str; 9] = [
     "payload",
 ];
 
+const MAX_INTERNAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 async fn normalize_extension_response(
     state: &AppState,
     envelope: &Value,
     response: Response,
 ) -> Result<Response, Failure> {
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_INTERNAL_RESPONSE_BYTES)
         .await
         .map_err(storage)?;
     let mut body: Value = serde_json::from_slice(&bytes).map_err(storage)?;
@@ -1333,7 +1344,7 @@ async fn settle_command_response(
     response: Response,
 ) -> Result<Response, Failure> {
     let mut status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_INTERNAL_RESPONSE_BYTES)
         .await
         .map_err(storage)?;
     let mut body: Value = serde_json::from_slice(&bytes).map_err(storage)?;
@@ -1648,18 +1659,30 @@ async fn command(
                     ));
                 }
             };
-            let id = bound.task_id;
+            let mut id = bound.task_id.clone();
             if let Some(requested_task) = envelope["payload"]["task_id"]
                 .as_str()
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
+                && requested_task != id
             {
-                if requested_task != id {
+                let allowed = crate::runs::src_api::same_src_project_task(
+                    &state.store,
+                    &bound.task,
+                    requested_task,
+                )
+                .map_err(|error| (
+                    error.status,
+                    Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                ))?;
+                if !allowed {
                     return Err(fail(
                         StatusCode::FORBIDDEN,
                         "task_binding_invalid",
-                        "requested Task does not belong to the Thread",
+                        "requested Task is outside the Thread's SRC Project scope",
                     ));
                 }
+                id = requested_task.to_owned();
             }
             id
         } else {
@@ -1686,60 +1709,77 @@ async fn command(
             let owner = state.capability_gateway.owner_for_token(token)
                 .ok_or_else(|| fail(StatusCode::UNAUTHORIZED,"capability.token_invalid",
                     "Gateway token is unknown or retired"))?;
-            let bound = match crate::runs::src_api::resolve_authorized_src_caller(&state, &owner) {
-                Ok(Some(caller)) => caller,
+            match crate::runs::src_api::resolve_authorized_src_caller(&state, &owner) {
+                Ok(Some(bound)) => {
+                    let allowed = crate::runs::src_api::same_src_project_task(
+                        &state.store,
+                        &bound.task,
+                        &task_id,
+                    )
+                    .map_err(|error| (
+                        error.status,
+                        Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                    ))?;
+                    if !allowed {
+                        return Err(fail(StatusCode::FORBIDDEN,"task_binding_invalid",
+                            "Thread is outside this SRC Project scope"));
+                    }
+                    if bound.delegation.is_some() {
+                        crate::runs::src_api::execution_runtime::check_delegated_scope(
+                            &state,
+                            &bound,
+                            &command_type,
+                            None,
+                            &envelope["payload"],
+                            true,
+                        )
+                        .map_err(|error| {
+                            (
+                                error.status,
+                                Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                            )
+                        })?;
+                        if command_type == "src.workbench.todo.save"
+                            && let Some(bound_todo) = bound
+                                .delegation
+                                .as_ref()
+                                .and_then(|d| d["todo_id"].as_str())
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                        {
+                            let has_todo = envelope["payload"]["todo_id"]
+                                .as_str()
+                                .or_else(|| envelope["payload"]["payload"]["todo_id"].as_str())
+                                .is_some_and(|v| !v.trim().is_empty());
+                            if !has_todo && let Some(obj) = envelope["payload"].as_object_mut() {
+                                obj.insert("todo_id".to_owned(), json!(bound_todo));
+                            }
+                        }
+                        if let Some(actor) = envelope["actor"].as_object_mut() {
+                            actor.entry("thread_id").or_insert_with(|| json!(owner));
+                            actor.insert("subthread_id".to_owned(), json!(owner));
+                        }
+                    }
+                }
                 Ok(None) => {
-                    return Err(fail(
-                        StatusCode::FORBIDDEN,
-                        "task_binding_invalid",
-                        "Thread is not bound to exactly one SRC Task",
-                    ));
+                    let is_src = state
+                        .store
+                        .get(crate::chat::COLLECTION, &owner)
+                        .map_err(storage)?
+                        .is_some_and(|doc| doc["thread"]["mode"] == "src");
+                    if is_src {
+                        return Err(fail(
+                            StatusCode::FORBIDDEN,
+                            "task_binding_invalid",
+                            "Thread is not bound to exactly one SRC Task",
+                        ));
+                    }
                 }
                 Err(error) => {
                     return Err((
                         error.status,
                         Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
                     ));
-                }
-            };
-            if bound.task_id != task_id {
-                return Err(fail(StatusCode::FORBIDDEN,"task_binding_invalid",
-                    "Thread does not belong to this SRC Task"));
-            }
-            if bound.delegation.is_some() {
-                crate::runs::src_api::execution_runtime::check_delegated_scope(
-                    &state,
-                    &bound,
-                    &command_type,
-                    None,
-                    &envelope["payload"],
-                    true,
-                )
-                .map_err(|error| {
-                    (
-                        error.status,
-                        Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
-                    )
-                })?;
-                if command_type == "src.workbench.todo.save"
-                    && let Some(bound_todo) = bound
-                        .delegation
-                        .as_ref()
-                        .and_then(|d| d["todo_id"].as_str())
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                {
-                    let has_todo = envelope["payload"]["todo_id"]
-                        .as_str()
-                        .or_else(|| envelope["payload"]["payload"]["todo_id"].as_str())
-                        .is_some_and(|v| !v.trim().is_empty());
-                    if !has_todo && let Some(obj) = envelope["payload"].as_object_mut() {
-                        obj.insert("todo_id".to_owned(), json!(bound_todo));
-                    }
-                }
-                if let Some(actor) = envelope["actor"].as_object_mut() {
-                    actor.entry("thread_id").or_insert_with(|| json!(owner));
-                    actor.insert("subthread_id".to_owned(), json!(owner));
                 }
             }
         }
@@ -2250,7 +2290,7 @@ async fn query(
         if !response.status().is_success() {
             return Ok(response);
         }
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
             .await
             .map_err(storage)?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(storage)?;
@@ -2268,8 +2308,9 @@ async fn receipt_effects(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Failure> {
     let mut result = platform_effects::receipt_effects(&state, &id)?.0;
-    result["effects"].as_array_mut().unwrap().extend(state.store.list("src_domain_effect_receipts")
-        .map_err(storage)?.into_iter().filter(|row|row["command_id"] == id));
+    result["effects"].as_array_mut().unwrap().extend(
+        state.store.src_effect_receipts_for_command(&id).map_err(storage)?,
+    );
     Ok(Json(result))
 }
 
@@ -2283,14 +2324,16 @@ async fn effects(
     State(state): State<Arc<AppState>>,
     Query(query): Query<EffectQuery>,
 ) -> Result<Json<Value>, Failure> {
-    let mut result = platform_effects::effects(&state, query.state.as_deref(), 1000)?.0;
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let mut result = platform_effects::effects(&state, query.state.as_deref(), limit)?.0;
     let allowed: Vec<&str> = query.state.as_deref().unwrap_or("").split(',').map(str::trim)
         .filter(|state| !state.is_empty()).collect();
-    result["effects"].as_array_mut().unwrap().extend(state.store.list("src_domain_effect_receipts")
-        .map_err(storage)?.into_iter().filter(|row|allowed.is_empty() || allowed.iter().any(|state|row["state"] == *state)));
+    result["effects"].as_array_mut().unwrap().extend(
+        state.store.src_effect_receipts_filtered(&allowed, limit).map_err(storage)?,
+    );
     let rows = result["effects"].as_array_mut().unwrap();
     rows.sort_by(|a,b|b["created_at"].as_str().cmp(&a["created_at"].as_str()));
-    rows.truncate(query.limit.unwrap_or(200).clamp(1,1000));
+    rows.truncate(limit);
     Ok(Json(result))
 }
 

@@ -548,7 +548,7 @@ export function StudioTurnAccessory({ threadId, turnId }: { threadId: string; tu
       {suggestions.length ? (
         <section className="flex flex-col overflow-hidden rounded-2xl bg-cx-elevated shadow-cx-sm" aria-label="AI 建议的改动" data-testid="studio-suggestions">
           <div className="flex items-center gap-2 px-3 py-2">
-            <Icon name="sparkles" size={15} className="shrink-0 text-cx-accent" />
+            <Icon name="sparkles" size={16} className="shrink-0 text-cx-accent" />
             <span className="min-w-0 flex-1 text-cx-sm font-medium text-cx-fg">建议改动 {suggestions.length} 项</span>
             {pending.length ? (
               <button type="button" className="text-cx-xs font-medium text-cx-accent hover:underline" onClick={() => adopt(pending.map((item) => item.id))}>

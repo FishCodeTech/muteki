@@ -193,7 +193,7 @@ export function ExportDialog({ open, onClose, view }: ExportDialogProps) {
                         selected ? "border-cx-fg bg-cx-fg text-cx-bg" : "border-cx-border-strong",
                       )}
                     >
-                      {selected ? <Icon name="check" size={10} /> : null}
+                      {selected ? <Icon name="check" size={12} /> : null}
                     </span>
                   </span>
                   <span className="text-cx-xs leading-[18px] text-cx-fg-3">{option.description}</span>

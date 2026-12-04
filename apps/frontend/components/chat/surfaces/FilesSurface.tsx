@@ -382,7 +382,7 @@ export function FilesSurface({ threadId, view, hasWorkspace, onCiteToComposer }:
       >
         <Icon
           name={entry.kind === "directory" ? "folder" : fileIconFor(entry.name)}
-          size={15}
+          size={16}
           className={cn("shrink-0", entry.kind === "directory" ? "text-cx-accent" : "text-cx-fg-4")}
         />
         <span className="flex min-w-0 flex-1 flex-col">
@@ -390,7 +390,7 @@ export function FilesSurface({ threadId, view, hasWorkspace, onCiteToComposer }:
           {subtitle ? <span className="truncate font-cx-mono text-cx-xs text-cx-fg-4">{subtitle}</span> : null}
         </span>
         {entry.kind === "directory" ? (
-          <Icon name="chevronRight" size={13} className="shrink-0 text-cx-fg-4" />
+          <Icon name="chevronRight" size={14} className="shrink-0 text-cx-fg-4" />
         ) : (
           <span className="cx-tabular shrink-0 text-cx-xs text-cx-fg-4">{formatBytes(entry.size)}</span>
         )}
@@ -457,7 +457,7 @@ export function FilesSurface({ threadId, view, hasWorkspace, onCiteToComposer }:
           )}
         >
           <span className="flex min-w-0 items-center gap-1.5 text-cx-xs">
-            <Icon name={fileIconFor(hit.path)} size={13} className="shrink-0 text-cx-fg-4" />
+            <Icon name={fileIconFor(hit.path)} size={14} className="shrink-0 text-cx-fg-4" />
             <span className="min-w-0 truncate font-medium text-cx-fg-2">{hit.path}</span>
             <span className="cx-tabular shrink-0 font-cx-mono text-cx-fg-4">:{hit.line}</span>
           </span>
@@ -533,7 +533,7 @@ export function FilesSurface({ threadId, view, hasWorkspace, onCiteToComposer }:
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="workspace-file-preview">
             <div className="flex h-10 shrink-0 items-center gap-1 border-b border-cx-border-subtle px-3">
               <IconButton icon="arrowLeft" label="返回文件列表" size="sm" className="@[720px]/panel:hidden" onClick={closePreview} />
-              <Icon name={fileIconFor(preview?.path || "")} size={13} className="ml-1 shrink-0 text-cx-fg-4" />
+              <Icon name={fileIconFor(preview?.path || "")} size={14} className="ml-1 shrink-0 text-cx-fg-4" />
               <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg-2" title={preview?.path}>{preview?.path}</span>
               {preview ? (
                 <>

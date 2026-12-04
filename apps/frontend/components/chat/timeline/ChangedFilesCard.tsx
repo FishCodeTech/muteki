@@ -232,7 +232,7 @@ export function ChangedFilesCard({
       className={cn("overflow-hidden rounded-xl border border-cx-border bg-cx-elevated", className)}
     >
       <header className="flex h-11 items-center gap-2.5 pl-3.5 pr-2">
-        <Icon name="fileDiff" size={15} className="shrink-0 text-cx-fg-3" />
+        <Icon name="fileDiff" size={16} className="shrink-0 text-cx-fg-3" />
         {files ? (
           <>
             <span className="text-cx-sm font-medium text-cx-fg">
@@ -290,7 +290,7 @@ export function ChangedFilesCard({
                         size={12}
                         className={cn("shrink-0 transition-transform duration-150 ease-cx-out", isOpen && "rotate-90")}
                       />
-                      <Icon name={isOpen ? "folderOpen" : "folder"} size={13} className="shrink-0 text-cx-fg-4" />
+                      <Icon name={isOpen ? "folderOpen" : "folder"} size={14} className="shrink-0 text-cx-fg-4" />
                       <span className="min-w-0 truncate">{row.name}</span>
                       {!isOpen ? <span className="cx-tabular text-cx-xs text-cx-fg-4">{row.fileCount}</span> : null}
                     </button>

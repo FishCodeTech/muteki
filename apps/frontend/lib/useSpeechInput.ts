@@ -1,8 +1,23 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { desktopChatBridge, type DesktopChatBridge, type DesktopSpeechEvent } from "./desktopChatBridge";
+import { desktopChatBridge, isAndroidClient, type DesktopChatBridge, type DesktopNativeState, type DesktopSpeechEvent } from "./desktopChatBridge";
+import { nativeCapability, useNativeDesktopState } from "./nativeDesktop";
 import { randomUuid } from "./browserCrypto";
+
+function hasNativeSpeechBridge(bridge?: DesktopChatBridge): bridge is DesktopChatBridge {
+  return Boolean(bridge?.startSpeech && (bridge.finishSpeech || bridge.stopSpeech) && bridge.cancelSpeech && bridge.onSpeech && bridge.getState);
+}
+
+function isSpeechSupported(ctor: ISpeechRecognitionConstructor | null, nativeState: DesktopNativeState | null): boolean {
+  const bridge = desktopChatBridge();
+  if (isAndroidClient(nativeState)) {
+    if (!hasNativeSpeechBridge(bridge) || !nativeState) return false;
+    return nativeCapability(nativeState, "microphone").available;
+  }
+  if (hasNativeSpeechBridge(bridge)) return true;
+  return Boolean(ctor);
+}
 
 export type SpeechInputState = "idle" | "requesting" | "listening" | "processing" | "error" | "unsupported";
 
@@ -69,7 +84,9 @@ function recognitionStartupError(error: unknown, r: ISpeechRecognition | null): 
 
 export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = ""): SpeechInputResult {
   const Ctor = getSpeechRecognition();
-  const [state, setState] = useState<SpeechInputState>(desktopChatBridge() || Ctor ? "idle" : "unsupported");
+  const { state: nativeState } = useNativeDesktopState();
+  const speechSupported = isSpeechSupported(Ctor, nativeState);
+  const [state, setState] = useState<SpeechInputState>(speechSupported ? "idle" : "unsupported");
   const [errorMessage, setErrorMessage] = useState("");
   const [permissionDenied, setPermissionDenied] = useState(false);
   const [permissionKind, setPermissionKind] = useState<"microphone" | "speechRecognition">("microphone");
@@ -92,13 +109,18 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
 
   const start = useCallback(async (lang = "zh-CN") => {
     const bridge = desktopChatBridge();
-    if (bridge) {
+    if (hasNativeSpeechBridge(bridge)) {
+      if (isAndroidClient(nativeState) && nativeState && !nativeCapability(nativeState, "microphone").available) {
+        setState("unsupported");
+        setErrorMessage("");
+        return;
+      }
       if (nativeRef.current) return;
       setPermissionDenied(false); setPartialTranscript(""); setErrorMessage(""); setState("requesting");
       const session = ++sessionRef.current, ownerScope = scopeKey;
       const current = () => session === sessionRef.current && ownerScope === scopeRef.current;
       try {
-        if (!bridge.startSpeech || !bridge.finishSpeech || !bridge.cancelSpeech || !bridge.onSpeech || !bridge.getState) throw new Error("desktop.speech.unavailable: 桌面原生语音识别接口未配置，请更新桌面客户端。");
+        if (!bridge.startSpeech || !(bridge.finishSpeech || bridge.stopSpeech) || !bridge.cancelSpeech || !bridge.onSpeech || !bridge.getState) throw new Error("desktop.speech.unavailable: 桌面原生语音识别接口未配置，请更新桌面客户端。");
         const id = randomUuid();
         const owner = { connectionVersion: -1, serviceId: "", identityId: "" };
         const dispose = () => { if (nativeRef.current?.id === id) { nativeRef.current.unsubscribe(); nativeRef.current = null; } };
@@ -114,7 +136,7 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
             dispose(); setPartialTranscript("");
             setPermissionDenied(["desktop.speech.microphone_denied", "desktop.speech.recognition_denied", "desktop.speech.recognition_restricted"].includes(event.code || ""));
             setPermissionKind(event.code === "desktop.speech.microphone_denied" ? "microphone" : "speechRecognition");
-            setErrorMessage(`${event.message || "macOS 语音识别失败。"}${event.code ? `（${event.code}）` : ""}${event.detail ? `\n${JSON.stringify(event.detail, null, 2)}` : ""}`);
+            setErrorMessage(`${event.message || (isAndroidClient() ? "语音识别失败。" : "macOS 语音识别失败。")}${event.code ? `（${event.code}）` : ""}${event.detail ? `\n${JSON.stringify(event.detail, null, 2)}` : ""}`);
             setState(event.code === "desktop.speech.unsupported" ? "unsupported" : "error");
           } else if (event.type === "cancelled") { dispose(); setPartialTranscript(""); setState("idle"); }
         });
@@ -134,9 +156,9 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
       }
       return;
     }
-    if (!Ctor) {
+    if (isAndroidClient() || !Ctor) {
       setState("unsupported");
-      setErrorMessage("当前桌面环境不支持语音转文字，可继续键盘输入或粘贴文字。");
+      setErrorMessage("当前环境不支持语音转文字，可继续键盘输入或粘贴文字。");
       return;
     }
     const prev = recognitionRef.current;
@@ -220,7 +242,7 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
       setState("error");
       setErrorMessage(recognitionStartupError(error, r));
     }
-  }, [Ctor, onTranscript, scopeKey]);
+  }, [Ctor, nativeState, onTranscript, scopeKey]);
 
   const cancel = useCallback(() => {
     cancelledRef.current = true;
@@ -239,7 +261,7 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
     const native = nativeRef.current;
     if (!native) return;
     setState("processing");
-    try { await native.bridge.finishSpeech!({ id: native.id }); }
+    try { await (native.bridge.finishSpeech || native.bridge.stopSpeech)!({ id: native.id }); }
     catch (error) {
       if (nativeRef.current !== native) return;
       const failedSession = ++sessionRef.current;
@@ -260,6 +282,21 @@ export function useSpeechInput(onTranscript: (text: string) => void, scopeKey = 
     try { await open(permissionKind); } catch (error) { setErrorMessage(error instanceof Error ? error.message : String(error)); }
   }, [permissionKind]);
 
-  useEffect(() => { setState(desktopChatBridge() || Ctor ? "idle" : "unsupported"); setErrorMessage(""); setPartialTranscript(""); setPermissionDenied(false); }, [scopeKey, Ctor]);
+  const speechSupportedRef = useRef(speechSupported);
+  speechSupportedRef.current = speechSupported;
+
+  useEffect(() => {
+    setState((current) => {
+      if (!speechSupported) return "unsupported";
+      return current === "unsupported" ? "idle" : current;
+    });
+  }, [speechSupported]);
+
+  useEffect(() => {
+    setState(speechSupportedRef.current ? "idle" : "unsupported");
+    setErrorMessage("");
+    setPartialTranscript("");
+    setPermissionDenied(false);
+  }, [scopeKey, Ctor]);
   return { state, errorMessage, start, finish, cancel, partialTranscript, permissionDenied, permissionKind, openPermissionSettings };
 }

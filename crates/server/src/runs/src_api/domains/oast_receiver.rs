@@ -1,25 +1,39 @@
 //! A raw HTTP listener keeps the exact request bytes outside normalized app routing.
 use super::*;
-use std::{collections::HashMap,sync::{Arc,OnceLock},time::Duration};
+use std::{collections::HashMap,sync::{Arc,OnceLock},time::{Duration,Instant}};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::Mutex};
-struct Receiver{url:String,host:String,port:u16,task:tokio::task::AbortHandle}
+const MAX_OAST_RECEIVERS: usize = 32;
+struct Receiver{url:String,host:String,port:u16,created_at:Instant,task:tokio::task::AbortHandle}
 static RECEIVERS:OnceLock<Mutex<HashMap<String,Receiver>>>=OnceLock::new();
 pub(super) async fn start(state:Arc<AppState>,host:&str,port:u16)->Api<Value>{
     let key=format!("{}:{}",crate::native_chat::state_dir(&state).display(),state.chat.epoch());
     let mut rows=RECEIVERS.get_or_init(||Mutex::new(HashMap::new())).lock().await;
-    if let Some(receiver)=rows.get(&key).filter(|receiver|!receiver.task.is_finished()){return Ok(json!({"state":"ready","url":receiver.url,"base_url":receiver.url,"host":receiver.host,"port":receiver.port,"capture":"raw-http","protocols":["http"],"external_reachability":"unverified"}));}
+    rows.retain(|_, receiver| !receiver.task.is_finished());
+    if let Some(receiver)=rows.get(&key){return Ok(json!({"state":"ready","url":receiver.url,"base_url":receiver.url,"host":receiver.host,"port":receiver.port,"capture":"raw-http","protocols":["http"],"external_reachability":"unverified"}));}
+    while rows.len() >= MAX_OAST_RECEIVERS {
+        let Some(oldest) = rows.iter().min_by_key(|(_, r)| r.created_at).map(|(k, _)| k.clone()) else { break; };
+        if let Some(evicted) = rows.remove(&oldest) {
+            evicted.task.abort();
+        }
+    }
     let listener=TcpListener::bind((host,port)).await.map_err(|error|Error::new(StatusCode::SERVICE_UNAVAILABLE,"capability_unavailable",format!("Local OAST receiver bind failed: {error}")))?;
     let actual=listener.local_addr().map_err(crate::runs::src_api::db)?;let address=if actual.ip().is_ipv6(){format!("[{}]",actual.ip())}else{actual.ip().to_string()};let url=format!("http://{address}:{}",actual.port());
-    let weak=Arc::downgrade(&state);let task=tokio::spawn(async move{
+    let weak=Arc::downgrade(&state);let key_bg=key.clone();let url_bg=url.clone();let task=tokio::spawn(async move{
         let slots=Arc::new(tokio::sync::Semaphore::new(128));let mut tick=tokio::time::interval(Duration::from_secs(1));
         loop{tokio::select!{
             _=tick.tick()=>{if weak.strong_count()==0{break;}},
             accepted=listener.accept()=>{let Ok((stream,peer))=accepted else{break};let Some(state)=weak.upgrade()else{break};let Ok(slot)=slots.clone().try_acquire_owned()else{drop(stream);continue};tokio::spawn(async move{let _slot=slot;let _=serve(state,stream,&peer.to_string()).await;});}
         }}
+        if let Some(map) = RECEIVERS.get() {
+            let mut rows = map.lock().await;
+            if rows.get(&key_bg).is_some_and(|r| r.url == url_bg) {
+                rows.remove(&key_bg);
+            }
+        }
     }).abort_handle();
     if let Err(error)=state.store.put("system","oast_receiver_url",&json!(url)){task.abort();return Err(crate::runs::src_api::db(error));}
     let result=json!({"state":"ready","url":url,"base_url":url,"host":actual.ip().to_string(),"port":actual.port(),"capture":"raw-http","protocols":["http"],"external_reachability":"unverified"});
-    rows.insert(key,Receiver{url,host:actual.ip().to_string(),port:actual.port(),task});Ok(result)
+    rows.insert(key,Receiver{url,host:actual.ip().to_string(),port:actual.port(),created_at:Instant::now(),task});Ok(result)
 }
 async fn read_request(stream:&mut TcpStream)->Result<(Vec<u8>,String,String,HeaderMap),String>{
     let mut raw=Vec::new();let mut chunk=[0u8;8192];let header_end;

@@ -115,70 +115,34 @@ fn extract_paths_from_value(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn all_events(s: &AppState, thread_id: &str) -> Result<Vec<Value>, Value> {
-    all_events_with_checkpoint(s, thread_id, &|| Ok(()))
-}
+const MAX_INDEX_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_INDEX_TOTAL_EVENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INDEX_PLAN_ITEMS: usize = 512;
+const MAX_FILE_HISTORY_CANDIDATE_THREADS: usize = 64;
+const MAX_FILE_HISTORY_SCANNED_ITEMS: usize = 16_384;
+const MAX_FILE_HISTORY_SCANNED_BYTES: usize = 32 * 1024 * 1024;
 
-pub(crate) fn all_events_with_checkpoint(
-    s: &AppState,
-    thread_id: &str,
-    checkpoint: &impl Fn() -> Result<(), Value>,
-) -> Result<Vec<Value>, Value> {
-    let mut result = Vec::new();
-    let mut cursor = 0;
-    loop {
-        checkpoint()?;
-        let page = s.store.chat_events(thread_id, None, cursor, i64::MAX as u64, 2048)
-            .map_err(|error|json!({"code":"control.log_unavailable","message":error.to_string()}))?;
-        if page.is_empty() { break; }
-        cursor = page.last().and_then(|row|row["seq"].as_u64()).ok_or_else(||json!({"code":"control.log_invalid","message":"Event page has no cursor"}))?;
-        result.extend(page);
+fn truncate_index_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    Ok(result)
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
-/// Build a deterministic 1-based `<thread_id>#<seq>` index of the active branch of `thread_id`.
-pub fn index_thread(s: &AppState, thread_id: &str) -> Result<(Value, Vec<IndexedItem>), Value> {
-    let doc = chat::load(s, thread_id).map_err(|(_, axum::Json(b))| b["error"].clone())?;
-    let events = all_events(s, thread_id)?;
-    let items = index_records(s, thread_id, &doc, &events, &|| Ok(()))?;
-    Ok((doc, items))
+#[derive(Default)]
+struct FoldedEvents {
+    tool_inputs: std::collections::HashMap<String, Value>,
+    tool_outputs: std::collections::HashMap<String, String>,
+    plan_items: Vec<(i64, String, String, String)>,
+    total_output_bytes: usize,
 }
 
-pub(crate) fn index_records(
-    s: &AppState,
-    thread_id: &str,
-    doc: &Value,
-    events: &[Value],
-    checkpoint: &impl Fn() -> Result<(), Value>,
-) -> Result<Vec<IndexedItem>, Value> {
-    static INDEX_WRITE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    let _index_guard = INDEX_WRITE.get_or_init(||std::sync::Mutex::new(())).lock()
-        .map_err(|_|json!({"code":"control.index_unavailable","message":"Index writer is unavailable"}))?;
-    checkpoint()?;
-    let control_doc = control::thread_doc(s, thread_id)
-        .map_err(|(_, axum::Json(b))| b["error"].clone())?;
-
-    let turns = doc["turns"].as_array().cloned().unwrap_or_default();
-    let superseded_turns: std::collections::HashSet<String> = turns
-        .iter()
-        .filter(|t| t["status"] == "superseded")
-        .filter_map(|t| t["turn_id"].as_str().map(str::to_owned))
-        .collect();
-    let turn_seq_map: std::collections::HashMap<String, u64> = turns
-        .iter()
-        .filter_map(|t| Some((t["turn_id"].as_str()?.to_owned(), t["seq"].as_u64().unwrap_or(0))))
-        .collect();
-
-    let raw_messages = doc["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mut folded = crate::chat_core::fold_messages(raw_messages);
-    folded.sort_by_key(|m| m["stream_seq"].as_i64().unwrap_or(0));
-
-    let mut tool_inputs = std::collections::HashMap::<String, Value>::new();
-    let mut tool_outputs = std::collections::HashMap::<String, String>::new();
-    let mut plan_items = Vec::<(i64, String, String, String)>::new();
-    for ev in events {
-        checkpoint()?;
+impl FoldedEvents {
+    fn ingest(&mut self, ev: &Value) {
         let etype = ev["event_type"].as_str().unwrap_or("");
         let payload = &ev["payload"];
         match etype {
@@ -190,7 +154,7 @@ pub(crate) fn index_records(
                         } else {
                             payload["arguments"].clone()
                         };
-                        tool_inputs.insert(tid.to_owned(), inp);
+                        self.tool_inputs.insert(tid.to_owned(), inp);
                     }
                     if let Some(out) = payload["output"]
                         .as_str()
@@ -198,11 +162,23 @@ pub(crate) fn index_records(
                         .or_else(|| payload["error"].as_str())
                         && !out.is_empty()
                     {
-                        tool_outputs.insert(tid.to_owned(), out.to_owned());
+                        let bounded = truncate_index_utf8(out, MAX_INDEX_TOOL_OUTPUT_BYTES);
+                        let prev_len = self.tool_outputs.get(tid).map_or(0, String::len);
+                        let next_total = self
+                            .total_output_bytes
+                            .saturating_sub(prev_len)
+                            .saturating_add(bounded.len());
+                        if next_total <= MAX_INDEX_TOTAL_EVENT_BYTES {
+                            self.total_output_bytes = next_total;
+                            self.tool_outputs.insert(tid.to_owned(), bounded);
+                        }
                     }
                 }
             }
             "core.plan.updated" => {
+                if self.plan_items.len() >= MAX_INDEX_PLAN_ITEMS {
+                    return;
+                }
                 let ev_seq = ev["stream_seq"].as_i64().unwrap_or(0);
                 let turn_id = ev["turn_id"]
                     .as_str()
@@ -235,10 +211,10 @@ pub(crate) fn index_records(
                     format!("{text}\n{steps_str}")
                 };
                 if !combined.trim().is_empty() {
-                    plan_items.push((
+                    self.plan_items.push((
                         ev_seq,
                         turn_id,
-                        combined,
+                        truncate_index_utf8(&combined, MAX_INDEX_TOOL_OUTPUT_BYTES),
                         ev["created_at"].as_str().unwrap_or("").to_owned(),
                     ));
                 }
@@ -246,6 +222,102 @@ pub(crate) fn index_records(
             _ => {}
         }
     }
+}
+
+pub(crate) fn index_records_streaming(
+    s: &AppState,
+    thread_id: &str,
+    doc: &Value,
+    checkpoint: &impl Fn() -> Result<(), Value>,
+) -> Result<Vec<IndexedItem>, Value> {
+    const INDEX_EVENT_TYPES: &[&str] = &[
+        "core.tool.started",
+        "core.tool.updated",
+        "core.tool.completed",
+        "core.tool.failed",
+        "core.plan.updated",
+    ];
+    let mut folded = FoldedEvents::default();
+    let mut cursor = 0;
+    loop {
+        checkpoint()?;
+        let page = s
+            .store
+            .chat_events_filtered(thread_id, cursor, i64::MAX as u64, 512, INDEX_EVENT_TYPES)
+            .map_err(|error| json!({"code":"control.log_unavailable","message":error.to_string()}))?;
+        if page.is_empty() {
+            break;
+        }
+        cursor = page
+            .last()
+            .and_then(|row| row["seq"].as_u64())
+            .ok_or_else(|| json!({"code":"control.log_invalid","message":"Event page has no cursor"}))?;
+        for ev in &page {
+            checkpoint()?;
+            folded.ingest(ev);
+        }
+    }
+    index_records_from_folded(s, thread_id, doc, folded, checkpoint)
+}
+
+/// Build a deterministic 1-based `<thread_id>#<seq>` index of the active branch of `thread_id`.
+pub fn index_thread(s: &AppState, thread_id: &str) -> Result<(Value, Vec<IndexedItem>), Value> {
+    let doc = chat::load(s, thread_id).map_err(|(_, axum::Json(b))| b["error"].clone())?;
+    let items = index_records_streaming(s, thread_id, &doc, &|| Ok(()))?;
+    Ok((doc, items))
+}
+
+#[allow(dead_code)]
+pub(crate) fn index_records(
+    s: &AppState,
+    thread_id: &str,
+    doc: &Value,
+    events: &[Value],
+    checkpoint: &impl Fn() -> Result<(), Value>,
+) -> Result<Vec<IndexedItem>, Value> {
+    let mut folded = FoldedEvents::default();
+    for ev in events {
+        checkpoint()?;
+        folded.ingest(ev);
+    }
+    index_records_from_folded(s, thread_id, doc, folded, checkpoint)
+}
+
+fn index_records_from_folded(
+    s: &AppState,
+    thread_id: &str,
+    doc: &Value,
+    folded_events: FoldedEvents,
+    checkpoint: &impl Fn() -> Result<(), Value>,
+) -> Result<Vec<IndexedItem>, Value> {
+    static INDEX_WRITE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let _index_guard = INDEX_WRITE.get_or_init(||std::sync::Mutex::new(())).lock()
+        .map_err(|_|json!({"code":"control.index_unavailable","message":"Index writer is unavailable"}))?;
+    checkpoint()?;
+    let control_doc = control::thread_doc(s, thread_id)
+        .map_err(|(_, axum::Json(b))| b["error"].clone())?;
+
+    let turns = doc["turns"].as_array().cloned().unwrap_or_default();
+    let superseded_turns: std::collections::HashSet<String> = turns
+        .iter()
+        .filter(|t| t["status"] == "superseded")
+        .filter_map(|t| t["turn_id"].as_str().map(str::to_owned))
+        .collect();
+    let turn_seq_map: std::collections::HashMap<String, u64> = turns
+        .iter()
+        .filter_map(|t| Some((t["turn_id"].as_str()?.to_owned(), t["seq"].as_u64().unwrap_or(0))))
+        .collect();
+
+    let raw_messages = doc["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut folded = crate::chat_core::fold_messages(raw_messages);
+    folded.sort_by_key(|m| m["stream_seq"].as_i64().unwrap_or(0));
+
+    let FoldedEvents {
+        tool_inputs,
+        tool_outputs,
+        plan_items,
+        ..
+    } = folded_events;
 
     #[derive(Clone)]
     struct SortEntry {
@@ -539,6 +611,7 @@ pub fn parse_anchor(caller: &str, raw: &str) -> Result<(String, usize), Value> {
 pub fn outline_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Value, Value> {
     let raw_tid = args["thread_id"].as_str().unwrap_or(control::OWN_THREAD);
     let target = control::resolve_thread_id(caller, raw_tid);
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     let detail = args["detail"].as_str().unwrap_or("turns");
     if !matches!(detail, "coarse" | "turns" | "segments") {
         return Err(json!({
@@ -762,6 +835,7 @@ pub fn read_anchors(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
     } else if let Some(single) = args["anchor"].as_str().filter(|v| !v.trim().is_empty()) {
         requested.push(parse_anchor(&default_tid, single)?);
     } else {
+        control::check_target(s, caller, &default_tid, &control::Grant::standard())?;
         let (_, items) = index_thread(s, &default_tid)?;
         let start = items.len().saturating_sub(5);
         for item in &items[start..] {
@@ -777,6 +851,10 @@ pub fn read_anchors(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
 
     for (idx, (tid, seq)) in requested.iter().enumerate().skip(cursor_offset) {
         if !cache.contains_key(tid) {
+            if cache.len() >= 4 {
+                cache.clear();
+            }
+            control::check_target(s, caller, tid, &control::Grant::standard())?;
             let (_, items) = index_thread(s, tid)?;
             cache.insert(tid.clone(), items);
         }
@@ -842,6 +920,7 @@ pub fn read_anchors(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
 pub fn search_in_item(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Value, Value> {
     let raw_anchor = args["anchor"].as_str().unwrap_or("");
     let (tid, seq) = parse_anchor(caller, raw_anchor)?;
+    control::check_target(s, caller, &tid, &control::Grant::standard())?;
     let query = args["query"].as_str().map(str::trim).unwrap_or("");
     let start_line = args["start_line"].as_u64().map(|n| n as usize);
     let end_line = args["end_line"].as_u64().map(|n| n as usize);
@@ -966,6 +1045,7 @@ pub fn file_history(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
         .filter(|p| !p.is_empty());
 
     let candidate_threads: Vec<String> = if let Some(tid) = single_tid {
+        control::check_target(s, caller, &tid, &control::Grant::standard())?;
         vec![tid]
     } else if let Some(group_id) = control::discussion_group_id(s, caller) {
         let group_doc = s
@@ -980,22 +1060,18 @@ pub fn file_history(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
                 .into_iter()
                 .flatten()
                 .filter_map(|m| m["thread_id"].as_str().map(str::to_owned))
+                .filter(|tid| control::src_isolation_allows(s, caller, tid))
                 .collect()
         } else {
             vec![caller.to_owned()]
         }
     } else {
-        let (grant, _) = control::effective(s, caller).map_err(|(_, axum::Json(b))| b["error"].clone())?;
-        let caller_project = control::thread_meta(s, caller)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
         let ancestors = control::ancestor_restrictions(s, caller)?;
         s.store
-            .list(chat::COLLECTION)
+            .conversation_summary_rows()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|doc| {
-                let tid = doc["thread"]["thread_id"].as_str()?.to_owned();
+            .filter_map(|(tid, doc)| {
                 if tid != caller
                     && (chat::is_ctf_thread(&doc["thread"]) || chat::is_side_chat(&doc["thread"]))
                 {
@@ -1007,10 +1083,10 @@ pub fn file_history(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
                 {
                     return None;
                 }
-                if tid == caller
+                if (tid == caller
                     || crate::chat_subagents::is_descendant_of(s, &tid, caller)
-                    || (!ancestors.contains(&tid)
-                        && grant.scope.reaches(&caller_project, pid))
+                    || !ancestors.contains(&tid))
+                    && control::src_isolation_allows(s, caller, &tid)
                 {
                     Some(tid)
                 } else {
@@ -1021,12 +1097,16 @@ pub fn file_history(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
     };
 
     let mut hits = Vec::<Value>::new();
-    for tid in candidate_threads {
+    let mut scanned_items = 0usize;
+    let mut scanned_bytes = 0usize;
+    for tid in candidate_threads.into_iter().take(MAX_FILE_HISTORY_CANDIDATE_THREADS) {
         let Ok((doc, items)) = index_thread(s, &tid) else {
             continue;
         };
         let thread_title = doc["thread"]["title"].as_str().unwrap_or(&tid).to_owned();
         for item in items {
+            scanned_items += 1;
+            scanned_bytes = scanned_bytes.saturating_add(item.content.len());
             let file_matched = item.files.iter().any(|f| {
                 let nf = f.replace('\\', "/");
                 nf == norm_needle || nf.ends_with(&format!("/{norm_needle}"))
@@ -1048,8 +1128,16 @@ pub fn file_history(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Val
                     break;
                 }
             }
+            if scanned_items >= MAX_FILE_HISTORY_SCANNED_ITEMS
+                || scanned_bytes >= MAX_FILE_HISTORY_SCANNED_BYTES
+            {
+                break;
+            }
         }
-        if hits.len() >= limit {
+        if hits.len() >= limit
+            || scanned_items >= MAX_FILE_HISTORY_SCANNED_ITEMS
+            || scanned_bytes >= MAX_FILE_HISTORY_SCANNED_BYTES
+        {
             break;
         }
     }

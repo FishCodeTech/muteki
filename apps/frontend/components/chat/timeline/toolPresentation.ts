@@ -1,6 +1,9 @@
 import type { IconName } from "@muteki/ui";
 import type { ToolItem } from "@muteki/ui/agent";
 import type { ToolFile } from "@/lib/resourcePreview";
+import { describeCommand, stripCommandWrapper } from "./commandDescription";
+
+export { describeCommand, type CommandDescription, type CommandIntent } from "./commandDescription";
 
 export type ToolKind =
   | "command"
@@ -152,12 +155,6 @@ function firstOf(args: Record<string, unknown>, keys: string[]): string {
 }
 
 const PATH_KEYS = ["path", "Path", "file_path", "filePath", "filename", "file", "target_file", "notebook_path", "uri"];
-
-function stripCommandWrapper(command: string): string {
-  const trimmed = command.trim();
-  const wrapped = /^(?:\/bin\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/.exec(trimmed);
-  return wrapped ? wrapped[2] : trimmed;
-}
 
 function prettyMcpName(name: string): string {
   const parts = name.split("__").filter(Boolean);
@@ -488,14 +485,14 @@ export function formatToolDuration(ms?: number): string {
 }
 
 export function formatTurnDuration(ms: number): string {
-  if (ms > 0 && ms < 1000) return "<1秒";
+  if (ms > 0 && ms < 1000) return "<1 秒";
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}秒`;
+  if (totalSeconds < 60) return `${totalSeconds} 秒`;
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
-  if (hours > 0) return `${hours}小时${minutes ? `${minutes}分` : ""}`;
-  return `${minutes}分${seconds ? `${seconds}秒` : ""}`;
+  if (hours > 0) return `${hours} 小时${minutes ? ` ${minutes} 分` : ""}`;
+  return `${minutes} 分${seconds ? ` ${seconds} 秒` : ""}`;
 }
 
 export function formatElapsedClock(ms: number): string {
@@ -511,7 +508,7 @@ export type ToolActivityCategory = "tool" | "edit" | "explore" | "command" | "we
 
 export interface ToolActivityPart {
   text: string;
-  tone?: "verb" | "mono";
+  tone?: "verb" | "mono" | "muted";
 }
 
 export interface ToolActivityRow {
@@ -522,6 +519,10 @@ export interface ToolActivityRow {
   body?: "output" | "diff" | "image";
   additions?: number;
   deletions?: number;
+  command?: string;
+  targets?: string[];
+  mergeKey?: string;
+  count?: number;
 }
 
 const MUTEKI_ACTIVITY: Record<string, [string, string]> = {
@@ -580,6 +581,12 @@ const MUTEKI_ACTIVITY: Record<string, [string, string]> = {
   muteki_read_terminal: ["读取", "终端"],
   muteki_create_project: ["创建", "项目"],
   muteki_list_providers: ["列出", "模型服务"],
+  muteki_pentest_deep_dive: ["启动", "Pentest 深挖"],
+  muteki_http_send: ["发送", "HTTP 探测"],
+  muteki_identity_diff: ["对比", "多身份越权"],
+  muteki_mutator_save: ["保存", "请求签名器"],
+  muteki_src_graph_commit: ["写入", "SRC 研究图"],
+  muteki_src_graph_query: ["查询", "SRC 研究图"],
 };
 
 const EXPLORE_ACTIONS = new Set(["read", "listFiles", "search"]);
@@ -590,7 +597,7 @@ function pathBase(path: string): string {
 }
 
 function verbPart(active: boolean, verb: string): ToolActivityPart {
-  return { text: `${active ? "正在" : "已"}${verb}`, tone: "verb" };
+  return { text: active ? `正在${verb}` : verb, tone: "verb" };
 }
 
 function exploreRow(key: string, action: ToolCommandAction, active: boolean): ToolActivityRow {
@@ -601,29 +608,46 @@ function exploreRow(key: string, action: ToolCommandAction, active: boolean): To
     const name = String(action.name || "").trim() || (path ? pathBase(path) : "");
     return {
       key, category: "explore", title,
+      targets: [path || name || key],
+      mergeKey: path ? `read:${path}` : undefined,
       parts: name ? [verbPart(active, "读取"), { text: " " }, { text: name, tone: "mono" }] : [verbPart(active, "读取"), { text: "文件" }],
     };
   }
   if (action.type === "listFiles") {
     return {
       key, category: "explore", title,
+      targets: [path || "."],
       parts: path
-        ? [verbPart(active, "列出"), { text: " " }, { text: compact(path, 80), tone: "mono" }, { text: " 中的文件" }]
+        ? [verbPart(active, "列出"), { text: " " }, { text: compact(path, 80), tone: "mono" }]
         : [verbPart(active, "列出"), { text: "文件" }],
     };
   }
-  const quoted = query ? `“${compact(query, 80)}”` : "";
-  if (path && quoted) {
-    return {
-      key, category: "explore", title,
-      parts: [{ text: active ? "正在" : "已在", tone: "verb" }, { text: " " }, { text: compact(path, 80), tone: "mono" }, { text: ` 中搜索${quoted}` }],
-    };
-  }
+  const searchParts: ToolActivityPart[] = query
+    ? [verbPart(active, "搜索"), { text: " " }, { text: compact(query, 80), tone: "mono" }, ...(path ? [{ text: ` · ${compact(path, 80)}`, tone: "muted" as const }] : [])]
+    : [verbPart(active, "搜索"), { text: "文件" }];
+  return { key, category: "explore", title, targets: [path || `query:${query || key}`], parts: searchParts };
+}
+
+function commandRow(tool: PresentableTool, full: string, active: boolean): ToolActivityRow {
+  const info = describeCommand(full);
+  const note = toolTimedOut(tool) ? "超时" : tool.status === "declined" ? "未执行" : tool.status === "cancelled" ? "已停止" : "";
+  const parts: ToolActivityPart[] = [
+    verbPart(active, info.verb),
+    { text: " " },
+    { text: info.target, tone: "mono" },
+    ...(info.detail ? [{ text: ` · ${info.detail}`, tone: "muted" as const }] : []),
+    ...(note && tool.status !== "failed" ? [{ text: ` · ${note}`, tone: "muted" as const }] : []),
+  ];
+  const single = info.intent === "read" && info.paths.length === 1 ? info.paths[0] : "";
   return {
-    key, category: "explore", title,
-    parts: quoted
-      ? [{ text: active ? "正在搜索" : "已对", tone: "verb" }, { text: active ? quoted : `${quoted}进行搜索` }]
-      : [verbPart(active, "搜索"), { text: "文件" }],
+    key: tool.id,
+    category: info.explore ? "explore" : "command",
+    body: "output",
+    title: full,
+    command: full,
+    targets: info.explore ? [info.paths.join(",") || `query:${info.target}`] : undefined,
+    mergeKey: single ? `read:${single}` : undefined,
+    parts,
   };
 }
 
@@ -731,16 +755,8 @@ export function toolActivityRows(tool: PresentableTool): ToolActivityRow[] {
         return actions.map((action, index) => exploreRow(`${tool.id}:${index}`, action, active));
       }
       const full = stripCommandWrapper(firstOf(args, ["command", "cmd", "shell_command", "script", "input"]));
-      const verb = active ? "正在运行"
-        : toolTimedOut(tool) ? "已超时"
-          : tool.status === "declined" ? "已拒绝运行"
-            : tool.status === "cancelled" ? "已停止" : "已运行";
-      return [{
-        key: tool.id, category: "command", body: "output", title: full || undefined,
-        parts: full
-          ? [{ text: verb, tone: "verb" }, { text: " " }, { text: compact(full), tone: "mono" }]
-          : [{ text: `${verb}命令`, tone: "verb" }],
-      }];
+      if (full) return [commandRow(tool, full, active)];
+      return [{ key: tool.id, category: "command", body: "output", parts: [verbPart(active, "运行命令")] }];
     }
     case "read":
       return [exploreRow(tool.id, { type: "read", path: firstOf(args, PATH_KEYS) }, active)];
@@ -757,7 +773,7 @@ export function toolActivityRows(tool: PresentableTool): ToolActivityRow[] {
       const paths = stat?.paths ?? [];
       const target = paths.length === 1 ? pathBase(paths[0]) : paths.length ? `${paths.length} 个文件` : "文件";
       return [{
-        key: tool.id, category: "edit", title: paths.join("\n") || undefined,
+        key: tool.id, category: "edit", title: paths.join("\n") || undefined, targets: paths.length ? paths : undefined,
         body: toolEditLines(tool, kind) ? "diff" : undefined,
         additions: stat?.additions, deletions: stat?.deletions,
         parts: [verbPart(active, editVerb(tool, args)), { text: " " }, { text: target, tone: paths.length === 1 ? "mono" : undefined }],
@@ -768,7 +784,7 @@ export function toolActivityRows(tool: PresentableTool): ToolActivityRow[] {
         const query = firstOf(args, ["query", "search_term", "q"]);
         return [{
           key: tool.id, category: "web",
-          parts: [{ text: active ? "正在搜索网页" : "已搜索网页", tone: "verb" }, ...(query ? [{ text: `：${compact(query, 80)}` }] : [])],
+          parts: [verbPart(active, "搜索网页"), ...(query ? [{ text: `：${compact(query, 80)}` }] : [])],
         }];
       }
       const url = firstOf(args, ["url", "href", "uri"]);
@@ -776,7 +792,7 @@ export function toolActivityRows(tool: PresentableTool): ToolActivityRow[] {
       if (pattern && tool.name.toLowerCase().includes("find_in_page")) {
         return [{
           key: tool.id, category: "browse", title: url || undefined,
-          parts: [{ text: active ? "正在页面中查找" : "已在页面中查找", tone: "verb" }, { text: `“${compact(pattern, 60)}”` }],
+          parts: [verbPart(active, "页面内查找"), { text: ` “${compact(pattern, 60)}”` }],
         }];
       }
       return [{
@@ -879,35 +895,108 @@ export function toolActivityText(row: ToolActivityRow): string {
   return row.parts.map((part) => part.text).join("");
 }
 
-const ACTIVITY_ORDER: ToolActivityCategory[] = ["tool", "edit", "explore", "command", "web", "browse"];
-
-const ACTIVITY_PHRASE: Record<ToolActivityCategory, (count: number, leading: boolean) => string> = {
-  tool: (n) => (n === 1 ? "调用了一个工具" : "调用了工具"),
-  edit: (n, leading) => (n === 1 ? "编辑了一个文件" : leading ? "编辑了文件" : "编辑了多个文件"),
-  explore: (_, leading) => (leading ? "已读取文件" : "读取文件"),
-  command: () => "运行了命令",
-  web: (_, leading) => (leading ? "已搜索网页" : "搜索了网页"),
-  browse: (n, leading) => (leading ? `已浏览 ${n} 个网页` : `浏览了 ${n} 个网页`),
-};
-
-let unitListFormat: Intl.ListFormat | null | undefined;
-
-function joinUnits(parts: string[]): string {
-  if (unitListFormat === undefined) {
-    try {
-      unitListFormat = new Intl.ListFormat("zh-CN", { type: "unit" });
-    } catch {
-      unitListFormat = null;
-    }
-  }
-  return unitListFormat ? unitListFormat.format(parts) : parts.join("");
+export interface ActivityCounts {
+  explore: number;
+  command: number;
+  edit: number;
+  tool: number;
+  web: number;
+  browse: number;
 }
 
-export function summarizeToolActivity(rows: ToolActivityRow[]): string {
-  const counts = new Map<ToolActivityCategory, number>();
-  for (const row of rows) counts.set(row.category, (counts.get(row.category) ?? 0) + 1);
-  const present = ACTIVITY_ORDER.filter((category) => counts.has(category));
-  return joinUnits(present.map((category, index) => ACTIVITY_PHRASE[category](counts.get(category) ?? 0, index === 0)));
+export function countActivity(rows: readonly ToolActivityRow[]): ActivityCounts {
+  const seen: Record<ToolActivityCategory, Set<string>> = {
+    explore: new Set(), command: new Set(), edit: new Set(), tool: new Set(), web: new Set(), browse: new Set(),
+  };
+  for (const row of rows) {
+    for (const target of row.targets?.length ? row.targets : [row.key]) seen[row.category].add(target);
+  }
+  return {
+    explore: seen.explore.size,
+    command: seen.command.size,
+    edit: seen.edit.size,
+    tool: seen.tool.size,
+    web: seen.web.size,
+    browse: seen.browse.size,
+  };
+}
+
+const ACTIVITY_PHRASE: Record<ToolActivityCategory, (count: number) => string> = {
+  explore: (n) => `探索 ${n} 个文件`,
+  command: (n) => `运行 ${n} 条命令`,
+  edit: (n) => `编辑 ${n} 个文件`,
+  tool: (n) => `调用 ${n} 个工具`,
+  web: (n) => `搜索 ${n} 次网页`,
+  browse: (n) => `浏览 ${n} 个网页`,
+};
+
+export function summarizeToolActivity(rows: readonly ToolActivityRow[], live = false): string {
+  const counts = countActivity(rows);
+  const order: ToolActivityCategory[] = [];
+  for (const row of rows) if (!order.includes(row.category)) order.push(row.category);
+  const phrases = order.filter((category) => counts[category] > 0).map((category) => ACTIVITY_PHRASE[category](counts[category]));
+  if (!phrases.length) return "";
+  phrases[0] = `${live ? "正在" : "已"}${phrases[0]}`;
+  return phrases.join("，");
+}
+
+export function countFailedTools(tools: readonly PresentableTool[]): number {
+  return new Set(tools.filter((tool) => tool.status === "failed").map((tool) => tool.id)).size;
+}
+
+export function mergeRepeatedReads<T extends { row: ToolActivityRow; tool: PresentableTool }>(
+  entries: readonly T[],
+): Array<T & { tools: PresentableTool[] }> {
+  const out: Array<T & { tools: PresentableTool[] }> = [];
+  const byKey = new Map<string, number>();
+  for (const entry of entries) {
+    const key = entry.row.mergeKey;
+    const at = key ? byKey.get(key) : undefined;
+    if (at == null) {
+      if (key) byKey.set(key, out.length);
+      out.push({ ...entry, tools: [entry.tool] });
+      continue;
+    }
+    const merged = out[at];
+    const tools = [...merged.tools, entry.tool];
+    const count = tools.length;
+    const base = merged.row.parts.filter((part) => part.tone !== "muted" || !part.text.endsWith(" 处"));
+    const representative = tools.find((tool) => tool.status === "running" || tool.status === "pending")
+      ?? tools.find((tool) => tool.status === "failed")
+      ?? entry.tool;
+    const active = representative.status === "running" || representative.status === "pending";
+    const parts = base.map((part, index) => (index === 0 && part.tone === "verb" ? { ...part, text: active ? "正在读取" : "读取" } : part));
+    out[at] = {
+      ...merged,
+      tool: representative,
+      tools,
+      row: { ...merged.row, count, parts: [...parts, { text: ` · ${count} 处`, tone: "muted" }] },
+    };
+  }
+  return out;
+}
+
+export interface TurnHeaderStats {
+  explore: number;
+  command: number;
+  agents: number;
+}
+
+export function formatTurnHeader(status: string, durationMs: number | undefined, stats: TurnHeaderStats): string {
+  const duration = durationMs == null ? "" : formatTurnDuration(durationMs);
+  const lead = status === "failed" ? "执行失败"
+    : status === "cancelled" || status === "canceled" ? "已取消"
+      : status === "interrupted" || status === "aborted" ? "已中断"
+        : duration ? "已工作" : "工作过程";
+  const first = status === "failed" || status === "cancelled" || status === "canceled" || status === "interrupted" || status === "aborted"
+    ? [lead, duration]
+    : [duration ? `${lead} ${duration}` : lead];
+  return [
+    ...first,
+    stats.explore ? `探索 ${stats.explore} 个文件` : "",
+    stats.command ? `运行 ${stats.command} 条命令` : "",
+    stats.agents ? `${stats.agents} 个子代理` : "",
+  ].filter(Boolean).join(" · ");
 }
 
 export function reasoningSummaryTitle(text: string): string {

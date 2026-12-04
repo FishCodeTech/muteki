@@ -4,41 +4,9 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "../utils/cn";
 import { useReducedMotion } from "../utils/reducedMotion";
-import type { IconName } from "../icons/iconNames";
+import { Icon, type IconName } from "../icons/Icon";
 import { EASE_OUT, SPRING_PANEL } from "./motion";
 import { Portal } from "./Portal";
-
-function ToastSvg({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
-  const props = {
-    width: size,
-    height: size,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.5,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true as const,
-    className,
-    style: { flex: "none", display: "inline-flex" } as const,
-  };
-  switch (name) {
-    case "checkCircle":
-      return <svg {...props}><circle cx="12" cy="12" r="10" /><path d="m9 12 2 2 4-4" /></svg>;
-    case "circleAlert":
-      return <svg {...props}><circle cx="12" cy="12" r="10" /><line x1="12" x2="12" y1="8" y2="12" /><line x1="12" x2="12.01" y1="16" y2="16" /></svg>;
-    case "alert":
-      return <svg {...props}><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>;
-    case "cpu":
-      return <svg {...props}><rect width="16" height="16" x="4" y="4" rx="2" /><rect width="6" height="6" x="9" y="9" rx="1" /><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2" /></svg>;
-    case "download":
-      return <svg {...props}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" /></svg>;
-    case "x":
-      return <svg {...props}><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
-    default:
-      return <svg {...props}><circle cx="12" cy="12" r="10" /><path d="M12 16v-4" /><path d="M12 8h.01" /></svg>;
-  }
-}
 
 export type ToastTone = "neutral" | "success" | "danger" | "warning" | "info";
 
@@ -143,7 +111,7 @@ function ToastCard({ item }: { item: ToastItem }) {
       data-tone={item.tone}
       className="pointer-events-auto flex w-[340px] max-w-[calc(100vw-32px)] items-start gap-2.5 rounded-[12px] bg-cx-overlay px-3.5 py-3 shadow-cx-pop dark:shadow-[var(--ui-sheen),var(--cx-shadow-pop)]"
     >
-      <ToastSvg name={item.icon ?? tone.icon} size={16} className={cn("mt-[2px] shrink-0", tone.className)} />
+      <Icon name={item.icon ?? tone.icon} size={16} className={cn("mt-[2px] shrink-0", tone.className)} />
       <div className="min-w-0 flex-1">
         <p className="text-cx-sm font-medium leading-5 text-cx-fg">{item.title}</p>
         {item.description ? <p className="mt-0.5 text-cx-xs leading-5 text-cx-fg-3">{item.description}</p> : null}
@@ -163,7 +131,7 @@ function ToastCard({ item }: { item: ToastItem }) {
         onClick={() => dismissToast(item.id)}
         className="-mr-1 grid size-5 shrink-0 place-items-center rounded text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"
       >
-        <ToastSvg name="x" size={12} />
+        <Icon name="x" size={12} />
       </button>
     </div>
   );

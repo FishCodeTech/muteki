@@ -9,6 +9,7 @@ import { requestThreadCompact } from "@/lib/useConversation";
 import { fetchComposerCapabilities, type ComposerCapabilityContext } from "@/lib/composerCapabilities";
 import { compactNumber, relativeTime } from "../chat/composer/format";
 import { ProgressRing } from "../chat/composer/ProgressRing";
+import { CompactionHistoryLink, CompactionHistoryPage, ZoneBar, ZoneLegend } from "./ContextWindowParts";
 
 const STATUS_LABEL: Record<ContextWindowState["compact_status"], string> = {
   idle: "",
@@ -160,11 +161,21 @@ function MeterDetails({
   const level = levelOf(pct);
   const unsupported = usageSupported === false && total == null && limit == null;
   const running = compacting || compactStatus === "running";
+  const [activeZone, setActiveZone] = useState<string | null>(null);
+  const [page, setPage] = useState<"main" | "history">("main");
+  const historyOpen = page === "history" && compacted.length > 0;
+  const sortedZones = zones.slice().sort((a, b) => b.tokens - a.tokens);
   const compactReason = compactCommand.state === "unavailable" || compactCommand.state === "error"
     ? compactCommand.reason : "";
 
+  const panel = "transition-[transform,opacity] duration-[260ms] ease-cx-out motion-reduce:transition-none";
   return (
-    <div className="flex flex-col gap-3">
+    <div className={cn("relative overflow-hidden", compacted.length > 0 && "min-h-[340px]")}>
+    <div
+      inert={historyOpen}
+      aria-hidden={historyOpen}
+      className={cn("flex flex-col gap-3", panel, historyOpen && "pointer-events-none -translate-x-6 opacity-0")}
+    >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-cx-sm font-semibold text-cx-fg">上下文窗口</h3>
         <div className="flex items-center gap-2">
@@ -188,14 +199,16 @@ function MeterDetails({
             {limit != null ? `上限 ${compactNumber(limit)}` : "上限未知"}
           </span>
         </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-cx-hover">
-          {pct != null ? (
-            <div
-              className={cn("h-full w-full origin-left rounded-full transition-transform duration-[240ms] ease-cx-out", LEVEL_BAR[level])}
-              style={{ transform: `scaleX(${Math.max(0, Math.min(100, pct)) / 100})` }}
-            />
-          ) : null}
-        </div>
+        <ZoneBar
+          zones={sortedZones}
+          total={total}
+          limit={limit}
+          barClass={LEVEL_BAR[level]}
+          running={running}
+          active={activeZone}
+          onActive={setActiveZone}
+          label={pct != null ? `上下文窗口已占用 ${pct}%` : "上下文窗口用量未知"}
+        />
         {pct != null ? (
           <p className={cn("text-cx-xs", level === "ok" ? "text-cx-fg-3" : cn("font-medium", LEVEL_TEXT[level]))}>
             已占用 {pct}%{level === "danger" ? "，即将达到上限" : level === "warn" ? "，接近上限" : ""}
@@ -217,15 +230,10 @@ function MeterDetails({
         ) : null}
       </div>
 
-      {zones.length > 0 ? (
-        <dl className="flex flex-col gap-1 border-t border-cx-border-subtle pt-2.5">
-          {zones.map((zone) => (
-            <div key={zone.label} className="flex items-center justify-between text-cx-xs">
-              <dt className="capitalize text-cx-fg-3">{zone.label}</dt>
-              <dd className="cx-tabular font-cx-mono text-cx-fg-2">{compactNumber(zone.tokens)}</dd>
-            </div>
-          ))}
-        </dl>
+      {sortedZones.some((z) => z.tokens > 0) ? (
+        <div className="border-t border-cx-border-subtle pt-2.5">
+          <ZoneLegend zones={sortedZones} active={activeZone} onActive={setActiveZone} />
+        </div>
       ) : null}
 
       <div className="flex flex-col gap-2 border-t border-cx-border-subtle pt-2.5">
@@ -249,31 +257,24 @@ function MeterDetails({
           ) : null}
           {compactError ? <p className="text-cx-xs text-cx-danger">{compactError}</p> : null}
           {compacted.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-cx-xs font-medium text-cx-fg-4">压缩历史</span>
-              {compacted.slice().reverse().map((rec, i) => (
-                <div key={i} className="rounded-lg bg-cx-bg-subtle px-2.5 py-1.5 text-cx-xs shadow-[0_0_0_1px_var(--cx-border-subtle)]">
-                  <div className="flex items-center gap-1.5 text-cx-xs text-cx-fg-3">
-                    <span>{rec.trigger === "auto" ? "自动压缩" : "手动压缩"}</span>
-                    <span className={rec.status === "failed" ? "text-cx-danger" : "text-cx-fg-4"}>
-                      {rec.status === "failed" ? "失败"
-                        : rec.status === "interrupted" ? "已中断"
-                          : rec.confirmed === false ? "结果未确认（引擎未上报压缩结果）" : "完成"}
-                    </span>
-                  </div>
-                  {rec.summary ? <p className="mt-0.5 line-clamp-3 leading-snug text-cx-fg-2" title={rec.summary}>{rec.summary}</p> : null}
-                  {rec.message ? <p className="mt-0.5 leading-snug text-cx-fg-3">{rec.message}</p> : null}
-                  <div className="cx-tabular mt-0.5 flex items-center gap-2 font-cx-mono text-cx-xs text-cx-fg-4">
-                    {rec.tokens_before != null ? (
-                      <span>{compactNumber(rec.tokens_before)} → {rec.tokens_after != null ? compactNumber(rec.tokens_after) : "?"}</span>
-                    ) : null}
-                    {rec.occurred_at ? <span>{relativeTime(rec.occurred_at)}</span> : null}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <CompactionHistoryLink records={compacted} onOpen={() => setPage("history")} />
           ) : null}
       </div>
+    </div>
+    {compacted.length > 0 ? (
+      <div
+        inert={!historyOpen}
+        aria-hidden={!historyOpen}
+        className={cn("absolute inset-0", panel, !historyOpen && "pointer-events-none translate-x-6 opacity-0")}
+      >
+        <CompactionHistoryPage
+          records={compacted}
+          limit={limit}
+          freshLatest={historyOpen && compactStatus === "done"}
+          onBack={() => setPage("main")}
+        />
+      </div>
+    ) : null}
     </div>
   );
 }
@@ -320,7 +321,7 @@ function ContextRingTrigger({
       offset={8}
       initialFocus="none"
       ariaLabel="上下文窗口"
-      className="w-[280px] p-3.5"
+      className="w-[320px] max-w-[calc(100vw-24px)] p-3.5"
       trigger={(
         <button
           type="button"
@@ -330,8 +331,8 @@ function ContextRingTrigger({
           data-level={level}
           {...hoverHandlers}
           className={cn(
-            "cx-press relative inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl hover:bg-cx-hover data-[state=open]:bg-cx-active",
-            pct != null ? "px-2" : "w-8",
+            "cx-press relative inline-flex h-6 shrink-0 items-center justify-center gap-1.5 rounded-[7px] hover:bg-cx-hover data-[state=open]:bg-cx-active",
+            pct != null ? "px-1.5" : "w-6",
             "outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]",
             LEVEL_TEXT[level],
             className,

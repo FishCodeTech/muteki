@@ -158,12 +158,13 @@ export function latestDiffArtifact(
 
 export async function fetchWorktreeDiff(
   threadId: string,
-  options: { path?: string; staging?: DiffStaging; baseline?: "worktree" | "branch"; base?: string; signal?: AbortSignal } = {},
+  options: { path?: string; staging?: DiffStaging; baseline?: "worktree" | "branch"; base?: string; summary?: boolean; signal?: AbortSignal } = {},
 ): Promise<WorktreeDiffResponse> {
   const params = new URLSearchParams();
   if (options.baseline && options.baseline !== "worktree") params.set("baseline", options.baseline);
   if (options.base) params.set("base", options.base);
   if (options.path) params.set("path", options.path);
+  if (options.summary) params.set("summary", "true");
   if (options.staging && options.staging !== "both" && options.staging !== "artifact") {
     params.set("staging", options.staging);
   }

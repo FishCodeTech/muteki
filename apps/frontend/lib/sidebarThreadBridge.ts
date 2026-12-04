@@ -6,7 +6,7 @@ import { conversationStorageScope, subscribeConversationStorageScope } from "./c
 import type { InboxPlacement } from "./sidebarInbox";
 
 export type SidebarThreadCommand =
-  | { kind: "pin" | "unpin" | "settle" | "unsettle" | "wake" }
+  | { kind: "pin" | "unpin" | "wake" }
   | { kind: "snooze"; until: number }
   | { kind: "filter-project"; projectId: string | null };
 

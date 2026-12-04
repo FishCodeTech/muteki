@@ -20,6 +20,7 @@ use std::{
 
 const SCHEMA_VERSION: &str = "muteki-src-debug-bundle.v1";
 const TRAFFIC_BODY_CHAR_LIMIT: usize = 4096;
+const EVENT_TEXT_CHAR_LIMIT: usize = 8192;
 const LOG_TAIL_LINES: usize = 2000;
 const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
 const EVENT_QUERY_CHUNK_SIZE: usize = 500;
@@ -66,6 +67,19 @@ struct ChatEventRow {
     payload: String,
 }
 
+#[derive(Default)]
+struct OmittedStreamingEvents {
+    message_deltas: u64,
+    partial_reasoning: u64,
+    agent_deltas: u64,
+}
+
+impl OmittedStreamingEvents {
+    fn total(&self) -> u64 {
+        self.message_deltas + self.partial_reasoning + self.agent_deltas
+    }
+}
+
 struct SnapshotData {
     target_task: Value,
     is_historical: bool,
@@ -77,6 +91,7 @@ struct SnapshotData {
     run_ids: BTreeSet<String>,
     command_ids: BTreeSet<String>,
     chat_events: Vec<ChatEventRow>,
+    omitted_streaming_events: OmittedStreamingEvents,
 }
 
 fn secret_key_regex() -> &'static Regex {
@@ -168,7 +183,18 @@ fn is_secret_header_name(name: &str) -> bool {
 fn is_large_text_key(lower: &str) -> bool {
     matches!(
         lower,
-        "body" | "raw" | "request_body" | "response_body" | "html" | "content"
+        "body"
+            | "raw"
+            | "request_body"
+            | "response_body"
+            | "html"
+            | "content"
+            | "output"
+            | "result"
+            | "text"
+            | "stdout"
+            | "stderr"
+            | "reasoning_summary"
     )
 }
 
@@ -199,10 +225,18 @@ pub fn redact_text(input: &str, max_chars: Option<usize>) -> String {
 }
 
 pub fn scrub_value(value: &Value, cap_large: bool) -> Value {
-    scrub_inner(value, cap_large, "")
+    scrub_inner(
+        value,
+        cap_large.then_some(TRAFFIC_BODY_CHAR_LIMIT),
+        "",
+    )
 }
 
-fn scrub_inner(value: &Value, cap_large: bool, parent_key: &str) -> Value {
+fn scrub_value_with_limit(value: &Value, large_limit: Option<usize>) -> Value {
+    scrub_inner(value, large_limit, "")
+}
+
+fn scrub_inner(value: &Value, large_limit: Option<usize>, parent_key: &str) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
@@ -215,7 +249,7 @@ fn scrub_inner(value: &Value, cap_large: bool, parent_key: &str) -> Value {
                         out.insert(k.clone(), Value::String("<REDACTED>".to_owned()));
                     }
                 } else {
-                    out.insert(k.clone(), scrub_inner(v, cap_large, k));
+                    out.insert(k.clone(), scrub_inner(v, large_limit, k));
                 }
             }
             Value::Object(out)
@@ -223,21 +257,21 @@ fn scrub_inner(value: &Value, cap_large: bool, parent_key: &str) -> Value {
         Value::Array(items) => {
             if items.len() == 2 && items[0].as_str().is_some_and(is_secret_header_name) {
                 Value::Array(vec![
-                    scrub_inner(&items[0], cap_large, parent_key),
+                    scrub_inner(&items[0], large_limit, parent_key),
                     Value::String("<REDACTED>".to_owned()),
                 ])
             } else {
                 Value::Array(
                     items
                         .iter()
-                        .map(|item| scrub_inner(item, cap_large, parent_key))
+                        .map(|item| scrub_inner(item, large_limit, parent_key))
                         .collect(),
                 )
             }
         }
         Value::String(text) => {
-            let limit = if cap_large && is_large_text_key(&parent_key.to_ascii_lowercase()) {
-                Some(TRAFFIC_BODY_CHAR_LIMIT)
+            let limit = if is_large_text_key(&parent_key.to_ascii_lowercase()) {
+                large_limit
             } else {
                 None
             };
@@ -799,11 +833,22 @@ fn collect_snapshot_data(
     }
 
     let mut chat_events = Vec::new();
+    let mut omitted_streaming_events = OmittedStreamingEvents::default();
     let thread_list: Vec<String> = thread_ids.iter().cloned().collect();
     for chunk in thread_list.chunks(EVENT_QUERY_CHUNK_SIZE) {
         let placeholders = vec!["?"; chunk.len()].join(",");
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM chat_events WHERE thread_id IN ({placeholders}) AND event_type = 'core.message.delta'"
+        );
+        let delta_count: i64 = conn.query_row(
+            &count_sql,
+            params_from_iter(chunk.iter()),
+            |row| row.get(0),
+        )?;
+        omitted_streaming_events.message_deltas += delta_count.max(0) as u64;
+
         let sql = format!(
-            "SELECT seq, thread_id, turn_id, stream_seq, event_id, event_type, payload FROM chat_events WHERE thread_id IN ({placeholders}) ORDER BY seq ASC"
+            "SELECT seq, thread_id, turn_id, stream_seq, event_id, event_type, payload FROM chat_events WHERE thread_id IN ({placeholders}) AND event_type != 'core.message.delta' ORDER BY seq ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
@@ -814,11 +859,36 @@ fn collect_snapshot_data(
                 stream_seq: row.get(3)?,
                 event_id: row.get(4)?,
                 event_type: row.get(5)?,
-                payload: row.get(6)?,
+                payload: crate::store::decode_chat_event_raw(row.get_ref(6)?)?,
             })
         })?;
         for row in rows {
-            chat_events.push(row?);
+            let row = row?;
+            if row.event_type == "core.reasoning.summary" {
+                if row.payload.contains("\"partial\":true")
+                    && serde_json::from_str::<Value>(&row.payload)
+                        .ok()
+                        .is_some_and(|v| {
+                            v["payload"]["partial"] == true || v["partial"] == true
+                        })
+                {
+                    omitted_streaming_events.partial_reasoning += 1;
+                    continue;
+                }
+            } else if row.event_type == "core.agent.event" {
+                if row.payload.contains("\"type\":\"delta\"")
+                    && serde_json::from_str::<Value>(&row.payload)
+                        .ok()
+                        .is_some_and(|v| {
+                            v["payload"]["event"]["type"] == "delta"
+                                || v["payload"]["type"] == "delta"
+                        })
+                {
+                    omitted_streaming_events.agent_deltas += 1;
+                    continue;
+                }
+            }
+            chat_events.push(row);
         }
     }
     chat_events.sort_by_key(|event| event.seq);
@@ -834,6 +904,7 @@ fn collect_snapshot_data(
         run_ids,
         command_ids,
         chat_events,
+        omitted_streaming_events,
     }))
 }
 
@@ -952,13 +1023,14 @@ pub fn build_debug_archive(
         }
     }
 
-    let mut chat_events_out = Vec::with_capacity(snapshot.chat_events.len());
+    let chat_event_count = snapshot.chat_events.len();
+    let mut events_jsonl = String::new();
     for event in &snapshot.chat_events {
         let payload = match serde_json::from_str::<Value>(&event.payload) {
-            Ok(parsed) => scrub_value(&parsed, false),
-            Err(_) => Value::String(redact_text(&event.payload, Some(TRAFFIC_BODY_CHAR_LIMIT))),
+            Ok(parsed) => scrub_value_with_limit(&parsed, Some(EVENT_TEXT_CHAR_LIMIT)),
+            Err(_) => Value::String(redact_text(&event.payload, Some(EVENT_TEXT_CHAR_LIMIT))),
         };
-        chat_events_out.push(json!({
+        let row = json!({
             "seq": event.seq,
             "thread_id": event.thread_id,
             "turn_id": event.turn_id,
@@ -966,7 +1038,11 @@ pub fn build_debug_archive(
             "event_id": event.event_id,
             "event_type": event.event_type,
             "payload": payload,
-        }));
+        });
+        let line = serde_json::to_string(&row)
+            .map_err(|e| DebugExportError::Internal(format!("serialize chat_event: {e}")))?;
+        events_jsonl.push_str(&line);
+        events_jsonl.push('\n');
     }
 
     let mut related_docs_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1072,6 +1148,12 @@ pub fn build_debug_archive(
         .map(|(k, v)| (k.clone(), v.len()))
         .collect();
 
+    let omitted_streaming = json!({
+        "total": snapshot.omitted_streaming_events.total(),
+        "message_deltas": snapshot.omitted_streaming_events.message_deltas,
+        "partial_reasoning": snapshot.omitted_streaming_events.partial_reasoning,
+        "agent_deltas": snapshot.omitted_streaming_events.agent_deltas,
+    });
     let exported_at = chrono::Utc::now().to_rfc3339();
     let summary = json!({
         "schema": SCHEMA_VERSION,
@@ -1082,12 +1164,14 @@ pub fn build_debug_archive(
         "historical": snapshot.is_historical,
         "scope": "src_task",
         "traffic_body_char_limit": TRAFFIC_BODY_CHAR_LIMIT,
+        "event_text_char_limit": EVENT_TEXT_CHAR_LIMIT,
         "log_tail_lines": LOG_TAIL_LINES,
         "src_collections": src_collection_counts,
         "related_collections": related_collection_counts,
         "thread_count": exported_threads.len(),
         "run_ids": snapshot.run_ids.iter().cloned().collect::<Vec<_>>(),
-        "chat_event_count": chat_events_out.len(),
+        "chat_event_count": chat_event_count,
+        "omitted_streaming_events": omitted_streaming,
         "included_logs": included_logs,
         "threads_overview": threads_overview,
     });
@@ -1098,7 +1182,8 @@ pub fn build_debug_archive(
         "src_collection_count": src_docs_map.len(),
         "src_document_count": src_doc_count,
         "thread_count": exported_threads.len(),
-        "chat_event_count": chat_events_out.len(),
+        "chat_event_count": chat_event_count,
+        "omitted_streaming_event_count": snapshot.omitted_streaming_events.total(),
         "related_document_count": related_doc_count,
         "included_log_count": log_entries.len(),
     });
@@ -1109,13 +1194,6 @@ pub fn build_debug_archive(
         .map_err(|e| DebugExportError::Internal(format!("serialize src_documents: {e}")))?;
     let threads_bytes = serde_json::to_vec(&exported_threads)
         .map_err(|e| DebugExportError::Internal(format!("serialize conversation_threads: {e}")))?;
-    let mut events_jsonl = String::new();
-    for event in &chat_events_out {
-        let line = serde_json::to_string(event)
-            .map_err(|e| DebugExportError::Internal(format!("serialize chat_event: {e}")))?;
-        events_jsonl.push_str(&line);
-        events_jsonl.push('\n');
-    }
     let related_bytes = serde_json::to_vec(&related_docs_map)
         .map_err(|e| DebugExportError::Internal(format!("serialize related_documents: {e}")))?;
 

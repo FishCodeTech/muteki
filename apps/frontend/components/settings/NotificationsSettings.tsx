@@ -7,6 +7,7 @@ import { desktopChatBridge } from '@/lib/desktopChatBridge';
 import { conversationStorageScope, subscribeConversationStorageScope } from '@/lib/conversationStorageScope';
 import { useNativeDesktopState } from '@/lib/nativeDesktop';
 import { useLang } from '@/lib/i18n';
+import { apiFetch } from '@/lib/serviceAuth';
 import {
   defaultNotificationPrefs, readNotificationDelivery, readNotificationPermissionStatus, readNotificationPrefs,
   requestNotificationPermissionStatus, subscribeNotificationDelivery, subscribeNotificationPrefs, unlockNotificationAudio,
@@ -15,8 +16,8 @@ import {
 import { SettingsNote, SettingsRow, SettingsSection } from './primitives';
 
 const MODES: Array<{ value: NotificationMode; label: [string, string]; hint: [string, string] }> = [
-  { value: 'notifications', label: ['系统通知', 'System notifications'], hint: ['对话完成、需要审批或等待输入时弹出系统通知。', 'Show a desktop notification when a chat finishes, needs approval, or waits for input.'] },
-  { value: 'notifications-and-sound', label: ['通知和提示音', 'Notifications and sound'], hint: ['同时播放一声简短提示音。', 'Also play a short sound.'] },
+  { value: 'notifications-and-sound', label: ['通知和提示音', 'Notifications and sound'], hint: ['弹出系统通知并播放提示音。', 'Show a desktop notification and play a sound.'] },
+  { value: 'notifications', label: ['系统通知', 'System notifications'], hint: ['仅弹出系统通知，不播放提示音。', 'Show a desktop notification without playing a sound.'] },
   { value: 'sound', label: ['仅提示音', 'Sound only'], hint: ['不弹通知，只播放提示音。', 'Play a sound without a notification.'] },
   { value: 'off', label: ['关闭', 'Off'], hint: ['只在侧栏活动视图里提示。', 'Only show items in the sidebar activity view.'] },
 ];
@@ -66,8 +67,8 @@ export function NotificationsSettings() {
   const loadWhChannels = useCallback(async (tid: string) => {
     if (!tid) return;
     try {
-      const resp = await fetch(`/api/src/tasks/${encodeURIComponent(tid)}/queries/src.notify.channel.list`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-muteki-csrf': '1' }, body: JSON.stringify({}),
+      const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(tid)}/queries/src.notify.channel.list`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
       });
       if (!resp.ok) return;
       const d = await resp.json() as { channels?: Array<Record<string, unknown>> };
@@ -76,7 +77,7 @@ export function NotificationsSettings() {
   }, []);
 
   useEffect(() => {
-    void fetch('/api/src/tasks').then((r) => (r.ok ? r.json() : null)).then((d: Array<{ task_id: string; title: string }> | { tasks?: Array<{ task_id: string; title: string }> } | null) => {
+    void apiFetch('/api/src/tasks').then((r) => (r.ok ? r.json() : null)).then((d: Array<{ task_id: string; title: string }> | { tasks?: Array<{ task_id: string; title: string }> } | null) => {
       const list = Array.isArray(d) ? d : (d?.tasks ?? []);
       setSrcTasks(list);
       if (list[0]?.task_id) {
@@ -86,7 +87,7 @@ export function NotificationsSettings() {
     }).catch(() => {});
   }, [loadWhChannels]);
 
-  useEffect(() => { setPrefs(readNotificationPrefs()); return subscribeNotificationPrefs(setPrefs); }, []);
+  useEffect(() => { setPrefs(readNotificationPrefs()); return subscribeNotificationPrefs(setPrefs); }, [scope]);
   useEffect(() => {
     mounted.current = true;
     const gen = generation;
@@ -134,6 +135,7 @@ export function NotificationsSettings() {
 
   const testNotification = useCallback(async () => {
     if (busy.current || !mounted.current || scope !== conversationStorageScope()) return;
+    unlockNotificationAudio();
     busy.current = true; setTesting(true); setTestFeedback(null);
     const id = ++generation.current, owner = scope;
     const current = () => mounted.current && id === generation.current && owner === conversationStorageScope();
@@ -187,7 +189,7 @@ export function NotificationsSettings() {
           {native && bridge?.openPermissionSettings ? <Button variant="ghost" onClick={() => { const owner = scope; void bridge.openPermissionSettings?.('notifications').catch(error => { if (mounted.current && owner === conversationStorageScope()) setPermissionNote(error instanceof Error ? error.message : String(error)); }); }}>{t('系统设置', 'System settings')}</Button> : null}
           <Button variant="secondary" loading={requesting} disabled={requesting || testing || permission === 'unsupported' || (!native && permission === 'granted')} onClick={() => void requestPermission()}>{native && (permission === 'granted' || permission === 'denied') ? t('更改选择', 'Change choice') : t('允许通知', 'Allow')}</Button>
         </div>} />
-      {native ? <SettingsRow title={t('系统通知权限', 'System notification permission')} description={systemPermission === 'granted' ? t('系统已允许', 'Allowed by the system') : systemPermission === 'denied' ? t('系统已拒绝，请在系统设置中更改', 'Denied by the system; change it in system settings') : systemPermission === 'default' ? t('系统尚未收到授权选择', 'No system authorization choice yet') : systemPermission === 'provisional' ? t('系统仅允许静默通知', 'Only quiet notifications are allowed') : systemPermission === 'ephemeral' ? t('系统临时允许通知', 'Notifications are temporarily allowed') : t('系统状态未知', 'System status unknown')} >{systemDiagnostic ? <details><summary>{t('系统诊断', 'System diagnostic')}</summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(systemDiagnostic, null, 2)}</pre></details> : null}</SettingsRow> : null}
+      {native ? <SettingsRow title={t('系统通知权限', 'System notification permission')} description={systemPermission === 'granted' ? ((systemDiagnostic as { soundSettingRaw?: number } | null)?.soundSettingRaw === 1 ? t('系统已允许（系统通知声音已关闭，提示音将改由应用播放）', 'Allowed by the system (system notification sound is off; app cue will be used)') : t('系统已允许', 'Allowed by the system')) : systemPermission === 'denied' ? t('系统已拒绝，请在系统设置中更改', 'Denied by the system; change it in system settings') : systemPermission === 'default' ? t('系统尚未收到授权选择', 'No system authorization choice yet') : systemPermission === 'provisional' ? t('系统仅允许静默通知', 'Only quiet notifications are allowed') : systemPermission === 'ephemeral' ? t('系统临时允许通知', 'Notifications are temporarily allowed') : t('系统状态未知', 'System status unknown')} >{systemDiagnostic ? <details><summary>{t('系统诊断', 'System diagnostic')}</summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(systemDiagnostic, null, 2)}</pre></details> : null}</SettingsRow> : null}
       <SettingsRow title={t('测试系统通知', 'Test system notifications')}
         description={t('发送一条测试通知，不受提醒方式和静默时段影响。请先允许此工作台发送通知。', 'Send a test notification regardless of alert style or quiet hours. Allow workspace notifications first.')}
         control={<Button variant="secondary" loading={testing} disabled={testing || requesting || permission !== 'granted'} onClick={() => void testNotification()}>{t('发送测试通知', 'Send test notification')}</Button>} />
@@ -286,9 +288,9 @@ export function NotificationsSettings() {
                     ...(whSmtpUser.trim() ? { smtp_username: whSmtpUser.trim() } : {}),
                   } : {}),
                 };
-                const resp = await fetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.channel.save`, {
+                const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.channel.save`, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'x-muteki-csrf': '1' },
+                  headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify(payload),
                 });
                 const d = await resp.json().catch(() => ({})) as { state?: string; error?: { message?: string } };
@@ -327,9 +329,9 @@ export function NotificationsSettings() {
                   onClick={async () => {
                     setWhBusy(true);
                     try {
-                      const resp = await fetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.flush_carryover`, {
+                      const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.flush_carryover`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'x-muteki-csrf': '1' },
+                        headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ channel_id: ch.channel_id }),
                       });
                       const d = await resp.json().catch(() => ({})) as { state?: string; error?: { message?: string }; output?: { flushed_count?: number }; result?: { flushed_count?: number } };
@@ -355,9 +357,9 @@ export function NotificationsSettings() {
                   setWhBusy(true);
                   setWhNotice('');
                   try {
-                    const resp = await fetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.test`, {
+                    const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(whTaskId)}/commands/src.notify.test`, {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json', 'x-muteki-csrf': '1' },
+                      headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ channel_id: ch.channel_id }),
                     });
                     const d = await resp.json().catch(() => ({})) as { state?: string; error?: { message?: string }; output?: { status_code?: number }; result?: { status_code?: number } };

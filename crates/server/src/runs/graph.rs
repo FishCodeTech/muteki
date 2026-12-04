@@ -512,6 +512,12 @@ pub fn graph_dir(state: &AppState, run_id: &str) -> PathBuf {
         .join(encode_run_id(run_id))
 }
 
+pub fn src_task_graph_dir(state: &AppState, task_id: &str) -> PathBuf {
+    native_chat::state_dir(state)
+        .join("src-graphs")
+        .join(encode_run_id(task_id))
+}
+
 #[cfg(test)]
 mod false_positive_tests {
     use super::*;
@@ -874,6 +880,18 @@ impl SharedGraph {
         Self::open_at(db_path)
     }
 
+    pub fn open_for_src_task(state: &AppState, task_id: &str) -> Result<Self, String> {
+        let dir = src_task_graph_dir(state, task_id);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let db_path = dir.join("shared_graph.db");
+        Self::open_at(db_path)
+    }
+
     pub fn open_at(db_path: PathBuf) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -883,6 +901,12 @@ impl SharedGraph {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap_or(1);
+        if page_count == 0 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
         }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;

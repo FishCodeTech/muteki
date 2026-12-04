@@ -159,6 +159,14 @@ pub async fn update_threads(s: &Arc<AppState>, caller: &str, args: &Value) -> Re
 
     let mut outcomes = Vec::<Value>::new();
     for target in &targets {
+        if let Err(error) = control::check_target(s, caller, target, &control::Grant::standard()) {
+            outcomes.push(json!({
+                "thread_id": target,
+                "ok": false,
+                "error": error,
+            }));
+            continue;
+        }
         let Ok(doc) = chat::load(s, target) else {
             outcomes.push(json!({
                 "thread_id": target,
@@ -342,6 +350,7 @@ pub fn record_review(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Va
         caller,
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     );
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     let summary = args["summary"].as_str().map(str::trim).unwrap_or("");
     if summary.is_empty() {
         return Err(json!({
@@ -498,6 +507,14 @@ pub async fn delete_threads(s: &Arc<AppState>, caller: &str, args: &Value) -> Re
 
     let mut outcomes = Vec::<Value>::new();
     for target in &targets {
+        if let Err(error) = control::check_target(s, caller, target, &control::Grant::standard()) {
+            outcomes.push(json!({
+                "thread_id": target,
+                "ok": false,
+                "error": error,
+            }));
+            continue;
+        }
         let Ok(doc) = chat::load(s, target) else {
             outcomes.push(json!({"thread_id": target, "ok": false, "error": "thread not found"}));
             continue;

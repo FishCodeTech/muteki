@@ -6,7 +6,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { readChatPreferences } from "@/lib/chatPreferences";
 import { cn } from "@/lib/cn";
 import { Badge, Button, Callout, EASE_OUT, IconButton, Spinner, Tooltip, toast, useReducedMotion } from "@muteki/ui";
-import { formatMessageTime } from "@/components/chat/timeline/MessageActions";
+import { MessageActionBar, MessageVersionSwitcher, formatMessageFullTime, formatMessageTime } from "@/components/chat/timeline/MessageActions";
 import { MessageCompletionTime } from "@/components/chat/timeline/MessageCompletionTime";
 import { ChangedFilesCard } from "@/components/chat/timeline/ChangedFilesCard";
 import { SourceChips } from "@/components/chat/timeline/SourceChips";
@@ -34,7 +34,8 @@ import type {
   ConversationMessage as ConversationMessageRecord,
   ConversationStreamStatus,
 } from "@/lib/useConversation";
-import { allCredentialModels, fetchTurnProcess, sendConversationCommand } from "@/lib/useConversation";
+import type { ConversationTurnMessages } from "@/lib/useConversation";
+import { allCredentialModels, fetchTurnMessages, fetchTurnProcess, sendConversationCommand } from "@/lib/useConversation";
 import type { DrawerDetailPayload } from "./ConversationDetailsDrawer";
 import {
   buildConversationTurnChangesMap,
@@ -108,7 +109,7 @@ export interface ConversationTimelineProps {
   onUserInputResolve: (payload: UserInputResolvePayload) => void | Promise<boolean>;
   threadId?: string;
   onRetryTurn?: (turnId: string) => void;
-  onEditTurn?: (turnId: string, text: string) => void;
+  onEditTurn?: (turnId: string, text: string) => Promise<boolean>;
   onRewindTurn?: (turnId: string) => void;
   onContinueTurn?: () => void;
   onForkTurn?: (turnId?: string) => void;
@@ -138,7 +139,6 @@ export interface ConversationTimelineProps {
   }) => void;
   annotations?: MessageAnnotationMark[];
   rewindDisabled?: boolean;
-  rewindReason?: string;
   showSuperseded?: boolean;
   onToggleSuperseded?: () => void;
   supersededTurns?: ConversationView["turns"];
@@ -152,6 +152,7 @@ export interface ConversationTimelineProps {
   className?: string;
   highlightedMessageId?: string;
   suppressRestore?: boolean;
+  openAtLatest?: boolean;
   onEnsureMessageVisible?: (messageId: string) => Promise<"ok" | "missing" | "cancelled" | "superseded">;
   onOpenThread?: (threadId: string) => void;
   turnAccessory?: (turnId: string) => React.ReactNode;
@@ -214,7 +215,7 @@ function ConversationFailurePanel({
               href="/settings/agents"
               className="cx-press inline-flex h-7 items-center gap-1.5 rounded-lg border border-cx-border bg-cx-elevated px-2.5 text-cx-sm font-medium text-cx-fg-2 hover:border-cx-border-strong hover:text-cx-fg"
             >
-              <Icon name="plug" size={13} />
+              <Icon name="plug" size={14} />
               检查 Agent 接入
             </ConversationRouteLink>
           ) : null}
@@ -310,6 +311,21 @@ function resolveAssistantRuntimeIdentity(
   };
 }
 
+type VersionViewState = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; data: ConversationTurnMessages };
+
+function versionAnswerText(messages: ConversationTurnMessages["assistant"]): string {
+  let picked = messages.filter((message) => message.phase === "final_answer");
+  if (!picked.length) {
+    picked = [];
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index]!;
+      if (message.phase === "commentary" || message.phase === "partial_answer") break;
+      picked.unshift(message);
+    }
+  }
+  return picked.map((message) => message.text).join("\n\n");
+}
+
 function AssistantIdentity({
   createdAt,
   runtime,
@@ -355,7 +371,7 @@ function AssistantIdentity({
       {time ? (
         <>
           <span aria-hidden="true" className="-mx-1 text-cx-fg-4">·</span>
-          <time dateTime={createdAt} className="cx-tabular text-cx-xs text-cx-fg-4">{time}</time>
+          <time dateTime={createdAt} title={formatMessageFullTime(createdAt)} className="cx-tabular text-cx-xs text-cx-fg-4">{time}</time>
         </>
       ) : null}
     </div>
@@ -374,7 +390,7 @@ function AgentInitiatedTurnBadge({ turnId }: { turnId: string }) {
       data-testid="agent-initiated-turn-badge"
       data-turn-id={turnId}
       className="mb-1 flex justify-start"
-      title="这一回合由 Agent 自行发起（定时唤醒或后台任务完成后续接），不是你发送的消息"
+      title="这一轮由 Agent 自行发起（定时唤醒或后台任务完成后续接），不是你发送的消息"
     >
       <Badge tone="neutral" icon="timer">Agent 自动唤醒</Badge>
     </span>
@@ -585,7 +601,6 @@ export function ConversationTimeline({
   onJumpToContext,
   annotations,
   rewindDisabled = true,
-  rewindReason = "",
   showSuperseded = false,
   onToggleSuperseded,
   supersededTurns = [],
@@ -599,6 +614,7 @@ export function ConversationTimeline({
   className = "",
   highlightedMessageId = "",
   suppressRestore = false,
+  openAtLatest = false,
   onEnsureMessageVisible,
   onOpenThread,
   turnAccessory,
@@ -932,7 +948,17 @@ export function ConversationTimeline({
     const userDriven = performance.now() - lastUserInputAtRef.current < USER_SCROLL_INPUT_WINDOW_MS;
     if (userDriven && scrollTop < previousTop - 0.5) detachedFromLiveEdgeRef.current = true;
     else if (userDriven && scrollTop > previousTop && nearBottom) detachedFromLiveEdgeRef.current = false;
-    stickToBottomRef.current = nearBottom && !detachedFromLiveEdgeRef.current;
+    const followCatchingUp = !userDriven
+      && !nearBottom
+      && stickToBottomRef.current
+      && !detachedFromLiveEdgeRef.current
+      && scrollTop >= previousTop - 0.5;
+    if (followCatchingUp) {
+      setShowJumpToLatest(false);
+      requestAnimationFrame(() => followLiveEdge(element));
+    } else {
+      stickToBottomRef.current = nearBottom && !detachedFromLiveEdgeRef.current;
+    }
     pickScrollAnchor();
     if (!String(highlightedMessageId || "").trim()) {
       schedulePersistCurrentAnchor();
@@ -942,6 +968,7 @@ export function ConversationTimeline({
       onLoadOlder
       && view.messages_page?.has_more_before
       && !loadingOlderRef.current
+      && (!openAtLatest || userDriven)
       && scrollTop < 120
     ) {
       loadingOlderRef.current = true;
@@ -967,8 +994,10 @@ export function ConversationTimeline({
     }
   }, [
     capturePrependAnchor,
+    followLiveEdge,
     highlightedMessageId,
     onLoadOlder,
+    openAtLatest,
     pickScrollAnchor,
     readPrependAnchorTop,
     releasePrependAnchor,
@@ -1024,6 +1053,8 @@ export function ConversationTimeline({
   }, [jumpToLatest, view.thread.thread_id]);
 
   const readingVisitRef = useRef<{ threadId: string; suppressRestore: boolean } | null>(null);
+  const visitInputBaselineRef = useRef(0);
+  const jumpToLatestRef = useRef(jumpToLatest); jumpToLatestRef.current = jumpToLatest;
   useEffect(() => {
     const threadKey = view.thread.thread_id;
     if (readingVisitRef.current?.threadId === threadKey && readingVisitRef.current.suppressRestore === suppressRestore) return;
@@ -1034,20 +1065,31 @@ export function ConversationTimeline({
       setShowJumpToLatest(true);
       return;
     }
-    const saved = readReadingPosition(threadKey);
+    const saved = openAtLatest || running ? null : readReadingPosition(threadKey);
     if (!saved || saved.stickToBottom) {
+      visitInputBaselineRef.current = lastUserInputAtRef.current;
       stickToBottomRef.current = true;
       setShowJumpToLatest(false);
       return;
     }
     stickToBottomRef.current = false;
     setShowJumpToLatest(true);
+    visitInputBaselineRef.current = lastUserInputAtRef.current;
     lastAnchorRef.current = {
       messageId: saved.messageId,
       offsetPx: saved.offsetPx,
       elementMessageId: saved.elementMessageId,
     };
-  }, [suppressRestore, view.thread.thread_id]);
+  }, [openAtLatest, running, suppressRestore, view.thread.thread_id]);
+
+  useEffect(() => {
+    if (!running || suppressRestore || String(highlightedMessageId || "").trim()) return;
+    if (stickToBottomRef.current || lastUserInputAtRef.current !== visitInputBaselineRef.current) return;
+    anchorRequestRef.current += 1;
+    restoringAnchorRef.current = false;
+    restoreDoneRef.current = view.thread.thread_id;
+    jumpToLatestRef.current();
+  }, [highlightedMessageId, running, suppressRestore, view.thread.thread_id]);
 
   useEffect(() => {
     if (!stickToBottomRef.current || loadingOlder) return;
@@ -1156,18 +1198,36 @@ export function ConversationTimeline({
     };
   }, [stopGlide, view.thread.thread_id]);
 
+  const persistedEventsRef = useRef<Map<string, ConversationEvent>>(new Map());
   const persistedAssistantEvents = useMemo(() => {
     const lastMessageByTurn = new Map<string, ConversationMessageRecord>();
     for (const message of view.messages) {
       if (message.role === "assistant" && message.turn_id) lastMessageByTurn.set(message.turn_id, message);
     }
     const statuses = new Map(view.turns.map(turn => [turn.turn_id, turn.status]));
+    const previous = persistedEventsRef.current;
     const result = new Map<string, ConversationEvent>();
+    let same = true;
     for (const message of view.messages) {
       if (message.role !== "assistant" || !message.turn_id || message.stream_seq == null) continue;
       const status = statuses.get(message.turn_id);
       const settled = ["completed", "failed", "interrupted", "aborted", "cancelled", "canceled"].includes(status || "");
       if (!settled && message.status !== "completed") continue;
+      const phase = (message.phase !== "unknown" && message.phase) || (status === "completed" && lastMessageByTurn.get(message.turn_id) === message
+        ? "final_answer" : "commentary");
+      const existing = previous.get(message.message_id);
+      if (
+        existing
+        && existing.seq === message.stream_seq
+        && existing.occurred_at === message.created_at
+        && existing.payload.turn_id === message.turn_id
+        && existing.payload.phase === phase
+        && existing.payload.text === message.text
+      ) {
+        result.set(message.message_id, existing);
+        continue;
+      }
+      same = false;
       result.set(message.message_id, {
         event_id: `persisted:${message.message_id}`,
         event_type: "core.message.completed",
@@ -1177,11 +1237,12 @@ export function ConversationTimeline({
         payload: {
           turn_id: message.turn_id, message_id: message.message_id,
           role: "assistant", text: message.text,
-          phase: (message.phase !== "unknown" && message.phase) || (status === "completed" && lastMessageByTurn.get(message.turn_id) === message
-            ? "final_answer" : "commentary"),
+          phase,
         },
       });
     }
+    if (same && result.size === previous.size) return previous;
+    persistedEventsRef.current = result;
     return result;
   }, [view.messages, view.turns]);
 
@@ -1248,19 +1309,19 @@ export function ConversationTimeline({
     [foldEvents, view.messages],
   );
   const runtimeByTurn = useMemo(
-    () => buildConversationTurnRuntimeMap(foldEvents),
+    () => buildConversationTurnRuntimeMap(foldEvents, { sorted: true }),
     [foldEvents],
   );
   const timingByTurn = useMemo(
-    () => buildConversationTurnTimingMap(foldEvents),
+    () => buildConversationTurnTimingMap(foldEvents, { sorted: true }),
     [foldEvents],
   );
   const retryByTurn = useMemo(
-    () => buildConversationTurnRetryMap(foldEvents),
+    () => buildConversationTurnRetryMap(foldEvents, { sorted: true }),
     [foldEvents],
   );
   const changesByTurn = useMemo(
-    () => buildConversationTurnChangesMap(foldEvents),
+    () => buildConversationTurnChangesMap(foldEvents, { sorted: true }),
     [foldEvents],
   );
 
@@ -1445,6 +1506,45 @@ export function ConversationTimeline({
     () => new Map(view.turns.map((turn) => [turn.turn_id, turn.status])),
     [view.turns],
   );
+  const [pickedVersion, setPickedVersion] = useState<Record<string, string>>({});
+  const [versionViews, setVersionViews] = useState<Record<string, VersionViewState>>({});
+  useEffect(() => {
+    setPickedVersion({});
+    setVersionViews({});
+  }, [threadId]);
+  const selectVersion = useCallback((liveTurnId: string, versions: NonNullable<ConversationView["turns"][number]["versions"]>, index: number) => {
+    const target = versions[index];
+    if (!target || !threadId) return;
+    setPickedVersion((current) => {
+      const next = { ...current };
+      if (target.live) delete next[liveTurnId];
+      else next[liveTurnId] = target.turn_id;
+      return next;
+    });
+    if (target.live || versionViews[target.turn_id]?.status === "ready") return;
+    setVersionViews((current) => ({ ...current, [target.turn_id]: { status: "loading" } }));
+    fetchTurnMessages(threadId, target.turn_id)
+      .then((data) => setVersionViews((current) => ({ ...current, [target.turn_id]: { status: "ready", data } })))
+      .catch((error: unknown) => setVersionViews((current) => ({
+        ...current,
+        [target.turn_id]: { status: "error", message: error instanceof Error ? error.message : String(error) },
+      })));
+  }, [threadId, versionViews]);
+  const versionControlFor = (turnId: string) => {
+    const versions = view.turns.find((turn) => turn.turn_id === turnId)?.versions;
+    if (!versions || versions.length < 2) return undefined;
+    const picked = pickedVersion[turnId];
+    const pickedIndex = picked ? versions.findIndex((version) => version.turn_id === picked) : -1;
+    return {
+      index: pickedIndex >= 0 ? pickedIndex : versions.length - 1,
+      count: versions.length,
+      onSelect: (index: number) => selectVersion(turnId, versions, index),
+    };
+  };
+  const viewedVersionFor = (turnId: string): { turnId: string; state: VersionViewState } | null => {
+    const picked = pickedVersion[turnId];
+    return picked ? { turnId: picked, state: versionViews[picked] ?? { status: "loading" } } : null;
+  };
 
   useEffect(() => {
     if (!jumpTarget?.messageId) return;
@@ -1488,7 +1588,7 @@ export function ConversationTimeline({
       }}
     />
   ) : null;
-  const connectionBanner = running && !connected ? (
+  const connectionBanner = running && (streamStatus === "reconnecting" || streamStatus === "auth_required") ? (
     <div data-stream-status={streamStatus}>
       <Callout
         role="status"
@@ -1695,14 +1795,55 @@ export function ConversationTimeline({
     showPlanBadge = false,
     replyPart?: { segments: ConversationTurnSegment[]; latest: boolean },
   ) => {
+    const viewedVersion = replyPart && !replyPart.latest ? null : viewedVersionFor(turnId);
+    if (viewedVersion) {
+      const versionControl = versionControlFor(turnId);
+      const viewedData = viewedVersion.state.status === "ready" ? viewedVersion.state.data : null;
+      const answerText = viewedData ? versionAnswerText(viewedData.assistant) : "";
+      const turnRuntime = resolveTurnRuntime(turnId);
+      return (
+        <div className="assistant flex w-full flex-col" data-testid="message-version-view" data-version-turn-id={viewedVersion.turnId}>
+          <AssistantIdentity
+            createdAt={viewedData?.assistant[0]?.created_at}
+            runtime={resolveAssistantRuntimeIdentity(turnRuntime, credentials)}
+          />
+          {viewedVersion.state.status === "loading" ? (
+            <div className="flex items-center gap-2 text-cx-xs text-cx-fg-3" role="status"><Spinner size={12} />正在读取历史版本…</div>
+          ) : null}
+          {viewedVersion.state.status === "error" ? (
+            <span className="whitespace-pre-wrap text-cx-xs text-cx-danger">{viewedVersion.state.message}</span>
+          ) : null}
+          {viewedData && answerText ? (
+            <ConversationMessage
+              role="assistant"
+              turnId={turnId}
+              text={answerText}
+              createdAt={viewedData.assistant.at(-1)?.created_at}
+              restoreKey
+              showIdentity={false}
+              showActions
+              versions={versionControl}
+              onResourceLink={onResourceLink}
+              threadId={threadId}
+              pinActions
+              className="mt-1"
+            />
+          ) : null}
+          {viewedData && !answerText ? <p className="m-0 text-cx-sm text-cx-fg-3">该版本没有可显示的最终回复</p> : null}
+          {versionControl && !(viewedData && answerText) ? (
+            <MessageActionBar pinned className="mt-1.5 -ml-1.5">
+              <MessageVersionSwitcher index={versionControl.index} count={versionControl.count} onSelect={versionControl.onSelect} />
+            </MessageActionBar>
+          ) : null}
+        </div>
+      );
+    }
     const turnStatus = turnStatusById.get(turnId) || (isStreaming ? "running" : "");
     const segments = settleTurnSegmentsAgainstStatus(
       replyPart?.segments ?? turnFold.segmentsByTurn[turnId] ?? [],
       turnStatus,
     );
     const isSettled = (replyPart?.latest ?? true) && ["completed", "failed", "interrupted", "aborted", "cancelled", "canceled"].includes(turnStatus);
-    const usePersistedText = Boolean(fallbackText)
-      && !segments.some((segment) => segment.kind === "text" && segment.text.trim());
     const sourceMessages = assistantPartsByTurn.get(turnId);
     const persistedSources = (text: string) => {
       const messages = sourceMessages ?? [];
@@ -1717,7 +1858,12 @@ export function ConversationTimeline({
       });
     };
     const process = processByTurn[turnId];
+    const resumed = turnId === resumedTurnId;
+    const restoreKey = resumed ? hydratedEventsByTurn[turnId] ?? true : undefined;
     const streamingText = !replyPart && isStreaming && turnId === view.state.running_turn_id ? liveText : "";
+    const restoredSegments = restoreConversationStreamPrefix(segments, streamingText, liveTextRuns, turnId);
+    const usePersistedText = Boolean(fallbackText)
+      && !restoredSegments.some(segment => segment.kind === "text" && segment.text.trim());
     const display: ConversationTurnSegment[] = usePersistedText
       ? [
           ...segments,
@@ -1729,13 +1875,14 @@ export function ConversationTimeline({
           spans: persistedSources(fallbackText),
           },
         ]
-      : replyPart ? segments : restoreConversationStreamPrefix(segments, streamingText, liveTextRuns, turnId);
+      : restoredSegments;
     const presentation = presentConversationTurn(display, turnStatus);
     const answerSpans = presentation.answerSpans.length ? presentation.answerSpans : persistedSources(presentation.answerText);
     const turnRuntime = resolveTurnRuntime(turnId);
     const runtimeIdentity = resolveAssistantRuntimeIdentity(turnRuntime, credentials);
     const lastDisplay = display.at(-1);
-    if (!display.length && !generatedImagesByTurn.has(turnId) && !isStreaming && !isSettled) return null;
+    const versionControl = replyPart && !replyPart.latest ? undefined : versionControlFor(turnId);
+    if (!display.length && !generatedImagesByTurn.has(turnId) && !isStreaming && !isSettled && !versionControl) return null;
     const answerSources = isSettled && !isStreaming
       ? [...new Set(extractUrls(presentation.answerText))].filter((url) => !isLocalPreviewUrl(url))
       : [];
@@ -1775,6 +1922,7 @@ export function ConversationTimeline({
           onCiteSelection={onCiteMessageSpan}
           onAskSideChat={onAskSideChat}
           running={isStreaming}
+          restoreKey={restoreKey}
           liveIndicator={!pendingApproval && !pendingInput}
           processRecorded={Boolean(turnById.get(turnId)?.process_recorded || turnById.get(turnId)?.historical)}
           timing={timingByTurn[turnId]}
@@ -1826,6 +1974,7 @@ export function ConversationTimeline({
             text={presentation.answerText}
             isStreaming={isStreaming && lastDisplay?.kind === "text"
               && lastDisplay.phase === "final_answer"}
+            restoreKey={restoreKey}
             showIdentity={false}
             showActions={isSettled && !isStreaming}
             onRetry={onRetryTurn ? () => onRetryTurn(turnId) : undefined}
@@ -1837,9 +1986,8 @@ export function ConversationTimeline({
             onResourceLink={onResourceLink}
             highlightRange={jumpRange}
             annotations={annotations}
-            onRewind={onRewindTurn ? () => onRewindTurn(turnId) : undefined}
-            rewindDisabled={rewindDisabled}
-            rewindTitle={rewindReason || "原生回退不可用"}
+            onRewind={onRewindTurn && !rewindDisabled ? () => onRewindTurn(turnId) : undefined}
+            versions={versionControl}
             actionsDisabled={busy || running}
             threadId={threadId}
             pinActions={isLatestTurn && !running}
@@ -1858,6 +2006,15 @@ export function ConversationTimeline({
                 ? () => onRetryTurn(turnId)
                 : undefined}
           />
+        ) : null}
+        {!presentation.answerText && versionControl && versionControl.count > 1 && !isStreaming ? (
+          <MessageActionBar pinned className="mt-1.5 -ml-1.5">
+            <MessageVersionSwitcher
+              index={versionControl.index}
+              count={versionControl.count}
+              onSelect={versionControl.onSelect}
+            />
+          </MessageActionBar>
         ) : null}
         {turnAccessory && isSettled && !isStreaming ? turnAccessory(turnId) : null}
         {turnDiffArtifact && threadId ? (
@@ -1958,6 +2115,19 @@ export function ConversationTimeline({
     directDomUpdatesMode: "position",
   });
   const virtualRows = rowVirtualizer.getVirtualItems();
+  const initialLatestThreadRef = useRef("");
+  useLayoutEffect(() => {
+    const thread = view.thread.thread_id;
+    if (!openAtLatest || suppressRestore || highlightedMessageId || contentLoading
+      || !timelineRows.length || initialLatestThreadRef.current === thread) return;
+    const element = streamRef.current;
+    if (!element) return;
+    initialLatestThreadRef.current = thread;
+    stickToBottomRef.current = true;
+    followLiveEdge(element, true);
+    rowVirtualizer.scrollOffset = element.scrollTop;
+    setShowJumpToLatest(false);
+  }, [contentLoading, followLiveEdge, highlightedMessageId, openAtLatest, rowVirtualizer, suppressRestore, timelineRows.length, view.thread.thread_id]);
   const visibleTurnIds = useMemo(() => {
     const ids = new Set<string>();
     for (const item of virtualRows) {
@@ -2258,10 +2428,14 @@ export function ConversationTimeline({
 
   useEffect(() => {
     const threadKey = view.thread.thread_id;
-    if (!threadKey || suppressRestore || String(highlightedMessageId || "").trim()) return;
+    if (!threadKey || openAtLatest || suppressRestore || String(highlightedMessageId || "").trim()) return;
     if (restoreDoneRef.current === threadKey) return;
     if (restoringAnchorRef.current) return;
     if (contentLoading) return;
+    if (running) {
+      restoreDoneRef.current = threadKey;
+      return;
+    }
     const saved = readReadingPosition(threadKey);
     if (!saved || saved.stickToBottom || !saved.messageId) {
       restoreDoneRef.current = threadKey;
@@ -2278,6 +2452,8 @@ export function ConversationTimeline({
   }, [
     contentLoading,
     highlightedMessageId,
+    openAtLatest,
+    running,
     scrollToMessageAnchor,
     suppressRestore,
     view.messages.length,
@@ -2450,7 +2626,7 @@ export function ConversationTimeline({
             data-testid="subagent-lineage-banner"
             data-lineage-depth={lineage.depth}
           >
-            <Icon name="bot" size={13} className="shrink-0 text-cx-fg-4" />
+            <Icon name="bot" size={14} className="shrink-0 text-cx-fg-4" />
             <span className="min-w-0 truncate">
               由 <span className="font-medium text-cx-fg-2">{lineageParentTitle}</span> 派生 · 深度 {lineage.depth}
             </span>
@@ -2485,7 +2661,7 @@ export function ConversationTimeline({
             data-testid="c11-superseded-panel"
           >
             <h3 className="mb-3 flex items-center gap-1.5 text-cx-xs font-medium text-cx-fg-3">
-              <Icon name="history" size={13} />
+              <Icon name="history" size={14} />
               已替代历史（仅供审计）
             </h3>
             <div className="flex flex-col gap-3">
@@ -2620,6 +2796,9 @@ export function ConversationTimeline({
               const isSettledTurn = ["interrupted", "aborted", "cancelled", "canceled", "failed"].includes(String(turnStatus || ""));
               const isLastPromptForTurn = !turnId || lastPromptIndexByTurn.get(turnId) === idx;
               const isSteer = msg.kind === "steer";
+              const viewedVersion = turnId && !isSteer && lastPromptIndexByTurn.get(turnId) === idx ? viewedVersionFor(turnId) : null;
+              const viewingOlderVersion = Boolean(viewedVersion);
+              const viewedUserText = viewedVersion?.state.status === "ready" ? viewedVersion.state.data.user.text : undefined;
               const replyPart = steeredReplySegments.get(idx);
               const processRecorded = turnById.get(turnId)?.process_recorded;
               const assistantTurn = (isLastPromptForTurn || replyPart?.segments.length || replyPart?.text) && (assistantMsg || generatedImagesByTurn.has(turnId) || hasSegments || isRunningTurn || isSettledTurn || processRecorded)
@@ -2653,7 +2832,7 @@ export function ConversationTimeline({
                     messageId={msg.message_id}
                     turnId={msg.turn_id || undefined}
                     label={isSteer ? "引导" : undefined}
-                    text={msg.text}
+                    text={viewedUserText ?? msg.text}
                     createdAt={msg.created_at}
                     attachments={resolveAttachments(isSteer ? msg.attachments || [] : turnById.get(turnId)?.attachments || [])}
                     threadId={threadId || undefined}
@@ -2663,28 +2842,26 @@ export function ConversationTimeline({
                     }
                     onJumpToContext={onJumpToContext}
                     onShowSentContext={
-                      threadId && turnId && !isSteer && (turnById.get(turnId)?.has_context_delivery || turnById.get(turnId)?.context_delivery?.length)
+                      threadId && turnId && !isSteer && !viewingOlderVersion && (turnById.get(turnId)?.has_context_delivery || turnById.get(turnId)?.context_delivery?.length)
                         ? () => setSentContextTurnId(turnId)
                         : undefined
                     }
                     className={isSteer ? "conversation-steer-message" : ""}
-                    onEdit={
-                      onEditTurn && turnId && !isSteer
-                        ? () => onEditTurn(turnId, msg.text)
+                    onEditSubmit={
+                      onEditTurn && turnId && !isSteer && !viewingOlderVersion
+                        ? (value) => onEditTurn(turnId, value)
                         : undefined
                     }
                     onFork={
-                      onForkTurn && turnId && !isSteer
+                      onForkTurn && turnId && !isSteer && !viewingOlderVersion
                         ? () => onForkTurn(turnId)
                         : undefined
                     }
                     onRewind={
-                      onRewindTurn && turnId && !isSteer
+                      onRewindTurn && !rewindDisabled && turnId && !isSteer && !viewingOlderVersion
                         ? () => onRewindTurn(turnId)
                         : undefined
                     }
-                    rewindDisabled={rewindDisabled}
-                    rewindTitle={rewindReason || "原生回退不可用"}
                     actionsDisabled={busy || running}
                   />
                   </div>
@@ -2783,7 +2960,7 @@ function ReaderOverlay({
               )}
               data-testid="c08-jump-latest"
             >
-              <Icon name={attentionLabel ? "shieldAlert" : "arrowDown"} size={13} />
+              <Icon name={attentionLabel ? "shieldAlert" : "arrowDown"} size={14} />
               {attentionLabel || "回到最新"}
               {running && !attentionLabel ? <span className="size-1.5 rounded-full bg-cx-accent cx-pulse-dot" aria-hidden /> : null}
             </button>

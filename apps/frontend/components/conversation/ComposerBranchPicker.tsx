@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { cn } from "@/lib/cn";
 import { OptionList, Popover, Spinner, Tooltip, useListKeyboard, type ListOption } from "@muteki/ui";
 import { stripPillClass } from "@/components/chat/composer/stripPill";
@@ -103,7 +103,7 @@ export function ComposerBranchPicker({
   if (!threadId && !projectId) {
     return (
       <span className={cn(stripPillClass(false), "text-cx-fg-4", className)}>
-        <Icon name="gitBranch" size={13} />
+        <Icon name="gitBranch" size={14} />
         <span>未选择目录</span>
       </span>
     );
@@ -122,7 +122,7 @@ export function ComposerBranchPicker({
     return (
       <Tooltip content={error || "当前工作目录不是 Git 仓库"}>
         <span className={cn("max-w-[220px]", stripPillClass(false), "text-cx-fg-4", className)}>
-          <Icon name="gitBranch" size={13} />
+          <Icon name="gitBranch" size={14} />
           <span className="truncate">{error || "非 Git 仓库"}</span>
         </span>
       </Tooltip>
@@ -154,7 +154,7 @@ export function ComposerBranchPicker({
       className={cn("max-w-[240px]", stripPillClass(true), className)}
       aria-label={`Git 分支：${label}`}
     >
-      {busy ? <Spinner size={12} /> : <Icon name="gitBranch" size={13} />}
+      {busy ? <Spinner size={12} /> : <Icon name="gitBranch" size={14} />}
       <span className="min-w-0 truncate font-cx-mono text-cx-xs">{label}</span>
       {status.dirty ? <span className="size-1.5 shrink-0 rounded-full bg-cx-warning" aria-label="有未提交改动" /> : null}
       <Icon name="chevronDown" size={12} className="text-cx-fg-4" />

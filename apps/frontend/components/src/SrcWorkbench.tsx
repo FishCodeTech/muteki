@@ -5,14 +5,17 @@ import { ConversationShell, type ConversationExperience, type ConversationNaviga
 import { Badge, Button, Callout, Dialog, Input, Label, Menu, MenuItem, MenuLabel, MenuSeparator, Select, TextArea, TextField, toast } from "@muteki/ui";
 import { CodeBlock } from "@muteki/ui/agent";
 import { querySrc } from "@/components/src/reviewPrimitives";
-import { fetchConversationProjects, fetchConversationView, sendConversationCommand, useConversation, type ConversationAgentNode, type ConversationProject } from "@/lib/useConversation";
+import { fetchConversationProjects, fetchConversationView, isConversationStreamLive, sendConversationCommand, subscribeConversationView, useConversation, type ConversationAgentNode, type ConversationProject } from "@/lib/useConversation";
+import { isDesktopWorkspaceActive } from "@/lib/desktopEnvironment";
 import { apiFetch } from "@/lib/useRun";
 import { randomUuid } from "@/lib/browserCrypto";
 import { downloadSrcDebugLogs, fetchSrcTask, lifecycleSrcTask, listSrcRecordPage, takeoverHistoricalSrcTask } from "@/lib/srcApi";
 import { formatSrcDebugLogsSummary } from "@/lib/srcDebugLogs";
 import { srcTaskThreadId, type SrcTask } from "@/lib/srcTypes";
 import type { ComposerCapabilityRef } from "@/lib/composerCapabilities";
-import { STUDIO_BASE, studioChatBase, visibleWorkspace } from "@/components/studio-prototype/nav";
+import { STUDIO_BASE, openRef, openWorkspace, studioChatBase, visibleWorkspace, type WorkspaceKey } from "@/components/studio-prototype/nav";
+import { chatPanel } from "@/lib/chatPanelStore";
+import type { StudioRef, StudioRefKind } from "@/components/studio-prototype/model";
 import { studioComposer } from "@/components/studio-prototype/parts";
 import {
   useStudioWorkbenchExperience,
@@ -778,36 +781,93 @@ function SrcWorkbenchBody({
   useEffect(() => {
     if (!threadId) return;
     let active = true;
+    let inFlight = false;
+    let rerunPending = false;
+    let eventRefreshTimer: number | null = null;
+    let lastEventRefreshAt = 0;
+    let controller: AbortController | null = null;
+    const applySubagents = (subagents: ConversationAgentNode[] | undefined) => {
+      const rows = mapLiveSubagents(subagents);
+      const sig = JSON.stringify(rows);
+      if (sig !== lastSubagentsSig.current) {
+        lastSubagentsSig.current = sig;
+        studio.setLiveSubagents(rows);
+      }
+      setSubagentSyncError("");
+    };
+    const isActiveWindow = () => active && !document.hidden && isDesktopWorkspaceActive();
     const syncSubagents = async () => {
+      if (!isActiveWindow()) return;
+      if (inFlight) {
+        rerunPending = true;
+        return;
+      }
+      inFlight = true;
       const seq = ++subagentSyncSeq.current;
+      controller?.abort();
+      const nextController = new AbortController();
+      controller = nextController;
       try {
-        const view = await fetchConversationView(threadId, false, 1);
-        if (!active || seq !== subagentSyncSeq.current) return;
-        const rows = mapLiveSubagents(view.state?.subagents);
-        const sig = JSON.stringify(rows);
-        if (sig !== lastSubagentsSig.current) {
-          lastSubagentsSig.current = sig;
-          studio.setLiveSubagents(rows);
-        }
-        setSubagentSyncError("");
+        const view = await fetchConversationView(threadId, false, 1, { signal: nextController.signal, timeline: true });
+        if (!active || seq !== subagentSyncSeq.current || nextController.signal.aborted) return;
+        applySubagents(view.state?.subagents);
       } catch (err) {
-        if (!active || seq !== subagentSyncSeq.current) return;
+        if (!active || seq !== subagentSyncSeq.current || nextController.signal.aborted) return;
         setSubagentSyncError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (controller === nextController) controller = null;
+        inFlight = false;
+        if (isActiveWindow() && rerunPending) {
+          rerunPending = false;
+          void syncSubagents();
+        } else {
+          rerunPending = false;
+        }
       }
     };
+    const unsubscribeView = subscribeConversationView(threadId, (view) => {
+      if (!active) return;
+      applySubagents(view.state?.subagents);
+    });
     void syncSubagents();
     const timer = window.setInterval(() => {
-      if (!document.hidden) void syncSubagents();
-    }, 2500);
-    const onRefresh = () => { void syncSubagents(); };
-    window.addEventListener("focus", onRefresh);
-    window.addEventListener("muteki:threads-changed", onRefresh);
+      if (!isActiveWindow() || isConversationStreamLive(threadId)) return;
+      void syncSubagents();
+    }, 5000);
+    const onFocusOrVisibility = () => {
+      if (!isActiveWindow() || isConversationStreamLive(threadId)) return;
+      void syncSubagents();
+    };
+    const onThreadsChanged = () => {
+      if (!isActiveWindow() || isConversationStreamLive(threadId)) return;
+      const now = Date.now();
+      if (now - lastEventRefreshAt >= 1000) {
+        lastEventRefreshAt = now;
+        void syncSubagents();
+        return;
+      }
+      if (eventRefreshTimer != null) return;
+      eventRefreshTimer = window.setTimeout(() => {
+        eventRefreshTimer = null;
+        lastEventRefreshAt = Date.now();
+        if (isActiveWindow() && !isConversationStreamLive(threadId)) void syncSubagents();
+      }, 1000);
+    };
+    window.addEventListener("focus", onFocusOrVisibility);
+    document.addEventListener("visibilitychange", onFocusOrVisibility);
+    window.addEventListener("muteki:threads-changed", onThreadsChanged);
     return () => {
       active = false;
+      rerunPending = false;
+      controller?.abort();
+      controller = null;
+      unsubscribeView();
+      if (eventRefreshTimer != null) window.clearTimeout(eventRefreshTimer);
       subagentSyncSeq.current += 1;
       window.clearInterval(timer);
-      window.removeEventListener("focus", onRefresh);
-      window.removeEventListener("muteki:threads-changed", onRefresh);
+      window.removeEventListener("focus", onFocusOrVisibility);
+      document.removeEventListener("visibilitychange", onFocusOrVisibility);
+      window.removeEventListener("muteki:threads-changed", onThreadsChanged);
       lastSubagentsSig.current = "";
       studio.setLiveSubagents([]);
     };
@@ -823,6 +883,74 @@ function SrcWorkbenchBody({
     window.addEventListener("muteki:src-task-changed", onTaskEvent);
     return () => window.removeEventListener("muteki:src-task-changed", onTaskEvent);
   }, [onTaskChanged, task.task_id]);
+
+  useEffect(() => {
+    const VALID_WORKSPACES = new Set<WorkspaceKey>(["tasks", "library", "findings", "reports", "traffic"]);
+    const VALID_REF_KINDS = new Set<StudioRefKind>(["source", "clue", "task", "report", "evidence", "import", "run", "change", "feedback", "plan"]);
+    const onWorkbenchChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ task_id?: string; domain?: string }>).detail;
+      if (!detail || (detail.task_id && detail.task_id !== task.task_id)) return;
+      if (detail.domain) {
+        void studio.reloadDomain(detail.domain).catch(() => {});
+      }
+    };
+    const onWorkbenchFocus = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        task_id?: string;
+        thread_id?: string;
+        open?: boolean;
+        workspace?: string;
+        ref_kind?: string;
+        ref_id?: string;
+        sub_tab?: string;
+        maximize?: boolean;
+        reload_domain?: string;
+      }>).detail;
+      if (!detail) return;
+      if (detail.task_id && detail.task_id !== task.task_id && detail.thread_id !== threadId) return;
+      if (detail.open === false) {
+        chatPanel.close(threadId);
+        return;
+      }
+      const reloadDomain = detail.reload_domain || (detail.workspace === "library" ? "assets" : detail.workspace || "");
+      const applyFocus = () => {
+        const ws = detail.workspace && VALID_WORKSPACES.has(detail.workspace as WorkspaceKey)
+          ? (detail.workspace as WorkspaceKey)
+          : null;
+        const kind = detail.ref_kind && VALID_REF_KINDS.has(detail.ref_kind as StudioRefKind)
+          ? (detail.ref_kind as StudioRefKind)
+          : null;
+        const refId = (detail.ref_id || "").trim();
+        if (kind && refId) {
+          openRef({ kind, id: refId } as StudioRef);
+          if (detail.maximize) chatPanel.setMaximized(threadId, true);
+          return;
+        }
+        if (ws === "tasks" && detail.sub_tab && ["todo", "plan", "runs", "monitors", "scope"].includes(detail.sub_tab)) {
+          studio.setTasksUi({ tab: detail.sub_tab as "todo" | "plan" | "runs" | "monitors" | "scope" });
+        } else if (ws === "reports" && detail.sub_tab && ["reports", "feedbacks"].includes(detail.sub_tab)) {
+          studio.setReportsUi({ tab: detail.sub_tab as "reports" | "feedbacks" });
+        } else if (ws === "findings" && detail.sub_tab && ["list", "evidences"].includes(detail.sub_tab)) {
+          studio.setFindingsUi({ view: detail.sub_tab as "list" | "evidences" });
+        }
+        if (ws) {
+          openWorkspace(ws, { focus: Boolean(detail.maximize) });
+        }
+      };
+      applyFocus();
+      if (reloadDomain) {
+        void studio.reloadDomain(reloadDomain).catch(() => {}).finally(() => {
+          if (detail.ref_kind === "evidence" && detail.ref_id) applyFocus();
+        });
+      }
+    };
+    window.addEventListener("muteki:src-workbench-changed", onWorkbenchChanged);
+    window.addEventListener("muteki:src-workbench-focus", onWorkbenchFocus);
+    return () => {
+      window.removeEventListener("muteki:src-workbench-changed", onWorkbenchChanged);
+      window.removeEventListener("muteki:src-workbench-focus", onWorkbenchFocus);
+    };
+  }, [task.task_id, threadId]);
 
   const runLifecycleAction = useCallback(async (action: "pause" | "resume" | "archive" | "restore" | "destroy") => {
     setLifecycleBusy(true);

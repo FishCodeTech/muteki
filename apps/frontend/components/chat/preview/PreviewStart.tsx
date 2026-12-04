@@ -96,7 +96,7 @@ export function PreviewStart({
                   className="cx-press group flex items-center gap-3 rounded-2xl ring-1 ring-cx-ring bg-cx-elevated px-3 py-2.5 text-left shadow-cx-xs outline-none hover:ring-cx-ring-strong hover:shadow-cx-sm focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
                 >
                   <span className="relative grid size-8 shrink-0 place-items-center rounded-lg bg-cx-success-soft text-cx-success">
-                    <Icon name={SOURCE_ICON[server.source]} size={15} />
+                    <Icon name={SOURCE_ICON[server.source]} size={16} />
                     <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-cx-success ring-2 ring-[var(--cx-elevated)]" />
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col">
@@ -142,7 +142,7 @@ export function PreviewStart({
                       "hover:bg-cx-hover hover:text-cx-fg focus-visible:bg-cx-hover",
                     )}
                   >
-                    <Icon name="history" size={13} className="shrink-0 text-cx-fg-4" />
+                    <Icon name="history" size={14} className="shrink-0 text-cx-fg-4" />
                     <span className="truncate">{previewUrlLabel(item)}</span>
                   </button>
                   <button

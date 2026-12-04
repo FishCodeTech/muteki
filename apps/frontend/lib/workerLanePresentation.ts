@@ -1,3 +1,5 @@
+import type { AgentBotState } from "@muteki/ui/agent";
+
 export type WorkerLanePresentationInput = {
   solved?: boolean;
   status?: string;
@@ -83,6 +85,32 @@ export function laneStatusTone(kind: LaneStatusKind): LaneStatusTone {
     case "online":
     case "offline":
       return "default";
+    default: {
+      const _exhaustive: never = kind;
+      return _exhaustive;
+    }
+  }
+}
+
+export function laneStatusBot(kind: LaneStatusKind): AgentBotState {
+  switch (kind) {
+    case "solved":
+      return "done";
+    case "stalled":
+      return "blocked";
+    case "error":
+      return "failed";
+    case "running-tool":
+      return "working";
+    case "thinking":
+      return "thinking";
+    case "paused":
+    case "waiting":
+      return "waiting";
+    case "online":
+      return "idle";
+    case "offline":
+      return "offline";
     default: {
       const _exhaustive: never = kind;
       return _exhaustive;

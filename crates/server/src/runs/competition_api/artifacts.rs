@@ -73,21 +73,23 @@ pub(super) fn stage_for_run(
         }
         let path = dir.join(&name);
         if !path.exists() {
-            let temporary = dir.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+            let bytes = verified_bytes(std::path::Path::new(&source), item)?;
+            if fs::hard_link(&source, &path).is_err() && !path.exists() {
+                let temporary = dir.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&temporary).map_err(ApiError::internal)?;
+                if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(ApiError::internal(error));
+                }
+                fs::rename(&temporary, &path).map_err(ApiError::internal)?;
             }
-            let mut file = options.open(&temporary).map_err(ApiError::internal)?;
-            let bytes = verified_bytes(std::path::Path::new(&source),item)?;
-            if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-                let _ = fs::remove_file(&temporary);
-                return Err(ApiError::internal(error));
-            }
-            fs::rename(&temporary, &path).map_err(ApiError::internal)?;
         }
         verified_bytes(&path,item)?;
         staged.push(path.to_string_lossy().into_owned());

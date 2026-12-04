@@ -340,8 +340,18 @@ fn response_body(raw: &[u8], headers: &Value) -> (Vec<u8>, Vec<String>) {
         .join(",")
         .to_lowercase();
     if encoding.contains("gzip") {
+        const MAX_GZIP_BYTES: u64 = 32 * 1024 * 1024;
         let mut decoded = Vec::new();
-        match GzDecoder::new(body.as_slice()).read_to_end(&mut decoded) {
+        match GzDecoder::new(body.as_slice())
+            .take(MAX_GZIP_BYTES + 1)
+            .read_to_end(&mut decoded)
+        {
+            Ok(_) if decoded.len() as u64 > MAX_GZIP_BYTES => {
+                return (
+                    Vec::new(),
+                    vec!["gzip body exceeds 32 MiB comparison limit".to_owned()],
+                );
+            }
             Ok(_) => {
                 body = decoded;
                 notes.push("gzip decoding is a derived view; wire bytes are unchanged".to_owned());

@@ -13,8 +13,7 @@ fn reason(error: &Value) -> String {
 }
 fn check(s: &AppState, caller: &str, target: &str) -> Result<String, Value> {
     let target = control::resolve_thread_id(caller, target);
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, target, &grant)?;
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     Ok(target.to_owned())
 }
 fn save(s: &AppState, id: &str, doc: &Value) -> Result<(), Value> {
@@ -499,91 +498,10 @@ pub async fn move_thread(
     p: MoveThreadParams,
 ) -> Result<Value, Value> {
     let id = check(s, caller, &p.thread_id)?;
-    let root = crate::workspace_read_api::project_bound_root(s, &p.project_id)
-        .map_err(|(_, body)| body.0["error"].clone())?;
-    let relative = std::path::Path::new(p.cwd.as_deref().unwrap_or("."));
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(error("cwd must be relative to the project root"));
-    }
-    let cwd = root.join(relative).canonicalize().map_err(error)?;
-    if !cwd.starts_with(&root) || !cwd.is_dir() {
-        return Err(error("cwd must stay inside the project"));
-    }
-    let guard = s.chat.active.lock().await;
-    let mut doc = chat::load(s, &id).map_err(|(_, body)| body.0["error"].clone())?;
-    if doc["thread"]["state"]["lineage"]["native_subagent"].is_string() {
-        return Err(error("provider-native mirror is read-only"));
-    }
-    if doc["thread"]["state"]["lineage"]["isolation"] == "worktree" {
-        return Err(error("a thread with a dedicated worktree cannot be moved"));
-    }
-    let blockers = control_state::blockers(&doc);
-    if id != caller
-        && (blockers.live_run
-            || blockers.background_work
-            || blockers.pending_approval
-            || blockers.pending_input)
-    {
-        return Err(error(
-            "busy: another thread cannot be moved while it is working or waiting for input",
-        ));
-    }
-    let previous = crate::native_chat::session_cwd(s, &doc, &id).map_err(error)?;
-    let changed = doc["thread"]["project_id"] != p.project_id || previous != cwd;
-    let project = s
-        .store
-        .get("projects", &p.project_id)
-        .map_err(error)?
-        .ok_or_else(|| error("destination project is missing"))?;
-    if changed {
-        let workspace = s
-            .store
-            .list("workspaces")
-            .map_err(error)?
-            .into_iter()
-            .find(|workspace| {
-                workspace["project_id"] == p.project_id
-                    && workspace["settings"]["mode"]
-                        .as_str()
-                        .is_none_or(str::is_empty)
-            })
-            .ok_or_else(|| error("destination project has no checkout"))?;
-        doc["thread"]["project_id"] = json!(p.project_id);
-        doc["thread"]["workspace_id"] = workspace["workspace_id"].clone();
-        doc["runtime"]["cwd"] = json!(cwd);
-        if !control_state::meta(s, &doc)?.provider.caps().session_move {
-            doc["native_rebuild"] = json!({"reason":"project_moved","from":previous});
-            doc["native_session"]["handoff_pending"] = json!(true);
-        }
-        chat::emit(
-            s,
-            &id,
-            &mut doc,
-            "core.thread.moved",
-            json!({"project_id":p.project_id,"cwd":cwd,"from":previous}),
-        );
-        chat::save(s, &id, &mut doc).map_err(|(_, body)| body.0["error"].clone())?;
-    }
-    drop(guard);
-    if changed {
-        if !blockers.live_run {
-            crate::native_chat::close(s, &id, "project_moved").await;
-        }
-        control::audit(
-            s,
-            caller,
-            &id,
-            "move_thread",
-            json!({"project_id":p.project_id,"cwd":cwd}),
-        );
-    }
-    Ok(json!({"thread_id":id,"project_id":p.project_id,"project_name":project["name"],"cwd":cwd}))
+    crate::thread_move::move_thread(s, caller, &id, &p.project_id, p.cwd.as_deref())
+        .await
+        .map_err(|(_, body)| body.0["error"].clone())
 }
-
 pub async fn delete_threads(
     s: &Arc<AppState>,
     caller: &str,
@@ -605,14 +523,11 @@ pub async fn delete_threads(
             );
             continue;
         }
-        let docs = s.store.list(chat::COLLECTION).map_err(error)?;
-        let mut tree: Vec<_> = docs
+        let summaries = s.store.conversation_summary_rows().map_err(error)?;
+        let mut tree: Vec<_> = summaries
             .iter()
-            .cloned()
-            .filter(|doc| {
-                let child = doc["thread"]["thread_id"].as_str().unwrap_or("");
-                child == id || crate::chat_subagents::is_descendant_of(s, child, &id)
-            })
+            .filter(|(child, _)| child == &id || crate::chat_subagents::is_descendant_of(s, child, &id))
+            .map(|(_, doc)| doc.clone())
             .collect();
         if tree
             .iter()
@@ -640,14 +555,10 @@ pub async fn delete_threads(
                 && doc["thread"]["state"]["lineage"]["isolation"] == "worktree"
             {
                 let workspace_id = doc["thread"]["workspace_id"].as_str().unwrap_or("");
-                let shared = docs.iter().any(|other| {
+                let shared = summaries.iter().any(|(other_id, other)| {
                     other["thread"]["workspace_id"] == workspace_id
-                        && other["thread"]["thread_id"] != target
-                        && !crate::chat_subagents::is_descendant_of(
-                            s,
-                            other["thread"]["thread_id"].as_str().unwrap_or(""),
-                            &id,
-                        )
+                        && other_id != target
+                        && !crate::chat_subagents::is_descendant_of(s, other_id, &id)
                 });
                 if !shared {
                     if let Some(workspace) =

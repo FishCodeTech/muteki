@@ -57,7 +57,7 @@ export function Input({ icon, trailing, size = "md", invalid, agentSecret, class
   }
   return (
     <div className={cn("relative flex items-center", className)}>
-      {icon ? <Icon name={icon} size={15} className="pointer-events-none absolute left-2.5 text-cx-fg-4" /> : null}
+      {icon ? <Icon name={icon} size={16} className="pointer-events-none absolute left-2.5 text-cx-fg-4" /> : null}
       <input
         {...rest}
         aria-invalid={invalid || undefined}
@@ -193,7 +193,7 @@ export function SearchInput({ value, onValueChange, shortcutHint, clearLabel = "
           onClick={() => onValueChange("")}
           className="grid size-6 place-items-center rounded-md text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"
         >
-          <Icon name="x" size={13} />
+          <Icon name="x" size={14} />
         </button>
       ) : shortcutHint ? <span className="pr-1">{shortcutHint}</span> : null}
     />

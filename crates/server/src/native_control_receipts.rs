@@ -143,8 +143,11 @@ pub(super) fn recover(s:&Arc<AppState>)->rusqlite::Result<()> {
         let request = row["request_id"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
         settle_recorded(s, &result_key(tid, request)).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error))))?;
     }
-    for before in s.store.list(chat::COLLECTION)? {
-        let Some(tid)=before["thread"]["thread_id"].as_str()else{continue};let mut doc=before.clone();let mut records=Vec::<(String,Value)>::new();
+    for tid in s.store.conversation_thread_ids_for_receipt_recovery()? {
+        let Some(before) = s.store.get(chat::COLLECTION, &tid)? else {
+            continue;
+        };
+        let mut doc=before.clone();let mut records=Vec::<(String,Value)>::new();
         let ids=doc["native_controls"].as_object().into_iter().flat_map(|rows|rows.iter()).filter(|(id,row)|
             (row["state"]=="processing"&&row["epoch"]!=s.chat.epoch()) ||
             (row["state"]!="completed" && doc["native_steer_fallbacks"][id.as_str()].is_string())
@@ -164,9 +167,9 @@ pub(super) fn recover(s:&Arc<AppState>)->rusqlite::Result<()> {
                 if control["operation"]=="approval"&&doc["thread"]["state"]["pending_approvals"][&id].is_object(){doc["thread"]["state"]["pending_approvals"][&id]["status"]=json!("delivery_unknown");}
                 if control["operation"]=="user_input"&&doc["thread"]["state"]["pending_user_input"]["request_id"]==id{doc["thread"]["state"]["pending_user_input"]["status"]=json!("delivery_unknown");}
             }
-            chat::emit(s,tid,&mut doc,"core.runtime.control.settled",json!({"request_id":id,"command_id":control["command_id"],"status":status,"error":error}));
+            chat::emit(s,&tid,&mut doc,"core.runtime.control.settled",json!({"request_id":id,"command_id":control["command_id"],"status":status,"error":error}));
         }
-        if !records.is_empty(){let borrowed=records.iter().map(|(key,row)|("conversation_commands",key.as_str(),row)).collect::<Vec<_>>();if let Some((events,watermark))=s.store.chat_commit_with_documents(tid,&doc,Some(&before),None,&[],&borrowed)?{chat::finish_save(s,tid,&mut doc,events,watermark);}}
+        if !records.is_empty(){let borrowed=records.iter().map(|(key,row)|("conversation_commands",key.as_str(),row)).collect::<Vec<_>>();if let Some((events,watermark))=s.store.chat_commit_with_documents(&tid,&doc,Some(&before),None,&[],&borrowed)?{chat::finish_save(s,&tid,&mut doc,events,watermark);}}
     }Ok(())
 }
 

@@ -161,7 +161,7 @@ const UNANSWERABLE_LABELS: Record<string, string> = {
   session_replaced: "所属的 Runtime 会话已被新会话替换",
   stale_generation: "所属的执行代已过期",
   runtime_restarted: "Runtime 已重启，原请求无法再答复",
-  turn_ended: "回合已结束，原请求已过期",
+  turn_ended: "本轮已结束，原请求已过期",
 };
 
 function unanswerableReasonOf(row: Record<string, unknown>): string {
@@ -588,7 +588,7 @@ export function ConversationApproval({
         }}
       >
         <div className="mb-1.5 flex items-center gap-1.5 px-1 text-cx-xs">
-          <Icon name="messageCircle" size={13} className="shrink-0 text-cx-accent" />
+          <Icon name="messageCircle" size={14} className="shrink-0 text-cx-accent" />
           <span className="shrink-0 font-medium text-cx-accent">{t("conversation.userInput.badge")}</span>
           {title ? <span className="min-w-0 truncate text-cx-fg-3">· {title}</span> : null}
           <span className="ml-auto hidden shrink-0 items-center gap-1.5 text-cx-xs text-cx-fg-4 sm:flex">

@@ -110,15 +110,26 @@ export function artifactPayload(view: ConversationView, artifact: ConversationAr
   };
 }
 
-export function statusPresentation(view: ConversationView): { label: string; tone: Tone } {
-  if (view.state.running_turn_id) return { label: "执行中", tone: "running" };
-  const lastTurn = view.turns.at(-1);
-  if (view.state.last_error && Object.keys(view.state.last_error).length > 0) return { label: "失败", tone: "danger" };
-  const lastStatus = String(lastTurn?.status || "").toLowerCase();
-  if (lastStatus === "failed") return { label: "失败", tone: "danger" };
-  if (["interrupted", "aborted", "cancelled", "canceled"].includes(lastStatus)) return { label: "已中断", tone: "warning" };
-  if (lastStatus === "completed") return { label: "已完成", tone: "success" };
-  return { label: "就绪", tone: "neutral" };
+export function statusPresentation(view: ConversationView): { label: string; tone: Tone; running: boolean } {
+  if (view.state.running_turn_id) return { label: "执行中", tone: "running", running: true };
+  if (view.state.last_error && Object.keys(view.state.last_error).length > 0) return { label: "失败", tone: "danger", running: false };
+  const lastStatus = String(view.turns.at(-1)?.status || "").toLowerCase();
+  if (lastStatus === "failed") return { label: "失败", tone: "danger", running: false };
+  if (["cancelled", "canceled"].includes(lastStatus)) return { label: "已取消", tone: "neutral", running: false };
+  if (["interrupted", "aborted"].includes(lastStatus)) return { label: "已中断", tone: "neutral", running: false };
+  if (lastStatus === "completed") return { label: "已完成", tone: "success", running: false };
+  return { label: "就绪", tone: "neutral", running: false };
+}
+
+export function formatRunDuration(fromIso: string | null | undefined, now: number): string {
+  const start = fromIso ? new Date(fromIso).getTime() : NaN;
+  if (!Number.isFinite(start)) return "";
+  const minutes = Math.max(0, Math.floor((now - start) / 60_000));
+  if (minutes < 1) return "不到 1 分钟";
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分钟` : `${hours} 小时`;
+  return `${Math.floor(hours / 24)} 天`;
 }
 
 export function workspaceLabel(view: ConversationView): string {

@@ -89,18 +89,18 @@ export function ConversationComposerModes({
     const models = selectedCredential ? allCredentialModels(selectedCredential) : [];
     const thinking = modelThinkingControls(selectedModelMetadata, models, selectedEffort);
     const serviceTiers = modelServiceTiers(selectedModelMetadata);
-    const variantFamily = !serviceTiers.length && selectedModelMetadata?.variant?.parameters.speed !== undefined
+    const variantFamily = !serviceTiers.length && selectedModelMetadata?.variant?.parameters?.speed !== undefined
       ? models.filter((model) => model.variant?.family_id === selectedModelMetadata.variant?.family_id)
       : [];
     const speedOptions: ComposerSpeedOption[] = serviceTiers.length
       ? serviceTierSpeedOptions(serviceTiers)
-      : [...new Set(variantFamily.map((model) => model.variant?.parameters.speed).filter((value): value is string => value !== undefined))]
+      : [...new Set(variantFamily.map((model) => model.variant?.parameters?.speed).filter((value): value is string => value !== undefined))]
         .map((value) => variantSpeedOption(value, !selectedModelMetadata || !modelVariantForParameter(variantFamily, selectedModelMetadata, "speed", value)));
     return { thinking, serviceTiers, variantFamily, speedOptions };
   }, [selectedCredential, selectedModelMetadata, selectedEffort]);
   const effortLevels = thinking.choices.map(choice => choice.value);
   const activeTier = effectiveServiceTier(selectedModelMetadata, selectedServiceTier);
-  const variantSpeed = variantFamily.length ? selectedModelMetadata?.variant?.parameters.speed ?? "" : "";
+  const variantSpeed = variantFamily.length ? selectedModelMetadata?.variant?.parameters?.speed ?? "" : "";
   const activeSpeedValue = serviceTiers.length ? activeTier : variantSpeed;
   const activeSpeed = speedOptions.find((option) => option.value === activeSpeedValue);
   const speedActive = Boolean(activeSpeed && activeSpeed.level !== "standard");
@@ -121,13 +121,7 @@ export function ConversationComposerModes({
   const planMode = interactionMode === "plan";
   const showInteractionMode = typeof onInteractionModeChange === "function" && (planMode || planModeAvailable);
   const planToggleDisabled = !planMode && !planModeAvailable;
-  const planSummary = planMode
-    ? (planModeAvailable
-      ? "规划模式：只读分析并产出计划，点击返回默认模式"
-      : `规划模式：当前 Runtime 不再支持，点击返回默认模式。${planModeReason || "conversation.interaction_mode_unsupported"}`)
-    : planModeAvailable
-      ? "默认模式：点击进入规划模式（只读探索，先出计划再实施）"
-      : `规划模式不可用：${planModeReason || "当前 Runtime 不支持规划模式"}`;
+  const planSummary = planModeSummary(planMode, planModeAvailable, planModeReason);
   const activeAccess = selectedAccessMode;
   const accessUnavailable = accessModes.length > 0 && !accessModes.includes(selectedAccessMode);
 
@@ -193,26 +187,21 @@ export function ConversationComposerModes({
 
   return (
     <div className={cn("flex min-w-0 items-center gap-0.5", className)} data-testid="composer-mode-controls">
-      {showInteractionMode ? (
-        <Tooltip content={planSummary} shortcut={planToggleDisabled ? undefined : splitShortcut(bindings.interactionMode)}>
+      {showInteractionMode && planMode ? (
+        <Tooltip content={planSummary} shortcut={splitShortcut(bindings.interactionMode)}>
           <span className="inline-flex">
             <button
               type="button"
               aria-label={planSummary}
-              aria-pressed={planMode}
+              aria-pressed
               aria-keyshortcuts="Shift+Tab"
-              disabled={planToggleDisabled}
-              onClick={() => onInteractionModeChange?.(planMode ? "default" : "plan")}
-              className={cn(
-                controlClass,
-                planMode && "bg-cx-active text-cx-fg",
-                planToggleDisabled && "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-cx-fg-3",
-              )}
-              data-testid="composer-interaction-mode-toggle"
+              onClick={() => onInteractionModeChange?.("default")}
+              className={cn(controlClass, "bg-cx-accent-soft text-cx-accent hover:bg-cx-accent-soft hover:text-cx-accent")}
+              data-testid="composer-plan-mode-chip"
               data-mode={interactionMode}
             >
               <Icon name="listChecks" size={14} className="shrink-0" />
-              <span className={cn("truncate", compact && "sr-only")}>{planMode ? "规划" : "构建"}</span>
+              <span className={cn("truncate", compact && "sr-only")}>规划模式</span>
             </button>
           </span>
         </Tooltip>
@@ -256,7 +245,7 @@ export function ConversationComposerModes({
           </span>
         </Tooltip>
       ) : null}
-      {showInteractionMode && showAccess ? <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-cx-border-subtle" /> : null}
+      {showInteractionMode && planMode && showAccess ? <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-cx-border-subtle" /> : null}
       {showAccess ? (
         <Tooltip content={accessUnavailable ? accessModeReason || "当前权限模式不可用，请重新选择" : access.detail} shortcut={splitShortcut(bindings.accessPicker)} disabled={accessOpen}>
           <span className="inline-flex">
@@ -302,5 +291,50 @@ export function ConversationComposerModes({
         </Tooltip>
       ) : null}
     </div>
+  );
+}
+
+function planModeSummary(planMode: boolean, available: boolean, reason: string): string {
+  if (planMode) {
+    return available
+      ? "规划模式：只读分析并产出计划，点击退出"
+      : ["当前 Runtime 不再支持规划模式，点击返回默认模式", reason].filter(Boolean).join("。");
+  }
+  return available
+    ? "进入规划模式：只读探索，先出计划再实施"
+    : `规划模式不可用：${reason || "当前 Runtime 不支持规划模式"}`;
+}
+
+export function ComposerPlanModeHint({
+  interactionMode = "default",
+  planModeAvailable = false,
+  planModeReason = "",
+  onInteractionModeChange,
+}: Pick<ConversationComposerModesProps, "interactionMode" | "planModeAvailable" | "planModeReason" | "onInteractionModeChange">) {
+  const bindings = useShortcutBindings();
+  const planMode = interactionMode === "plan";
+  if (!onInteractionModeChange || (!planMode && !planModeAvailable)) return null;
+  const keys = splitShortcut(bindings.interactionMode);
+  const summary = planModeSummary(planMode, planModeAvailable, planModeReason);
+  return (
+    <Tooltip content={summary} shortcut={keys.length ? keys : undefined}>
+      <button
+        type="button"
+        aria-label={summary}
+        aria-pressed={planMode}
+        aria-keyshortcuts="Shift+Tab"
+        onClick={() => onInteractionModeChange(planMode ? "default" : "plan")}
+        className="cx-context-plan-hint cx-press inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[7px] px-1.5 text-cx-xs text-cx-fg-4 outline-none hover:bg-cx-hover hover:text-cx-fg-3 focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"
+        data-testid="composer-interaction-mode-toggle"
+        data-mode={interactionMode}
+      >
+        {keys.length ? (
+          <span className="cx-context-plan-keys inline-flex items-center gap-px font-cx-sans font-medium">
+            {keys.map((key) => <span key={key} className={/^[⇧⌘⌥⌃]$/.test(key) ? "text-[13px] leading-none" : undefined}>{key}</span>)}
+          </span>
+        ) : null}
+        <span>{planMode ? "退出规划" : "规划模式"}</span>
+      </button>
+    </Tooltip>
   );
 }

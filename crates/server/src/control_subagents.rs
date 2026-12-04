@@ -198,19 +198,33 @@ pub async fn deliver_pending(s: &Arc<AppState>, child_id: &str) -> Result<(), Va
 }
 pub async fn accepted(s: &Arc<AppState>, parent: &str, command: &str) -> Result<(), Value> {
     let Some(key) = command.strip_prefix("control:") else { return Ok(()); };
-    let guard = s.chat.active.lock().await;
-    for mut doc in s.store.list(chat::COLLECTION).map_err(|error|json!({"message":error.to_string()}))? {
-        if doc["thread"]["state"]["lineage"]["parent_thread_id"] != parent { continue; }
-        let id = doc["thread"]["thread_id"].as_str().unwrap().to_owned();
-        let report = &mut doc["thread"]["state"]["subagent_report"];
-        let mut changed = false;
-        if report["pending_delivery"]["key"] == key { report["pending_delivery"] = Value::Null; changed = true; }
-        if let Some(rows) = report["pending_reports"].as_array_mut() {
-            let before = rows.len(); rows.retain(|row|row["key"] != key); changed |= before != rows.len();
+    let children = s
+        .store
+        .conversation_thread_ids_by_parent(parent)
+        .map_err(|error| json!({"message":error.to_string()}))?;
+    if !children.is_empty() {
+        let guard = s.chat.active.lock().await;
+        for id in children {
+            let Some(mut doc) = s
+                .store
+                .get(chat::COLLECTION, &id)
+                .map_err(|error| json!({"message":error.to_string()}))?
+            else {
+                continue;
+            };
+            if doc["thread"]["state"]["lineage"]["parent_thread_id"] != parent {
+                continue;
+            }
+            let report = &mut doc["thread"]["state"]["subagent_report"];
+            let mut changed = false;
+            if report["pending_delivery"]["key"] == key { report["pending_delivery"] = Value::Null; changed = true; }
+            if let Some(rows) = report["pending_reports"].as_array_mut() {
+                let before = rows.len(); rows.retain(|row|row["key"] != key); changed |= before != rows.len();
+            }
+            if changed { chat::save(s, &id, &mut doc).map_err(|(_, body)|body.0["error"].clone())?; }
         }
-        if changed { chat::save(s, &id, &mut doc).map_err(|(_, body)|body.0["error"].clone())?; }
+        drop(guard);
     }
-    drop(guard);
     crate::control_pr::accepted(s, parent, key)
 }
 
@@ -267,7 +281,38 @@ pub async fn on_turn_ended(
     }
     if outcome == "failed" {
         let id = uuid::Uuid::new_v4().to_string();
-        return dispatch(s, child_id, "failed", error, &id).await;
+        let last_err = &doc["thread"]["state"]["last_error"];
+        let parsed_err: Value = serde_json::from_str(error).unwrap_or(Value::Null);
+        let code = last_err["code"]
+            .as_str()
+            .or_else(|| parsed_err["code"].as_str())
+            .unwrap_or("");
+        let stop_reason = last_err["stop_reason"]
+            .as_str()
+            .or_else(|| parsed_err["stop_reason"].as_str())
+            .unwrap_or("");
+        let category = last_err["category"]
+            .as_str()
+            .or_else(|| parsed_err["category"].as_str())
+            .unwrap_or("");
+        let is_policy_refusal = matches!(
+            code,
+            "provider.policy_refused" | "refusal" | "content_filter" | "policy_refused" | "ProviderRefusal"
+        ) || matches!(stop_reason, "refusal" | "content_filter")
+            || category == "provider_refusal";
+        let failure_detail = if is_policy_refusal {
+            json!({
+                "code": "provider.policy_refused",
+                "category": "provider_refusal",
+                "stop_reason": if stop_reason.is_empty() { code } else { stop_reason },
+                "retryable": false,
+                "message": error,
+            })
+            .to_string()
+        } else {
+            error.to_owned()
+        };
+        return dispatch(s, child_id, "failed", &failure_detail, &id).await;
     }
     if busy(&doc)
         || doc["queue"]
@@ -277,8 +322,7 @@ pub async fn on_turn_ended(
         return Ok(());
     }
     let adapter = doc["runtime"]["adapter_id"].as_str().unwrap_or("");
-    let has_mcp = crate::agent_runtime::descriptors::for_adapter(adapter)
-        .is_some_and(|(_, a)| a.capabilities.mcp)
+    let has_mcp = crate::agent_runtime::pool::supports_mcp_gateway(adapter)
         && doc["native_session"]["mcp_attached"] != false;
     if state["reminded"] != true && has_mcp {
         doc["thread"]["state"]["subagent_report"]["reminded"] = json!(true);
@@ -311,32 +355,40 @@ pub async fn on_turn_ended(
 }
 
 pub async fn resume_parent(s: &Arc<AppState>, parent: &str) -> Result<(), Value> {
-    for doc in s
+    for id in s
         .store
-        .list(chat::COLLECTION)
+        .conversation_thread_ids_by_parent(parent)
         .map_err(|error| json!({"message":error.to_string()}))?
     {
-        if doc["thread"]["state"]["lineage"]["parent_thread_id"] == parent
-            && has_pending(&doc)
-        {
-            if let Some(id) = doc["thread"]["thread_id"].as_str() {
-                deliver_pending(s, id).await?;
-            }
+        let Some(doc) = s
+            .store
+            .get(chat::COLLECTION, &id)
+            .map_err(|error| json!({"message":error.to_string()}))?
+        else {
+            continue;
+        };
+        if doc["thread"]["state"]["lineage"]["parent_thread_id"] == parent && has_pending(&doc) {
+            deliver_pending(s, &id).await?;
         }
     }
     Ok(())
 }
 
 pub async fn recover(s: &Arc<AppState>) -> Result<(), Value> {
-    for doc in s
+    for id in s
         .store
-        .list(chat::COLLECTION)
+        .conversation_thread_ids_with_pending_subagent_reports()
         .map_err(|e| json!({"code":"storage.unavailable","message":e.to_string()}))?
     {
+        let Some(doc) = s
+            .store
+            .get(chat::COLLECTION, &id)
+            .map_err(|e| json!({"code":"storage.unavailable","message":e.to_string()}))?
+        else {
+            continue;
+        };
         if has_pending(&doc) {
-            if let Some(id) = doc["thread"]["thread_id"].as_str() {
-                deliver_pending(s, id).await?;
-            }
+            deliver_pending(s, &id).await?;
         }
     }
     Ok(())

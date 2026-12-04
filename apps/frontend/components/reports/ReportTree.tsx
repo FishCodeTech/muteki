@@ -970,7 +970,7 @@ export function ReportTree({
               {meta && <span className="min-w-0 truncate">{meta}</span>}
               {solved && (
                 <span className="inline-flex shrink-0 items-center gap-0.5 text-cx-success">
-                  <Icon name="check" size={11} />
+                  <Icon name="check" size={12} />
                   {solvedLabel}
                 </span>
               )}
@@ -1292,7 +1292,7 @@ export function ReportTree({
                 "flex h-8 items-center gap-2 rounded-lg px-2 text-left text-cx-sm text-cx-fg-2 hover:bg-cx-hover disabled:cursor-not-allowed disabled:opacity-40",
               )}
             >
-              <Icon name="folder" size={13} className="text-cx-fg-4" />
+              <Icon name="folder" size={14} className="text-cx-fg-4" />
               <span className="truncate">{o.label}</span>
             </button>
           ))}
@@ -1319,7 +1319,7 @@ function RunningMark({ startedAt }: { startedAt: number }) {
   const elapsed = useElapsedSeconds(startedAt);
   return (
     <span className="inline-flex shrink-0 items-center gap-1 text-cx-accent">
-      <Icon name="loader" size={11} className="cx-spin" />
+      <Icon name="loader" size={12} className="cx-spin" />
       {t("reports.gen.runningBadge")}
       <span className="tabular-nums">{fmtElapsed(elapsed)}</span>
     </span>

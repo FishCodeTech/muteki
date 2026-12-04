@@ -4,8 +4,10 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -329,7 +331,6 @@ export function ImageStageView({
           </span>
         </div>
       ) : (
-        // eslint-disable-next-line @next/next/no-img-element
         <img
           key={src}
           src={src}
@@ -343,7 +344,7 @@ export function ImageStageView({
       )}
       {!stage.natural && !stage.failed ? (
         <div className="pointer-events-none absolute inset-0 grid place-items-center text-cx-fg-4">
-          <Icon name="loader" size={18} className="animate-spin" />
+          <Icon name="loader" size={16} className="animate-spin" />
         </div>
       ) : null}
       {children}
@@ -412,7 +413,6 @@ export function ImageLightbox({
                       : "opacity-60 shadow-[0_0_0_1px_var(--cx-border)] hover:opacity-100",
                   )}
                 >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img src={item.src} alt="" draggable={false} className="size-full object-cover" />
                 </button>
               ))}
@@ -479,7 +479,7 @@ function LightboxBody({
     <>
       <header className="flex h-14 shrink-0 items-center gap-3 px-4" data-testid="image-lightbox-toolbar">
         <span className="flex min-w-0 flex-1 items-center gap-2 text-cx-sm">
-          <Icon name="image" size={15} className="shrink-0 text-cx-fg-3" />
+          <Icon name="image" size={16} className="shrink-0 text-cx-fg-3" />
           <span className="truncate font-medium text-cx-fg" title={image.name}>{image.name}</span>
           {dims ? <span className="cx-tabular shrink-0 text-cx-fg-4">{dims}</span> : null}
           {position ? <span className="cx-tabular shrink-0 text-cx-fg-4">· {position}</span> : null}
@@ -536,27 +536,132 @@ export function useImageLightbox(images: ViewerImage[]) {
   return { openAt, element };
 }
 
-export function ExpandableImage({ src, alt, name, className, onError, onDownload, onExpand }: {
+function parsePositiveDimension(value: number | string | undefined): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? Math.round(value) : null;
+  if (typeof value === "string" && /^\s*\d+(?:\.\d+)?\s*(?:px)?\s*$/i.test(value)) {
+    const parsed = Number.parseFloat(value);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+  }
+  return null;
+}
+
+function parseDataImageDimensions(src: string): { width: number; height: number } | null {
+  const match = /^data:image\/(png|gif|webp|jpeg|jpg);base64,/i.exec(src);
+  if (!match || typeof atob !== "function") return null;
+  const kind = match[1].toLowerCase();
+  const payload = src.slice(match[0].length);
+  const maxChars = kind === "jpeg" || kind === "jpg" ? Math.min(payload.length, 87380) : Math.min(payload.length, 128);
+  const aligned = maxChars - (maxChars % 4);
+  if (aligned < 16) return null;
+  let binary: string;
+  try {
+    binary = atob(payload.slice(0, aligned));
+  } catch {
+    return null;
+  }
+  const len = binary.length;
+  const byteAt = (index: number) => binary.charCodeAt(index);
+  const u16be = (index: number) => (byteAt(index) << 8) | byteAt(index + 1);
+  const u16le = (index: number) => byteAt(index) | (byteAt(index + 1) << 8);
+  const u32be = (index: number) => (((byteAt(index) << 24) | (byteAt(index + 1) << 16) | (byteAt(index + 2) << 8) | byteAt(index + 3)) >>> 0);
+  const valid = (width: number, height: number) => (
+    width > 0 && height > 0 && width <= 32768 && height <= 32768 ? { width, height } : null
+  );
+  if (kind === "png" && len >= 24 && byteAt(0) === 0x89 && byteAt(1) === 0x50 && byteAt(2) === 0x4e && byteAt(3) === 0x47) {
+    return valid(u32be(16), u32be(20));
+  }
+  if (kind === "gif" && len >= 10 && binary.startsWith("GIF8")) {
+    return valid(u16le(6), u16le(8));
+  }
+  if (kind === "webp" && len >= 30 && binary.startsWith("RIFF") && binary.slice(8, 12) === "WEBP") {
+    const chunk = binary.slice(12, 16);
+    if (chunk === "VP8 " && len >= 30) {
+      return valid(u16le(26) & 0x3fff, u16le(28) & 0x3fff);
+    }
+    if (chunk === "VP8L" && len >= 25) {
+      const bits = (byteAt(21) | (byteAt(22) << 8) | (byteAt(23) << 16) | (byteAt(24) << 24)) >>> 0;
+      return valid((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
+    }
+    if (chunk === "VP8X" && len >= 30) {
+      const width = (byteAt(24) | (byteAt(25) << 8) | (byteAt(26) << 16)) + 1;
+      const height = (byteAt(27) | (byteAt(28) << 8) | (byteAt(29) << 16)) + 1;
+      return valid(width, height);
+    }
+  }
+  if ((kind === "jpeg" || kind === "jpg") && len >= 4 && byteAt(0) === 0xff && byteAt(1) === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < len) {
+      while (offset < len && byteAt(offset) !== 0xff) offset += 1;
+      while (offset < len && byteAt(offset) === 0xff) offset += 1;
+      if (offset >= len) break;
+      const marker = byteAt(offset);
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
+      if (offset + 2 > len) break;
+      const segLen = u16be(offset);
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof = (marker >= 0xc0 && marker <= 0xc3)
+        || (marker >= 0xc5 && marker <= 0xc7)
+        || (marker >= 0xc9 && marker <= 0xcb)
+        || (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        return valid(u16be(offset + 5), u16be(offset + 3));
+      }
+      offset += segLen;
+    }
+  }
+  return null;
+}
+
+export function ExpandableImage({ src, alt, name, className, width, height, fixedFrame = false, onError, onDownload, onExpand }: {
   src: string;
   alt: string;
   name?: string;
   className?: string;
+  width?: number | string;
+  height?: number | string;
+  fixedFrame?: boolean;
   onError?: () => void;
   onDownload?: (() => void) | null;
   onExpand?: (src: string, name: string) => void;
 }) {
   const imageName = name || alt || "image";
   const lightbox = useImageLightbox([{ src, name: imageName, onDownload }]);
+  const dims = useMemo(() => {
+    const explicitW = parsePositiveDimension(width);
+    const explicitH = parsePositiveDimension(height);
+    if (explicitW && explicitH) return { width: explicitW, height: explicitH };
+    return fixedFrame ? null : parseDataImageDimensions(src);
+  }, [fixedFrame, height, src, width]);
+  const buttonStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!dims) return undefined;
+    const maxWidthAtHeightCap = (420 * dims.width) / dims.height;
+    return {
+      width: `min(100%, ${dims.width}px, ${maxWidthAtHeightCap.toFixed(2)}px)`,
+      aspectRatio: `${dims.width} / ${dims.height}`,
+    };
+  }, [dims]);
   return (
     <>
       <button
         type="button"
         aria-label={`查看图片 ${name || alt || ""}`.trim()}
         onClick={() => onExpand ? onExpand(src, imageName) : lightbox.openAt(0)}
-        className="cx-md-img-button"
+        className={dims ? "cx-md-img-button cx-md-img-button-sized" : "cx-md-img-button cx-md-img-frame"}
+        style={buttonStyle}
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={src} alt={alt} loading="lazy" decoding="async" draggable={false} className={className} onError={onError} />
+        <img
+          src={src}
+          alt={alt}
+          width={dims?.width}
+          height={dims?.height}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          className={cn(className, dims ? "cx-md-img-sized" : "cx-md-img-contained")}
+          onError={onError}
+        />
       </button>
       {!onExpand && lightbox.element}
     </>

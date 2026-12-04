@@ -31,7 +31,7 @@ import {
 } from "@/lib/useRun";
 import { AddAgentDialog, type AddAgentInput } from "./AddAgentDialog";
 import { CredentialEditor, type CredentialValues, type DraftTestValues } from "./CredentialEditor";
-import { EngineList } from "./EngineList";
+import { EngineList, type PlaceholderEngineRow } from "./EngineList";
 import { DeleteConfirm, ImportRow, TestSummary } from "./InlinePanels";
 import { ModelTable, rowIdentity, type AgentModelRow, type ModelGroup } from "./ModelTable";
 import { PricingFooter } from "./PricingFooter";
@@ -50,6 +50,28 @@ const BACKEND_OPTIONS: ListOption<WorkerSettings["worker_backend"]>[] = [
   { value: "local", label: "本地环境测试" },
   { value: "container", label: "容器环境测试" },
 ];
+
+const DEFAULT_CHAT_PLACEHOLDERS: readonly PlaceholderEngineRow[] = [
+  { engine: "codex", label: "Codex" },
+  { engine: "claude", label: "Claude Code" },
+  { engine: "agy", label: "Antigravity (agy)" },
+];
+
+const DEFAULT_TASK_PLACEHOLDERS: readonly PlaceholderEngineRow[] = [
+  { engine: "codex", label: "Codex" },
+  { engine: "claude", label: "Claude Code" },
+  { engine: "cursor", label: "Cursor" },
+  { engine: "grok", label: "Grok" },
+  { engine: "opencode", label: "OpenCode" },
+  { engine: "pi", label: "Pi" },
+  { engine: "kimi", label: "Kimi Code" },
+  { engine: "omp", label: "OMP" },
+  { engine: "devin", label: "Devin CLI" },
+  { engine: "droid", label: "Droid" },
+  { engine: "agy", label: "Antigravity (agy)" },
+];
+
+const lastKnownEnginePlaceholders: Partial<Record<"chat" | "task", PlaceholderEngineRow[]>> = {};
 
 type Panel = { kind: "create"; engine: Engine; nonce: number } | { kind: "edit" | "delete" | "import"; id: string; engine: Engine; nonce: number };
 
@@ -178,6 +200,16 @@ export function AgentsSettings({ taskSettings = false, navigation, onCredentials
     return { engine, label, cliAdapterId: identity.cli_adapter_id, credentials: engineCredentials, instances: engineInstances, primaryCredential, primaryInstance, enabled, version: primaryInstance?.health?.runtime_version || "", readyCredentialCount, modelCount, environmentCount: engineInstances.length, statusKind, statusText, supportStatus: "supported", disabledReason: "", added, defaultListed };
   }), [credentials, descriptors, instances, taskSettings]);
   const listedEngines = useMemo(() => engines.filter((item) => item.added), [engines]);
+  const placeholderKey = taskSettings ? "task" : "chat";
+  useEffect(() => {
+    if (!loading && listedEngines.length > 0) {
+      lastKnownEnginePlaceholders[placeholderKey] = listedEngines.map((item) => ({ engine: item.engine, label: item.label }));
+    }
+  }, [listedEngines, loading, placeholderKey]);
+  const placeholderEngines = useMemo<readonly PlaceholderEngineRow[]>(() => {
+    if (listedEngines.length > 0) return listedEngines.map((item) => ({ engine: item.engine, label: item.label }));
+    return lastKnownEnginePlaceholders[placeholderKey] ?? (taskSettings ? DEFAULT_TASK_PLACEHOLDERS : DEFAULT_CHAT_PLACEHOLDERS);
+  }, [listedEngines, placeholderKey, taskSettings]);
 
   const [localSelection, setLocalSelection] = useState<AgentsSelection>({ engine: null, instanceId: "", credentialId: "" });
   const taskSelectionInitialized = useRef(false);
@@ -822,9 +854,15 @@ export function AgentsSettings({ taskSettings = false, navigation, onCredentials
           </div>
         ) : null}
         <div className="flex items-center gap-3">
-          {lastCheckedAt ? <span className="inline-flex items-center gap-1.5 text-cx-xs text-cx-fg-3"><Icon name="clock" size={13} />{lastCheckedAt}</span> : null}
+          <span className="inline-flex min-w-[74px] items-center gap-1.5 tabular-nums text-cx-xs text-cx-fg-3">
+            <Icon name="clock" size={14} />
+            <span>{lastCheckedAt || "—"}</span>
+          </span>
           <Button size="sm" variant="outline" icon="refresh" loading={refreshing} disabled={loading || Boolean(busyItem)} onClick={() => void refreshAll()}>
-            {refreshing ? "探测中…" : "探测全部"}
+            <span className="inline-grid">
+              <span className={refreshing ? "col-start-1 row-start-1" : "invisible col-start-1 row-start-1"} aria-hidden={!refreshing || undefined}>探测中…</span>
+              <span className={refreshing ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"} aria-hidden={refreshing || undefined}>探测全部</span>
+            </span>
           </Button>
         </div>
       </div>
@@ -843,10 +881,11 @@ export function AgentsSettings({ taskSettings = false, navigation, onCredentials
       <div className="grid grid-cols-1 items-start gap-4 @3xl/agents:grid-cols-[17rem_minmax(0,1fr)]">
         <EngineList
           engines={listedEngines}
+          placeholderEngines={placeholderEngines}
           loading={loading}
           query={listQuery}
           onQueryChange={setListQuery}
-          selectedEngine={currentEngine?.engine || null}
+          selectedEngine={currentEngine?.engine || (loading ? selection.engine : null) || null}
           selectedInstanceId={currentEngine && selection.instanceId ? (taskSettings ? currentInstance?.instance_id : currentInstance?.key) || "" : ""}
           useInstanceKeys={!taskSettings}
           busyItem={busyItem}
@@ -854,7 +893,7 @@ export function AgentsSettings({ taskSettings = false, navigation, onCredentials
           onToggle={(item) => void toggleEngine(item)}
           onToggleInstance={!taskSettings ? (item, instance) => void toggleInstance(item, instance) : undefined}
           onAdd={!taskSettings ? () => openAddDialog() : undefined}
-          className={cn("@3xl/agents:sticky @3xl/agents:top-2", currentEngine && "hidden @3xl/agents:flex")}
+          className={cn("@3xl/agents:sticky @3xl/agents:top-2", (currentEngine || (loading && selection.engine)) && "hidden @3xl/agents:flex")}
         />
 
         {currentEngine ? (
@@ -982,6 +1021,38 @@ export function AgentsSettings({ taskSettings = false, navigation, onCredentials
                   <Button size="sm" variant="outline" icon="plus" disabled={panel?.kind === "create"} onClick={openCreate}>新增接入方式</Button>
                 </>}
               />
+            </div>
+          </div>
+        ) : loading ? (
+          <div className={cn("flex min-w-0 flex-col gap-4", !selection.engine && "hidden @3xl/agents:flex")} role="status" aria-label="正在读取引擎详情">
+            {selection.engine ? (
+              <div className="@3xl/agents:hidden">
+                <Button size="sm" variant="ghost" icon="arrowLeft" onClick={() => applySelection({ engine: null, instanceId: "", credentialId: "" }, "push")}>返回引擎列表</Button>
+              </div>
+            ) : null}
+            <div className="cx-settings-card" data-settings-anchor="agents-runtime" id="setting-agents-runtime">
+              <div className="grid grid-cols-[44px_minmax(0,1fr)] items-center gap-3 px-4 py-3.5 @xl/agents:grid-cols-[44px_minmax(0,1fr)_auto] @xl/agents:gap-4">
+                <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-cx-border bg-cx-bg">
+                  <EngineLogo engine={selection.engine || placeholderEngines[0]?.engine || "codex"} size={24} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <h2 className="text-cx-md font-semibold text-cx-fg">
+                      {placeholderEngines.find((item) => item.engine === selection.engine)?.label || placeholderEngines[0]?.label || "Agent"}
+                    </h2>
+                    <Badge tone="neutral" dot>读取中…</Badge>
+                  </div>
+                  <p className="mt-1 text-cx-xs leading-5 text-cx-fg-3">正在读取接入方式与模型目录…</p>
+                </div>
+                <div className="col-span-2 flex flex-wrap items-center justify-end gap-2 @xl/agents:col-span-1">
+                  <Button size="sm" variant="outline" icon="refresh" disabled>探测</Button>
+                  <Button size="sm" variant="outline" icon="settings2" disabled>配置</Button>
+                  <Switch size="sm" checked={false} disabled ariaLabel="引擎加载中" onCheckedChange={() => {}} />
+                </div>
+              </div>
+            </div>
+            <div className="cx-settings-card px-4 py-8 text-center text-cx-sm text-cx-fg-3" data-settings-anchor="agents-models" id="setting-agents-models">
+              正在读取接入方式与模型列表…
             </div>
           </div>
         ) : (

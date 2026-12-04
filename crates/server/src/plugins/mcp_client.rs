@@ -546,6 +546,7 @@ async fn spawn(config: &Value, package: &Path, state: &Path, alive: Arc<AtomicBo
     let network = config["network"].as_array().is_some_and(|n| !n.is_empty());
     let command = if host { argv } else { isolated(&argv, package, state, &env, network).await? };
     let log = state.join("mcp-stderr.log");
+    crate::host_process::rotate_log_if_over(&log, 8 * 1024 * 1024);
     let stderr = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -576,9 +577,53 @@ async fn spawn(config: &Value, package: &Path, state: &Path, alive: Arc<AtomicBo
         let pending = pending.clone();
         let stdin = stdin.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+            const MAX_MCP_LINE: usize = 32 * 1024 * 1024;
+            let mut reader = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                let mut oversized = false;
+                loop {
+                    let Ok(buf) = reader.fill_buf().await else {
+                        raw.clear();
+                        break;
+                    };
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let take = pos + 1;
+                        if raw.len().saturating_add(take) <= MAX_MCP_LINE {
+                            raw.extend_from_slice(&buf[..take]);
+                        } else {
+                            oversized = true;
+                        }
+                        reader.consume(take);
+                        break;
+                    }
+                    let len = buf.len();
+                    if raw.len().saturating_add(len) <= MAX_MCP_LINE {
+                        raw.extend_from_slice(buf);
+                    } else {
+                        oversized = true;
+                    }
+                    reader.consume(len);
+                }
+                if raw.is_empty() && !oversized {
+                    break;
+                }
+                if oversized {
+                    tracing::warn!("MCP stdout line exceeded 32 MiB limit; dropping oversized frame");
+                    raw.clear();
+                    raw.shrink_to(64 * 1024);
+                    continue;
+                }
+                let message = serde_json::from_slice::<Value>(&raw).ok();
+                if raw.capacity() > 256 * 1024 {
+                    raw.clear();
+                    raw.shrink_to(64 * 1024);
+                }
+                let Some(message) = message else { continue };
                 if let Some(method) = message["method"].as_str() {
                     if message.get("id").is_some_and(|id| !id.is_null()) {
                         let response = match method {

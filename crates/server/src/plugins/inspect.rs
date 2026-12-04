@@ -115,7 +115,7 @@ pub fn gateway_tools(engine: &str) -> bool {
     let Some(descriptor) = descriptors::find(engine) else { return false };
     let adapter = descriptor.default_adapter();
     adapter.capability_gateway
-        && crate::agent_runtime::pool::attaches_mcp(&adapter.adapter_id)
+        && crate::agent_runtime::pool::supports_mcp_gateway(&adapter.adapter_id)
 }
 
 

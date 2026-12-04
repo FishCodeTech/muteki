@@ -79,16 +79,22 @@ pub fn find_existing_started_thread(
     caller: &str,
     request_id: &str,
 ) -> Result<Option<Value>, Value> {
-    for thread in s
+    for tid in s
         .store
-        .list(chat::COLLECTION)
+        .conversation_thread_ids_containing(request_id)
         .map_err(|error| json!({"code":"storage.unavailable","message":error.to_string()}))?
     {
+        let Some(thread) = s
+            .store
+            .conversation_metadata_doc(&tid)
+            .map_err(|error| json!({"code":"storage.unavailable","message":error.to_string()}))?
+        else {
+            continue;
+        };
         if thread["thread"]["started_by"]["thread_id"] == caller
             && thread["thread"]["started_by"]["request_id"] == request_id
         {
-            return started_thread(s, thread["thread"]["thread_id"].as_str().unwrap(), false)
-                .map(Some);
+            return started_thread(s, &tid, false).map(Some);
         }
     }
     let old_parent = chat::load(s, caller).map_err(cmd_error)?;
@@ -142,12 +148,33 @@ pub async fn start_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Resu
     if args["prompt"].as_str().is_none_or(|text|text.trim().is_empty()) && !has_attachments {return Err(json!({"code":"control.message_empty","message":"message is empty"}));}
     let caller_doc = chat::load(s, caller).map_err(cmd_error)?;
     let caller_is_src = caller_doc["thread"]["mode"] == "src";
+    let caller_src_scoped = control::is_src_scoped_caller(s, caller);
     let has_src_delegation_args = ["delegation_profile", "todo_id", "allowed_refs", "allowed_tools"]
         .iter()
         .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
     let subagent = args["subagent"]
         .as_bool()
         .unwrap_or(caller_is_src || has_src_delegation_args);
+    if caller_src_scoped && !subagent {
+        return Err(json!({
+            "code": "control.scope.outside",
+            "category": "permission",
+            "message": "SRC threads may only start delegated SRC subagents (subagent=true)."
+        }));
+    }
+    if caller_src_scoped
+        && let Some(explicit_project) = args["project_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        && !control::src_isolation_allows_project(s, caller, explicit_project)
+    {
+        return Err(json!({
+            "code": "control.scope.outside",
+            "category": "permission",
+            "message": format!("project {explicit_project} is outside your SRC Project isolation scope.")
+        }));
+    }
     if !subagent && args["workspace"] == "worktree" {
         return Err(json!({"code":"control.workspace_invalid","message":"workspace worktree is only for a subagent"}));
     }
@@ -308,18 +335,21 @@ pub async fn start_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Resu
         let request_id = args["idempotency_key"].as_str().ok_or_else(
             || json!({"code":"control.request_id_required","message":"request_id is required"}),
         )?;
-        for existing in s
+        for tid in s
             .store
-            .list(chat::COLLECTION)
+            .conversation_thread_ids_containing(request_id)
             .map_err(|e| json!({"code":"storage.unavailable","message":e.to_string()}))?
         {
+            let Some(existing) = s
+                .store
+                .conversation_metadata_doc(&tid)
+                .map_err(|e| json!({"code":"storage.unavailable","message":e.to_string()}))?
+            else {
+                continue;
+            };
             let started = &existing["thread"]["started_by"];
             if started["thread_id"] == caller && started["request_id"] == request_id {
-                return started_thread(
-                    s,
-                    existing["thread"]["thread_id"].as_str().unwrap_or(""),
-                    false,
-                );
+                return started_thread(s, &tid, false);
             }
         }
         let new_tid = uuid::Uuid::new_v4().to_string();
@@ -403,9 +433,38 @@ pub async fn start_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Resu
             "shared"
         });
     }
-    let provider = args["provider"].as_str().or_else(|| args["engine"].as_str());
-    let report_tools = provider.and_then(crate::agent_runtime::descriptors::find).map(|engine|engine.identity.default_adapter_id.clone())
-        .and_then(|id|crate::agent_runtime::descriptors::for_adapter(&id).map(|(_,adapter)|adapter.capabilities.mcp)).unwrap_or(true);
+    let target_adapter_id = args["adapter_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|id| crate::agent_runtime::descriptors::for_adapter(id).map(|(_, a)| a.adapter_id.as_str()))
+        .or_else(|| {
+            let engine = args["provider"]
+                .as_str()
+                .or_else(|| args["engine"].as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?;
+            let inherited = args["inherited_adapter_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if let (Some(desc), Some(inh)) = (crate::agent_runtime::descriptors::find(engine), inherited)
+                && desc.adapter(inh).is_some()
+            {
+                return Some(inh);
+            }
+            crate::agent_runtime::descriptors::for_adapter(engine).map(|(_, a)| a.adapter_id.as_str())
+        })
+        .or_else(|| {
+            args["inherited_adapter_id"]
+                .as_str()
+                .or_else(|| caller_doc["runtime"]["adapter_id"].as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        });
+    let report_tools = target_adapter_id
+        .map(crate::agent_runtime::pool::supports_mcp_gateway)
+        .unwrap_or(true);
     if report_tools && let Some(prompt_str) = payload["prompt"].as_str() {
         payload["prompt"] = json!(format!("{prompt_str}{SUBAGENT_REPORT_FOOTER}"));
     }
@@ -546,6 +605,7 @@ pub async fn send_message(s: &Arc<AppState>, caller: &str, args: &Value) -> Resu
         && cdoc["thread"]["state"]["lineage"]["parent_thread_id"].as_str() == Some(caller)
         && cdoc["thread"]["state"]["status"] != "running"
     {
+        control::check_target(s, caller, &targets[0], &control::Grant::standard())?;
         let mut payload = crate::control_tools::engine_arguments(args);
         payload["subagent_id"] = json!(targets[0]);
         payload["prompt"] = json!(text);
@@ -574,7 +634,7 @@ pub async fn send_message(s: &Arc<AppState>, caller: &str, args: &Value) -> Resu
         return Ok(val["receipt"].clone());
     }
 
-    let (grant, _) = control::effective(s, caller).map_err(cmd_error)?;
+    let grant = control::Grant::standard();
     if mode == "schedule" {
         let deliver_at = if let Some(delay) = args["delay_seconds"].as_u64() {
             (chrono::Utc::now() + chrono::Duration::seconds(delay.min(86_400 * 7) as i64))
@@ -840,6 +900,7 @@ pub async fn control_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Re
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     )
     .to_owned();
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let action = args["action"].as_str().map(str::trim).unwrap_or("");
     let cmd_id = format!("ctrl-{action}:{target}:{}", uuid::Uuid::new_v4().simple());
 
@@ -1062,6 +1123,7 @@ pub async fn respond_input(s: &Arc<AppState>, caller: &str, args: &Value) -> Res
             "message": "`thread_id` must name another thread awaiting user input"
         }));
     }
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let doc = chat::load(s, &target).map_err(cmd_error)?;
     let pending = &doc["thread"]["state"]["pending_user_input"];
     if pending["status"] != "pending" {
@@ -1111,6 +1173,9 @@ pub async fn respond_approval(
 ) -> Result<Value, Value> {
     let target =
         control::resolve_thread_id(caller, args["thread_id"].as_str().unwrap_or("")).to_owned();
+    if !target.is_empty() {
+        control::check_target(s, caller, &target, &control::Grant::standard())?;
+    }
     if target.is_empty() || !crate::chat_subagents::is_descendant_of(s, &target, caller) {
         return Err(json!({
             "code": "control.respond_approval.subagent_only",
@@ -1187,6 +1252,7 @@ pub async fn rewind_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Res
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     )
     .to_owned();
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let turn_id = args["turn_id"].as_str().map(str::trim).unwrap_or("");
     if turn_id.is_empty() {
         return Err(json!({
@@ -1271,91 +1337,6 @@ pub async fn rewind_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Res
     }))
 }
 
-/// `muteki_move_thread`: rebind a thread to another `project_id`.
-pub fn move_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Value, Value> {
-    let target = control::resolve_thread_id(
-        caller,
-        args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
-    )
-    .to_owned();
-    let project_id = args["project_id"].as_str().map(str::trim).unwrap_or("");
-    if project_id.is_empty() {
-        return Err(json!({
-            "code": "control.move_thread.project_required",
-            "category": "validation",
-            "message": "`project_id` is required"
-        }));
-    }
-    if s.store.get("projects", project_id).ok().flatten().is_none() {
-        return Err(json!({
-            "code": "control.project.not_found",
-            "category": "not_found",
-            "message": format!("project {project_id} does not exist")
-        }));
-    }
-
-    let workspace_id = args["workspace_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            s.store
-                .list("workspaces")
-                .ok()?
-                .into_iter()
-                .find(|w| w["project_id"] == project_id && w["kind"] == "local")
-                .and_then(|w| w["workspace_id"].as_str().map(str::to_owned))
-        });
-
-    for _ in 0..8 {
-        let mut doc = chat::load(s, &target).map_err(cmd_error)?;
-        if doc["thread"]["state"]["status"] == "running" {
-            return Err(json!({
-                "code": "control.move_thread.running",
-                "category": "state",
-                "message": "cannot move a thread while a turn is running"
-            }));
-        }
-        let before = doc.clone();
-        doc["thread"]["project_id"] = json!(project_id);
-        if let Some(wid) = &workspace_id {
-            doc["thread"]["workspace_id"] = json!(wid);
-        }
-        chat::emit(
-            s,
-            &target,
-            &mut doc,
-            "core.thread.moved",
-            json!({"thread_id": target, "project_id": project_id, "workspace_id": workspace_id}),
-        );
-        if let Some((events, watermark)) = s
-            .store
-            .chat_commit_checked(&target, &doc, Some(&before), None)
-            .map_err(|e| control::storage(e).1.0["error"].clone())?
-        {
-            chat::finish_save(s, &target, &mut doc, events, watermark);
-            control::audit(
-                s,
-                caller,
-                &target,
-                action::MOVE,
-                json!({"project_id": project_id, "workspace_id": workspace_id}),
-            );
-            return Ok(json!({
-                "thread_id": target,
-                "project_id": project_id,
-                "workspace_id": workspace_id,
-            }));
-        }
-    }
-    Err(json!({
-        "code": "control.thread_busy",
-        "category": "state",
-        "message": "thread changed concurrently while moving"
-    }))
-}
-
 /// `muteki_git`: local Git operations (`Operate`) and remote/merge operations (`Category::GitRemote`).
 pub async fn git_tool(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Value, Value> {
     let target = control::resolve_thread_id(
@@ -1363,6 +1344,7 @@ pub async fn git_tool(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<V
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     )
     .to_owned();
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let action = args["action"].as_str().map(str::trim).unwrap_or("");
     let paths: Vec<String> = args["paths"]
         .as_array()
@@ -1432,6 +1414,7 @@ pub async fn git_tool(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<V
                     "message": "`source_thread_id` must name the worktree subagent thread to merge from"
                 }));
             }
+            control::check_target(s, caller, &source_tid, &control::Grant::standard())?;
             let squash = args["squash"].as_bool().unwrap_or(false);
             git_api::thread_merge_worktree_op(s, &source_tid, &target, squash)
                 .await
@@ -1471,6 +1454,7 @@ pub async fn pull_request_tool(
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     )
     .to_owned();
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let action = args["action"].as_str().unwrap_or("status");
     let map_pr_err =
         |(_, axum::Json(b)): (axum::http::StatusCode, axum::Json<Value>)| b["error"].clone();
@@ -1542,6 +1526,7 @@ pub fn terminal_tool(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Va
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     )
     .to_owned();
+    control::check_target(s, caller, &target, &control::Grant::standard())?;
     let action = args["action"].as_str().map(str::trim).unwrap_or("");
 
     match action {

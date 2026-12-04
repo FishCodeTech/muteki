@@ -33,7 +33,10 @@ export function useLocalPiInspector(
       return;
     }
     let cancelled = false;
+    let inFlight = false;
     const load = () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       fetchLocalPiInspector(runId)
         .then((snap) => {
           if (cancelled) return;
@@ -42,6 +45,9 @@ export function useLocalPiInspector(
         })
         .catch((err: unknown) => {
           if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     load();
@@ -50,7 +56,9 @@ export function useLocalPiInspector(
         cancelled = true;
       };
     }
-    const timer = window.setInterval(load, 2500);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) load();
+    }, 2500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

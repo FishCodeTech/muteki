@@ -42,7 +42,22 @@ impl Admission {
     }
 }
 
+static DESKTOP_RUNTIME: std::sync::RwLock<Option<(bool, Option<String>)>> =
+    std::sync::RwLock::new(None);
+
+pub(crate) fn configure_desktop(managed: bool, token: Option<String>) {
+    let mut guard = DESKTOP_RUNTIME.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((managed, token));
+}
+
 pub fn managed_desktop() -> bool {
+    if let Some((managed, _)) = DESKTOP_RUNTIME
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return *managed;
+    }
     std::env::var("MUTEKI_MANAGED_DESKTOP").is_ok_and(|v| v == "1")
 }
 
@@ -59,11 +74,26 @@ pub fn desktop_control_path(path: &str) -> bool {
 /// Whether the request carries the secret the managed desktop started this
 /// service with.
 pub fn desktop_control(headers: &axum::http::HeaderMap) -> bool {
-    let expected = std::env::var("MUTEKI_DESKTOP_CONTROL_TOKEN").ok();
+    let configured = DESKTOP_RUNTIME
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(_, token)| token.clone());
+    let expected = configured.or_else(|| std::env::var("MUTEKI_DESKTOP_CONTROL_TOKEN").ok());
     let given = headers
         .get("x-muteki-desktop-control")
         .and_then(|v| v.to_str().ok());
     control_matches(managed_desktop(), expected.as_deref(), given)
+}
+
+pub fn desktop_control_for(
+    headers: &axum::http::HeaderMap,
+    meta: Option<&crate::channel_server::ChannelRequestMeta>,
+) -> bool {
+    if meta.is_some_and(|m| m.desktop_control_authorized) && managed_desktop() {
+        return true;
+    }
+    desktop_control(headers)
 }
 
 fn control_matches(managed: bool, expected: Option<&str>, given: Option<&str>) -> bool {
@@ -80,7 +110,10 @@ fn control_matches(managed: bool, expected: Option<&str>, given: Option<&str>) -
             == 0
 }
 
-fn require_desktop(headers: &axum::http::HeaderMap) -> Result<(), Response> {
+fn require_desktop(
+    headers: &axum::http::HeaderMap,
+    meta: Option<&crate::channel_server::ChannelRequestMeta>,
+) -> Result<(), Response> {
     if !managed_desktop() {
         return Err(error(
             StatusCode::NOT_FOUND,
@@ -88,7 +121,7 @@ fn require_desktop(headers: &axum::http::HeaderMap) -> Result<(), Response> {
             "Not a managed desktop service",
         ));
     }
-    if !desktop_control(headers) {
+    if !desktop_control_for(headers, meta) {
         return Err(error(
             StatusCode::FORBIDDEN,
             "desktop.control_required",
@@ -182,8 +215,12 @@ fn active(state: &AppState) -> Result<Value, Response> {
     Ok(json!({"active":turns + runs,"turns":turns,"runs":runs,"tasks":tasks,"operations":state.admission.in_flight.load(Ordering::SeqCst)}))
 }
 
-async fn activity(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
-    if let Err(response) = require_desktop(&headers) {
+async fn activity(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    meta: Option<axum::extract::Extension<crate::channel_server::ChannelRequestMeta>>,
+) -> Response {
+    if let Err(response) = require_desktop(&headers, meta.as_ref().map(|axum::extract::Extension(m)| m)) {
         return response;
     }
     match active(&state) {
@@ -195,9 +232,10 @@ async fn activity(State(state): State<Arc<AppState>>, headers: axum::http::Heade
 async fn drain(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
+    meta: Option<axum::extract::Extension<crate::channel_server::ChannelRequestMeta>>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if let Err(response) = require_desktop(&headers) {
+    if let Err(response) = require_desktop(&headers, meta.as_ref().map(|axum::extract::Extension(m)| m)) {
         return response;
     }
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
@@ -248,8 +286,11 @@ async fn drain(
 
 /// Called by the owning desktop app as it quits, so its local Runner does not
 /// linger as an orphan. A configured external Runner is left running.
-async fn stop_runner(headers: axum::http::HeaderMap) -> Response {
-    if let Err(response) = require_desktop(&headers) {
+async fn stop_runner(
+    headers: axum::http::HeaderMap,
+    meta: Option<axum::extract::Extension<crate::channel_server::ChannelRequestMeta>>,
+) -> Response {
+    if let Err(response) = require_desktop(&headers, meta.as_ref().map(|axum::extract::Extension(m)| m)) {
         return response;
     }
     match crate::runner::stop_local().await {
@@ -261,9 +302,10 @@ async fn stop_runner(headers: axum::http::HeaderMap) -> Response {
 async fn update_shell_environment(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
+    meta: Option<axum::extract::Extension<crate::channel_server::ChannelRequestMeta>>,
     body: Option<Json<Value>>,
 ) -> Response {
-    if let Err(response) = require_desktop(&headers) {
+    if let Err(response) = require_desktop(&headers, meta.as_ref().map(|axum::extract::Extension(m)| m)) {
         return response;
     }
     let Some(env_obj) = body

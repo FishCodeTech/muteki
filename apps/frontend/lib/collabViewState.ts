@@ -45,7 +45,18 @@ export type CollabViewLoad = {
 
 type RunCache = { session: CollabSession; memory: CollabRunMemory };
 
+const MAX_COLLAB_RUN_CACHE = 16;
 const runCache = new Map<string, RunCache>();
+
+function setRunCache(runId: string, entry: RunCache): void {
+  runCache.delete(runId);
+  runCache.set(runId, entry);
+  while (runCache.size > MAX_COLLAB_RUN_CACHE) {
+    const oldest = runCache.keys().next().value;
+    if (oldest === undefined) break;
+    runCache.delete(oldest);
+  }
+}
 
 const DEFAULT_PREFS: CollabPrefs = { onlyAnomalies: false, recentOnly: false };
 const DEFAULT_SESSION: CollabSession = {
@@ -177,7 +188,7 @@ export function writeCollabLayout(layout: CollabCanvasLayout): void {
 export function writeCollabSession(runId: string, session: CollabSession): void {
   if (!runId) return;
   const current = runCache.get(runId);
-  runCache.set(runId, { session, memory: current?.memory ?? emptyMemory() });
+  setRunCache(runId, { session, memory: current?.memory ?? emptyMemory() });
   if (typeof window === "undefined") return;
   try {
     writeJson(window.sessionStorage, collabSessionKey(runId), session);
@@ -187,7 +198,7 @@ export function writeCollabSession(runId: string, session: CollabSession): void 
 export function patchCollabMemory(runId: string, patch: Partial<CollabRunMemory>): void {
   if (!runId) return;
   const current = runCache.get(runId);
-  runCache.set(runId, {
+  setRunCache(runId, {
     session: current?.session ?? DEFAULT_SESSION,
     memory: { ...(current?.memory ?? emptyMemory()), ...patch },
   });

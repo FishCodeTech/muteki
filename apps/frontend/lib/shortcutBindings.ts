@@ -43,7 +43,7 @@ export const RESERVED_BINDINGS: Array<{ binding: string; label: [string, string]
   { binding: "mod+z", label: ["撤销（输入框内撤销输入，其他位置撤销侧栏操作）", "Undo (composer edits, otherwise sidebar action)"] },
   { binding: "mod+shift+z", label: ["重做输入", "Redo composer edit"] },
   { binding: "mod+s", label: ["暂存草稿", "Stash draft"] },
-  { binding: "mod+shift+s", label: ["归置当前对话", "Settle conversation"] },
+  { binding: "mod+shift+s", label: ["归档 / 取消归档当前对话", "Archive / unarchive conversation"] },
   { binding: "mod+shift+p", label: ["置顶当前对话", "Pin conversation"] },
   { binding: "mod+shift+[", label: ["上一个对话", "Previous conversation"] },
   { binding: "mod+shift+]", label: ["下一个对话", "Next conversation"] },

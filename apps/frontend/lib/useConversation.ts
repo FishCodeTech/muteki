@@ -1,7 +1,7 @@
 "use client";
 import { readChatPreferences } from "./chatPreferences";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   rethrowNetworkLoadFailure,
   threadLoadFailureMessage,
@@ -17,6 +17,7 @@ import {
   acceptConversationInboxEvent,
   applyConversationInboxPatch,
   emptyConversationInboxState,
+  hasThreadsListMeaningfulChange,
   isInternalCtfThread,
   reconcileConversationThreads,
   sanitizeConversationInboxSnapshot,
@@ -32,6 +33,8 @@ import { apiRequestUrl, currentAuthGeneration, currentAuthScope, currentServiceO
 import { desktopChatBridge, type DesktopNativeState } from "./desktopChatBridge";
 import { browserControlHost, handleBrowserRequest, rejectBrowserRequest } from "./browserControl";
 import { recordTaskReceipt } from "./task-center";
+import { mintConversationTicket, sharedWorkspaceConversationStream, type ConversationStreamStatus } from "./workspaceConversationStream";
+export type { ConversationStreamStatus } from "./workspaceConversationStream";
 import { conversationStorageScope, subscribeConversationStorageScope } from "./conversationStorageScope";
 import { conversationCommandErrorFrom } from "./sendIntentStore";
 import { descriptorForAdapter, isKnownEngine, loadProviderDescriptors } from "./providerDescriptors";
@@ -65,6 +68,7 @@ export interface ConversationThread {
   metadata_revision?: number;
   metadata_turn_id?: string | null;
   mode: ThreadMode;
+  src_task_id?: string | null;
   created_at?: string;
   updated_at?: string;
   source_thread_id?: string | null;
@@ -155,6 +159,7 @@ export interface ConversationState {
   background_task_list?: Array<{
     id: string;
     name: string;
+    pid?: number;
     kind?: string;
     item_id?: string | null;
     started_at?: number;
@@ -220,6 +225,27 @@ export interface ConversationSearchResult {
   offset?: number; limit?: number; has_more?: boolean; next_offset?: number | null;
 }
 
+export interface ConversationTurnVersion {
+  turn_id: string;
+  seq?: number;
+  kind: string;
+  status: string;
+  live: boolean;
+  created_at?: string;
+  completed_at?: string;
+}
+
+export interface ConversationTurnMessages {
+  thread_id: string;
+  turn_id: string;
+  kind: string;
+  status: string;
+  superseded: boolean;
+  retry_of_turn_id?: string | null;
+  user: { text?: string; created_at?: string };
+  assistant: Array<{ message_id: string; text: string; phase?: string; stream_seq?: number; created_at?: string }>;
+}
+
 export interface ConversationTurn {
   turn_id: string;
   seq?: number;
@@ -233,6 +259,7 @@ export interface ConversationTurn {
   interaction_mode?: string;
   thread_disposition?: string;
   retry_of_turn_id?: string | null;
+  versions?: ConversationTurnVersion[];
   error?: Record<string, unknown>;
   usage?: Record<string, unknown>;
   context_delivery?: TurnContextPart[];
@@ -693,10 +720,78 @@ export interface ConversationEvent {
   event_id?: string;
 }
 
-function carriesContextWindow(event: ConversationEvent): boolean {
+function finiteNonNegativeNumber(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+function isMainContextWindowUsageEvent(event: ConversationEvent): boolean {
   if (event.event_type !== "core.usage.updated") return false;
-  const usage = event.payload?.usage as Record<string, unknown> | undefined;
-  return usage?.context_used != null || usage?.model_context_window != null;
+  const payload = event.payload;
+  if (!payload || payload.agent_id || payload.usage_scope === "background") return false;
+  const usage = payload.usage as Record<string, unknown> | undefined;
+  if (!usage) return false;
+  return finiteNonNegativeNumber(usage.context_used ?? usage.context_used_tokens) !== null
+    || finiteNonNegativeNumber(usage.model_context_window ?? usage.context_window) !== null;
+}
+
+export function patchContextWindowFromEvents(
+  previous: ContextWindowState | null | undefined,
+  events: readonly ConversationEvent[],
+  runningTurnId?: string | null,
+): ContextWindowState | null | undefined {
+  let current = previous;
+  let changed = false;
+  for (const event of events) {
+    if (event.event_type !== "core.usage.updated") continue;
+    const payload = event.payload;
+    if (!payload) continue;
+    if (payload.agent_id || payload.usage_scope === "background") continue;
+    const eventTurnId = typeof payload.turn_id === "string" ? payload.turn_id : "";
+    if (runningTurnId && eventTurnId && eventTurnId !== runningTurnId) continue;
+    const usage = payload.usage as Record<string, unknown> | undefined;
+    if (!usage) continue;
+    const used = finiteNonNegativeNumber(usage.context_used ?? usage.context_used_tokens);
+    const limit = finiteNonNegativeNumber(usage.model_context_window ?? usage.context_window);
+    if (used === null && limit === null) continue;
+    const nextTotal = used !== null ? used : (current?.total ?? null);
+    const nextLimit = limit !== null ? limit : (current?.limit ?? null);
+    if (current && current.total === nextTotal && current.limit === nextLimit && current.source === "usage_event") {
+      continue;
+    }
+    current = {
+      total: nextTotal,
+      limit: nextLimit,
+      zones: current?.zones ?? [],
+      compacted: current?.compacted ?? [],
+      compact_status: current?.compact_status ?? "idle",
+      updated_at: event.occurred_at || new Date().toISOString(),
+      source: "usage_event",
+    };
+    changed = true;
+  }
+  return changed ? current : previous;
+}
+
+const URGENT_REFRESH_EVENT_TYPES = new Set([
+  "core.turn.started",
+  "core.turn.completed",
+  "core.turn.failed",
+  "core.turn.interrupted",
+  "core.turn.retried",
+  "core.turn.edit_resent",
+  "core.turn.rewound",
+  "core.approval.requested",
+  "core.approval.resolved",
+  "core.approval.delivery_pending",
+  "core.user_input.requested",
+  "core.user_input.resolved",
+  "core.context.compaction",
+  "core.plan.updated",
+]);
+
+function isUrgentRefreshEvent(event: ConversationEvent): boolean {
+  return URGENT_REFRESH_EVENT_TYPES.has(event.event_type);
 }
 
 export interface CommandReceiptView {
@@ -881,15 +976,33 @@ function messageSeq(message: ConversationMessage): number {
   return typeof message.stream_seq === "number" ? message.stream_seq : 0;
 }
 
+function arrayOrEmpty<T>(value: readonly T[] | null | undefined): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function collectCombinedSupersededTurnIds(
+  leftTurns: readonly ConversationTurn[] | null | undefined,
+  rightTurns: readonly ConversationTurn[] | null | undefined,
+  leftSuperseded: readonly ConversationTurn[] | null | undefined = [],
+  rightSuperseded: readonly ConversationTurn[] | null | undefined = [],
+): Set<string> {
+  return collectSupersededTurnIds(
+    [...arrayOrEmpty(leftTurns), ...arrayOrEmpty(rightTurns), ...arrayOrEmpty(rightSuperseded), ...arrayOrEmpty(leftSuperseded)],
+    [...arrayOrEmpty(leftSuperseded), ...arrayOrEmpty(rightSuperseded)],
+  );
+}
+
 function mergeMessageLists(
   existing: ConversationMessage[],
   incoming: ConversationMessage[],
 ): ConversationMessage[] {
+  const existingList = Array.isArray(existing) ? existing : [];
+  const incomingList = Array.isArray(incoming) ? incoming : [];
   const byId = new Map<string, ConversationMessage>();
-  for (const message of existing) {
+  for (const message of existingList) {
     if (message.message_id) byId.set(message.message_id, message);
   }
-  for (const message of incoming) {
+  for (const message of incomingList) {
     if (!message.message_id) continue;
     const prior = byId.get(message.message_id);
     if (!prior || messageSeq(message) >= messageSeq(prior)) {
@@ -907,9 +1020,11 @@ function mergeTurnLists(
   existing: ConversationTurn[],
   incoming: ConversationTurn[],
 ): ConversationTurn[] {
+  const existingList = Array.isArray(existing) ? existing : [];
+  const incomingList = Array.isArray(incoming) ? incoming : [];
   const byId = new Map<string, ConversationTurn>();
-  for (const turn of existing) byId.set(turn.turn_id, turn);
-  for (const turn of incoming) byId.set(turn.turn_id, turn);
+  for (const turn of existingList) byId.set(turn.turn_id, turn);
+  for (const turn of incomingList) byId.set(turn.turn_id, turn);
   return Array.from(byId.values()).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
 }
 
@@ -917,14 +1032,16 @@ export function collectSupersededTurnIds(
   turns: readonly ConversationTurn[],
   explicitlySuperseded: readonly ConversationTurn[] = [],
 ): Set<string> {
+  const turnList = Array.isArray(turns) ? turns : [];
+  const explicitList = Array.isArray(explicitlySuperseded) ? explicitlySuperseded : [];
   const byId = new Map<string, ConversationTurn>();
-  for (const turn of turns) {
+  for (const turn of turnList) {
     if (turn.turn_id) byId.set(turn.turn_id, turn);
   }
   const superseded = new Set<string>(
-    explicitlySuperseded.map((turn) => turn.turn_id).filter(Boolean),
+    explicitList.map((turn) => turn.turn_id).filter(Boolean),
   );
-  for (const turn of turns) {
+  for (const turn of turnList) {
     if (turn.status === "superseded" && turn.turn_id) superseded.add(turn.turn_id);
     let cursor = String(turn.retry_of_turn_id || "");
     const seen = new Set<string>();
@@ -943,10 +1060,12 @@ export function omitSupersededBranchRows(
   turns: ConversationTurn[],
   superseded: Set<string>,
 ): { messages: ConversationMessage[]; turns: ConversationTurn[] } {
-  if (superseded.size === 0) return { messages, turns };
+  const messageList = Array.isArray(messages) ? messages : [];
+  const turnList = Array.isArray(turns) ? turns : [];
+  if (superseded.size === 0) return { messages: messageList, turns: turnList };
   return {
-    turns: turns.filter((turn) => !superseded.has(turn.turn_id)),
-    messages: messages.filter((message) => {
+    turns: turnList.filter((turn) => !superseded.has(turn.turn_id)),
+    messages: messageList.filter((message) => {
       const turnId = String(message.turn_id || "");
       return !turnId || !superseded.has(turnId);
     }),
@@ -960,26 +1079,30 @@ export function pruneSupersededBranch(
   nextMessages: ConversationMessage[],
   turnCount?: number | null,
 ): { turns: ConversationTurn[]; messages: ConversationMessage[]; keepTurnIds: Set<string> } {
-  const superseded = collectSupersededTurnIds([...previousTurns, ...nextTurns]);
+  const prevTurns = Array.isArray(previousTurns) ? previousTurns : [];
+  const prevMessages = Array.isArray(previousMessages) ? previousMessages : [];
+  const incTurns = Array.isArray(nextTurns) ? nextTurns : [];
+  const incMessages = Array.isArray(nextMessages) ? nextMessages : [];
+  const superseded = collectSupersededTurnIds([...prevTurns, ...incTurns]);
   for (const id of [...superseded]) {
-    const original = previousTurns.find((row) => row.turn_id === id);
+    const original = prevTurns.find((row) => row.turn_id === id);
     if (!original) continue;
     const cut = original.seq ?? 0;
-    for (const row of previousTurns) {
+    for (const row of prevTurns) {
       if ((row.seq ?? 0) >= cut) superseded.add(row.turn_id);
     }
   }
 
   const nextTurnIds = new Set<string>();
-  for (const turn of nextTurns) {
+  for (const turn of incTurns) {
     if (turn.turn_id && !superseded.has(turn.turn_id)) nextTurnIds.add(turn.turn_id);
   }
-  for (const message of nextMessages) {
+  for (const message of incMessages) {
     const turnId = String(message.turn_id || "");
     if (turnId && !superseded.has(turnId)) nextTurnIds.add(turnId);
   }
 
-  const nextSeqs = nextTurns
+  const nextSeqs = incTurns
     .filter((turn) => turn.turn_id && !superseded.has(turn.turn_id))
     .map((turn) => turn.seq ?? 0)
     .filter((seq) => Number.isFinite(seq));
@@ -989,7 +1112,7 @@ export function pruneSupersededBranch(
 
   const keepTurnIds = new Set<string>();
   for (const id of nextTurnIds) keepTurnIds.add(id);
-  for (const turn of previousTurns) {
+  for (const turn of prevTurns) {
     const id = turn.turn_id;
     if (!id || nextTurnIds.has(id)) continue;
     if (superseded.has(id)) continue;
@@ -999,8 +1122,8 @@ export function pruneSupersededBranch(
     if (seq < tipMinSeq) keepTurnIds.add(id);
   }
 
-  const turns = previousTurns.filter((turn) => keepTurnIds.has(turn.turn_id));
-  const messages = previousMessages.filter((message) => {
+  const turns = prevTurns.filter((turn) => keepTurnIds.has(turn.turn_id));
+  const messages = prevMessages.filter((message) => {
     const turnId = String(message.turn_id || "");
     if (!turnId) return !fullTip;
     return keepTurnIds.has(turnId);
@@ -1025,9 +1148,21 @@ function deriveMessagesPage(
   };
 }
 
+export const CONVERSATION_VIEW_MAX_MESSAGES = 160;
+export const CONVERSATION_VIEW_MAX_TURNS = 120;
+export const CONVERSATION_VIEW_MAX_ARTIFACTS = 200;
+
+export interface MergeConversationViewOptions {
+  preserveOlderHistory?: boolean;
+  maxMessages?: number;
+  maxTurns?: number;
+  maxArtifacts?: number;
+}
+
 export function mergeConversationView(
   previous: ConversationView | null,
   next: ConversationView,
+  options?: MergeConversationViewOptions,
 ): ConversationView {
   if (!previous || previous.thread.thread_id !== next.thread.thread_id) {
     return {
@@ -1048,11 +1183,12 @@ export function mergeConversationView(
       turns: mergeTurnLists(cleaned.turns, previous.turns),
       messages_page: deriveMessagesPage(messages, previous.messages_page) };
   }
-  const knownSuperseded = collectSupersededTurnIds([
-    ...previous.turns,
-    ...next.turns,
-    ...(next.superseded_turns || []),
-  ], [...(previous.superseded_turns || []), ...(next.superseded_turns || [])]);
+  const knownSuperseded = collectCombinedSupersededTurnIds(
+    previous.turns,
+    next.turns,
+    previous.superseded_turns,
+    next.superseded_turns,
+  );
   const cleanedPrev = omitSupersededBranchRows(
     previous.messages,
     previous.turns,
@@ -1087,8 +1223,8 @@ export function mergeConversationView(
       return !turnId || pruned.keepTurnIds.has(turnId);
     });
   }
-  const messages = mergeMessageLists(baseMessages, cleanedNext.messages);
-  const turns = mergeTurnLists(baseTurns, cleanedNext.turns);
+  let messages = mergeMessageLists(baseMessages, cleanedNext.messages);
+  let turns = mergeTurnLists(baseTurns, cleanedNext.turns);
   const prevPage = previous.messages_page;
   const nextPage = next.messages_page;
   let hasMoreBefore = Boolean(nextPage?.has_more_before);
@@ -1140,6 +1276,34 @@ export function mergeConversationView(
     && messages.some((message) => message.message_id === aroundCandidate),
   );
   const aroundMessageId = aroundStillOnMain ? aroundCandidate : null;
+
+  const preserveOlder = Boolean(options?.preserveOlderHistory);
+  const hasExplicitCap = options?.maxMessages !== undefined
+    || options?.maxTurns !== undefined
+    || options?.maxArtifacts !== undefined;
+  const shouldEvictTail = !hasMoreAfter && !aroundMessageId && (!preserveOlder || hasExplicitCap);
+  const messageCap = Math.max(1, options?.maxMessages ?? CONVERSATION_VIEW_MAX_MESSAGES);
+  const turnCap = Math.max(1, options?.maxTurns ?? CONVERSATION_VIEW_MAX_TURNS);
+  const artifactCap = Math.max(1, options?.maxArtifacts ?? CONVERSATION_VIEW_MAX_ARTIFACTS);
+
+  if (shouldEvictTail) {
+    if (messages.length > messageCap) {
+      messages = messages.slice(-messageCap);
+      hasMoreBefore = true;
+    }
+    if (turns.length > turnCap) {
+      const requiredTurnIds = new Set<string>();
+      for (const message of messages) {
+        if (message.turn_id) requiredTurnIds.add(message.turn_id);
+      }
+      if (next.state?.running_turn_id) requiredTurnIds.add(next.state.running_turn_id);
+      const tailTurns = turns.slice(-turnCap);
+      const keepIds = new Set<string>(tailTurns.map((turn) => turn.turn_id));
+      for (const id of requiredTurnIds) keepIds.add(id);
+      turns = turns.filter((turn) => keepIds.has(turn.turn_id));
+    }
+  }
+
   const messages_page: ConversationMessagesPage = {
     limit: nextPage?.limit ?? prevPage?.limit ?? 50,
     oldest_stream_seq: messages[0] ? messageSeq(messages[0]) : null,
@@ -1154,24 +1318,32 @@ export function mergeConversationView(
     has_more_after: hasMoreAfter,
     around_message_id: aroundMessageId || undefined,
   };
+  const retainedTurnIds = new Set<string>(turns.map((turn) => turn.turn_id));
   const artifactsByDigest = new Map<
     string,
     NonNullable<ConversationView["artifacts"]>[number]
   >();
   for (const item of baseArtifacts) {
     const key = item.artifact_id || (item.needs_reselect && item.sha256 ? `source:${item.sha256}` : "");
-    if (key) artifactsByDigest.set(key, item);
+    if (!key) continue;
+    if (shouldEvictTail && item.turn_id && !retainedTurnIds.has(item.turn_id)) continue;
+    artifactsByDigest.set(key, item);
   }
   for (const item of next.artifacts || []) {
     const key = item.artifact_id || (item.needs_reselect && item.sha256 ? `source:${item.sha256}` : "");
-    if (key) artifactsByDigest.set(key, item);
+    if (!key) continue;
+    artifactsByDigest.set(key, item);
+  }
+  let artifacts = Array.from(artifactsByDigest.values());
+  if (shouldEvictTail && artifacts.length > artifactCap) {
+    artifacts = artifacts.slice(-artifactCap);
   }
   return {
     ...next,
     messages,
     turns,
     messages_page,
-    artifacts: Array.from(artifactsByDigest.values()),
+    artifacts,
   };
 }
 
@@ -1374,6 +1546,19 @@ export async function fetchTurnContext(threadId: string, turnId: string, signal?
   const body = await res.json() as TurnContextLedger;
   if (!body || body.turn_id !== turnId || !Array.isArray(body.parts)) {
     throw new Error("加载实际发送内容失败：响应格式无效");
+  }
+  return body;
+}
+
+export async function fetchTurnMessages(threadId: string, turnId: string, signal?: AbortSignal): Promise<ConversationTurnMessages> {
+  const res = await apiFetch(
+    `/api/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/messages`,
+    { signal },
+  );
+  if (!res.ok) throw new Error(`加载历史版本失败（HTTP ${res.status}）：${await res.text()}`);
+  const body = await res.json() as ConversationTurnMessages;
+  if (!body || body.turn_id !== turnId || !Array.isArray(body.assistant)) {
+    throw new Error("加载历史版本失败：响应格式无效");
   }
   return body;
 }
@@ -2454,13 +2639,6 @@ export async function saveSidebarPreferences(
   return { ok: res.ok, prefs: normalizeSidebarPreferences(await res.json()) };
 }
 
-export type ConversationStreamStatus =
-  | "idle"
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "auth_required";
-
 type SharedInboxListener = {
   admissionScopeKey: string;
   onStatus: (status: ConversationStreamStatus) => void;
@@ -2480,6 +2658,7 @@ class SharedInboxHub {
   private lastSnapshot: ConversationInboxSnapshot | null = null;
   private legacyEventState = emptyConversationInboxState();
   private lastAdmissionScopeKey = "";
+  private threadsChangedTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
   constructor(key: string) {
@@ -2493,11 +2672,20 @@ class SharedInboxHub {
     }
   }
 
+  private scheduleThreadsChanged() {
+    if (this.disposed || this.threadsChangedTimer !== null) return;
+    this.threadsChangedTimer = setTimeout(() => {
+      this.threadsChangedTimer = null;
+      if (!this.disposed) notifyThreadsChanged();
+    }, 300);
+  }
+
   private publish(snapshot: ConversationInboxSnapshot) {
-    const listChanged = snapshot.threads !== this.lastSnapshot?.threads;
+    const previousThreads = this.lastSnapshot?.threads;
+    const listChanged = hasThreadsListMeaningfulChange(previousThreads, snapshot.threads);
     this.lastSnapshot = snapshot;
     for (const listener of this.listeners) listener.onSnapshot(snapshot);
-    if (listChanged) notifyThreadsChanged();
+    if (listChanged) this.scheduleThreadsChanged();
   }
 
   private async mintTicket(): Promise<
@@ -2679,6 +2867,10 @@ class SharedInboxHub {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.threadsChangedTimer !== null) {
+      clearTimeout(this.threadsChangedTimer);
+      this.threadsChangedTimer = null;
     }
     this.es?.close();
     this.es = null;
@@ -2928,9 +3120,38 @@ export function useConversationThreads(options?: {
   };
 }
 
-const RECENT_VIEW_LIMIT = 8;
+const RECENT_VIEW_LIMIT = 2;
 const recentViews = new Map<string, ConversationView>();
+const liveStreamThreads = new Map<string, number>();
+const viewSubscribers = new Map<string, Set<(view: ConversationView) => void>>();
 subscribeConversationStorageScope(() => recentViews.clear());
+
+export function isConversationStreamLive(threadId: string): boolean {
+  return Boolean(threadId && (liveStreamThreads.get(threadId) ?? 0) > 0);
+}
+
+export function subscribeConversationView(
+  threadId: string,
+  listener: (view: ConversationView) => void,
+): () => void {
+  if (!threadId) return () => {};
+  let set = viewSubscribers.get(threadId);
+  if (!set) {
+    set = new Set();
+    viewSubscribers.set(threadId, set);
+  }
+  set.add(listener);
+  return () => {
+    set!.delete(listener);
+    if (set!.size === 0) viewSubscribers.delete(threadId);
+  };
+}
+
+function notifyConversationView(view: ConversationView): void {
+  const set = viewSubscribers.get(view.thread.thread_id);
+  if (!set) return;
+  for (const listener of set) listener(view);
+}
 
 function rememberView(key: string, view: ConversationView) {
   recentViews.delete(key);
@@ -2963,8 +3184,10 @@ function seedConversationStream(view: ConversationView): ConversationStreamState
 }
 
 const STREAM_PUBLISH_INTERVAL_MS = 50;
-const REFRESH_DEBOUNCE_MS = 100;
-const REFRESH_MAX_WAIT_MS = 1000;
+const REFRESH_DEBOUNCE_MS = 500;
+const REFRESH_MAX_WAIT_MS = 2800;
+const REFRESH_URGENT_DEBOUNCE_MS = 100;
+const REFRESH_URGENT_MAX_WAIT_MS = 400;
 const NO_EVENTS: ConversationEvent[] = [];
 const NO_LIVE_TEXT_RUNS: ConversationLiveTextRun[] = [];
 
@@ -3033,22 +3256,27 @@ export function useConversationStreamSelector<T>(
   return useSyncExternalStore(store.subscribe, read, read);
 }
 
-export function useConversation(threadId: string) {
+export function useConversation(threadId: string, workspaceLive = false) {
   const storageScope = useSyncExternalStore(subscribeConversationStorageScope, conversationStorageScope, () => "");
   const owner = currentAuthGeneration();
-  const key = threadId ? JSON.stringify([owner, storageScope, currentAuthScope(), currentServiceOrigin(), API, threadId]) : "";
+  const endpoint = apiRequestUrl("/api/threads/live/events");
+  const service = currentServiceOrigin();
+  const workspaceKey = workspaceLive ? JSON.stringify([owner, storageScope, service, endpoint]) : "";
+  const workspace = useMemo(() => workspaceKey ? sharedWorkspaceConversationStream(workspaceKey) : null, [workspaceKey]);
+  useEffect(() => workspace?.start(), [workspace]);
+  const key = threadId ? JSON.stringify([owner, storageScope, currentAuthScope(), service, API, threadId]) : "";
   const activeKeyRef = useRef(key);
   activeKeyRef.current = key;
   const [entry, setEntry] = useState<{ key: string; view: ConversationView | null } | null>(null);
-  const view = entry?.key === key ? entry.view : key ? recentViews.get(key) ?? null : null;
+  const view = entry?.key === key ? entry.view : key && !workspace ? recentViews.get(key) ?? null : null;
   const setView = useCallback((update: (previous: ConversationView | null) => ConversationView | null) => {
     setEntry((previous) => {
       if (activeKeyRef.current !== key) return previous;
-      const prior = previous?.key === key ? previous.view : recentViews.get(key) ?? null;
+      const prior = previous?.key === key ? previous.view : workspace ? null : recentViews.get(key) ?? null;
       const next = update(prior);
       return previous?.key === key && prior === next ? previous : { key, view: next };
     });
-  }, [key]);
+  }, [key, workspace]);
   const [streamStore] = useState(createConversationStreamStore);
   const [connection, setConnection] = useState<{ key: string; status: ConversationStreamStatus } | null>(null);
   const streamStatus = connection?.key === key ? connection.status : threadId ? "connecting" : "idle";
@@ -3084,17 +3312,25 @@ export function useConversation(threadId: string) {
   const nativeReadRef = useRef<{ bridge: ReturnType<typeof desktopChatBridge>; state: DesktopNativeState | null; authGeneration: number }>({ bridge: undefined, state: null, authGeneration: -1 });
   const activeThreadIdRef = useRef(threadId);
   activeThreadIdRef.current = threadId;
+  const inspectingOlderHistoryRef = useRef(false);
+  const latestUsagePatchRef = useRef<{ key: string; seq: number; event: ConversationEvent } | null>(null);
+
+  useEffect(() => {
+    if (!threadId || streamStatus !== "connected") return;
+    liveStreamThreads.set(threadId, (liveStreamThreads.get(threadId) ?? 0) + 1);
+    return () => {
+      const remaining = (liveStreamThreads.get(threadId) ?? 1) - 1;
+      if (remaining <= 0) liveStreamThreads.delete(threadId);
+      else liveStreamThreads.set(threadId, remaining);
+    };
+  }, [threadId, streamStatus]);
 
   const consumePendingAround = useCallback((base: ConversationView | null): ConversationView | null => {
     if (!base) return base;
     const pending = pendingAroundRef.current;
     if (!pending || pending.threadId !== base.thread.thread_id) return base;
     pendingAroundRef.current = null;
-    const superseded = collectSupersededTurnIds([
-      ...base.turns,
-      ...pending.turns,
-      ...(base.superseded_turns || []),
-    ], base.superseded_turns || []);
+    const superseded = collectCombinedSupersededTurnIds(base.turns, pending.turns, base.superseded_turns);
     const cleaned = omitSupersededBranchRows(
       pending.messages,
       pending.turns,
@@ -3156,11 +3392,31 @@ export function useConversation(threadId: string) {
     const isCurrent = () => !controller.signal.aborted && activeKeyRef.current === key && owner === currentAuthGeneration();
     const promise = (async () => {
       try {
-        const next = await fetchConversationView(threadId, false, 24, { signal: controller.signal, timeline: true });
+        const fetched = await fetchConversationView(threadId, false, 24, { signal: controller.signal, timeline: true });
         if (!isCurrent()) return;
+        let next = fetched;
+        const pendingUsage = latestUsagePatchRef.current;
+        if (pendingUsage?.key === key) {
+          if (next.event_watermark >= pendingUsage.seq) {
+            latestUsagePatchRef.current = null;
+          } else {
+            const patchedWindow = patchContextWindowFromEvents(
+              next.context_window,
+              [pendingUsage.event],
+              next.state.running_turn_id,
+            );
+            if (patchedWindow !== next.context_window) {
+              next = { ...next, context_window: patchedWindow };
+            }
+          }
+        }
         freshView.current = { key, view: next };
-        rememberView(key, next);
-        setView((previous) => consumePendingAround(previous === next ? next : mergeConversationView(previous, next)));
+        if (!workspace) rememberView(key, next);
+        const preserveOlderHistory = inspectingOlderHistoryRef.current;
+        setView((previous) => consumePendingAround(
+          previous === next ? next : mergeConversationView(previous, next, { preserveOlderHistory }),
+        ));
+        notifyConversationView(next);
         setError("");
         installStreamBase.current?.(next);
         markVisibleRead();
@@ -3179,7 +3435,7 @@ export function useConversation(threadId: string) {
     })();
     pendingRefresh.current = { key, controller, promise };
     return promise;
-  }, [consumePendingAround, key, markVisibleRead, owner, setError, setView, threadId]);
+  }, [consumePendingAround, key, markVisibleRead, owner, setError, setView, threadId, workspace]);
 
   useEffect(() => {
     if (!threadId) return;
@@ -3258,15 +3514,12 @@ export function useConversation(threadId: string) {
         signal: controller.signal,
       });
       if (activeThreadIdRef.current !== requestedThreadId || aroundEpochRef.current !== epoch || controller.signal.aborted) return false;
+      inspectingOlderHistoryRef.current = true;
       setView((previous) => {
         if (!previous || previous.thread.thread_id !== requestedThreadId || aroundEpochRef.current !== epoch) {
           return previous;
         }
-        const superseded = collectSupersededTurnIds([
-          ...previous.turns,
-          ...page.turns,
-          ...(previous.superseded_turns || []),
-        ], previous.superseded_turns || []);
+        const superseded = collectCombinedSupersededTurnIds(previous.turns, page.turns, previous.superseded_turns);
         const cleanedPage = omitSupersededBranchRows(
           page.messages,
           page.turns,
@@ -3318,11 +3571,17 @@ export function useConversation(threadId: string) {
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
     loadingOlderRef.current = false;
+    inspectingOlderHistoryRef.current = false;
     pendingAroundRef.current = null;
     aroundEpochRef.current += 1;
+    if (latestUsagePatchRef.current?.key !== key) latestUsagePatchRef.current = null;
     setAuditLanding(null);
     setLoadingOlder(false);
-    const cached = recentViews.get(key);
+    if (freshView.current?.key !== key) freshView.current = null;
+    const cached = workspace ? null : recentViews.get(key) ?? null;
+    setEntry((previous) => (
+      previous?.key === key ? previous : cached ? { key, view: cached } : null
+    ));
     const streamRef = { current: cached ? seedConversationStream(cached) : emptyConversationStreamState() };
     let resumedTurnId: string | null = null;
     const publish = () => streamStore.publish({
@@ -3347,7 +3606,9 @@ export function useConversation(threadId: string) {
     let lastPublishAt = 0;
     let refreshInFlight = false;
     let refreshQueued = false;
+    let refreshQueuedUrgent = false;
     let refreshRequestedAt = 0;
+    let refreshUrgent = false;
 
     const isCurrentThread = () => (
       !cancelled && activeKeyRef.current === key
@@ -3356,6 +3617,7 @@ export function useConversation(threadId: string) {
     const runRefresh = () => {
       refreshTimer.current = null;
       refreshRequestedAt = 0;
+      refreshUrgent = false;
       if (cancelled) return;
       if (refreshInFlight) {
         refreshQueued = true;
@@ -3367,16 +3629,26 @@ export function useConversation(threadId: string) {
       void update.finally(() => {
         refreshInFlight = false;
         if (refreshQueued && !cancelled) {
+          const nextUrgent = refreshQueuedUrgent;
           refreshQueued = false;
-          scheduleRefresh();
+          refreshQueuedUrgent = false;
+          scheduleRefresh(nextUrgent);
         }
       });
     };
-    function scheduleRefresh() {
+    function scheduleRefresh(urgent = false) {
+      if (refreshInFlight) {
+        refreshQueued = true;
+        if (urgent) refreshQueuedUrgent = true;
+        return;
+      }
       const now = Date.now();
       if (!refreshRequestedAt) refreshRequestedAt = now;
+      if (urgent) refreshUrgent = true;
       if (refreshTimer.current) clearTimeout(refreshTimer.current);
-      const wait = Math.max(0, Math.min(REFRESH_DEBOUNCE_MS, refreshRequestedAt + REFRESH_MAX_WAIT_MS - now));
+      const debounceMs = refreshUrgent ? REFRESH_URGENT_DEBOUNCE_MS : REFRESH_DEBOUNCE_MS;
+      const maxWaitMs = refreshUrgent ? REFRESH_URGENT_MAX_WAIT_MS : REFRESH_MAX_WAIT_MS;
+      const wait = Math.max(0, Math.min(debounceMs, refreshRequestedAt + maxWaitMs - now));
       refreshTimer.current = setTimeout(runRefresh, wait);
     }
 
@@ -3392,11 +3664,35 @@ export function useConversation(threadId: string) {
       if (!result.acceptedCount) return;
       streamRef.current = result.state;
       publish();
-      if (
-        result.refreshEvents.some((event) => (Number(event.seq) || 0) > snapshotEventWatermark)
-        || batch.some((event) => (Number(event.seq) || 0) > snapshotEventWatermark && carriesContextWindow(event))
-      ) {
-        scheduleRefresh();
+      const usageEvents = batch.filter((event) => (
+        isMainContextWindowUsageEvent(event) && (Number(event.seq) || 0) > snapshotEventWatermark
+      ));
+      if (usageEvents.length > 0) {
+        const lastUsage = usageEvents[usageEvents.length - 1];
+        const seq = Number(lastUsage.seq) || 0;
+        if (!latestUsagePatchRef.current || latestUsagePatchRef.current.key !== key || seq >= latestUsagePatchRef.current.seq) {
+          latestUsagePatchRef.current = { key, seq, event: lastUsage };
+        }
+        setView((previous) => {
+          if (!previous || previous.thread.thread_id !== threadId) return previous;
+          const nextWindow = patchContextWindowFromEvents(previous.context_window, usageEvents, previous.state.running_turn_id);
+          if (nextWindow === previous.context_window) return previous;
+          const patched = { ...previous, context_window: nextWindow };
+          if (freshView.current?.key === key) {
+            freshView.current = { key, view: { ...freshView.current.view, context_window: nextWindow } };
+          }
+          if (!workspace && recentViews.has(key)) {
+            const recent = recentViews.get(key);
+            if (recent) rememberView(key, { ...recent, context_window: nextWindow });
+          }
+          return patched;
+        });
+      }
+      const pendingRefreshEvents = result.refreshEvents.filter(
+        (event) => (Number(event.seq) || 0) > snapshotEventWatermark,
+      );
+      if (pendingRefreshEvents.length > 0) {
+        scheduleRefresh(pendingRefreshEvents.some(isUrgentRefreshEvent));
       }
     };
     const requestFlushFrame = () => {
@@ -3406,6 +3702,12 @@ export function useConversation(threadId: string) {
     };
     const queueStreamEvent = (event: ConversationEvent) => {
       pendingEvents.push(event);
+      if (pendingEvents.length >= 64) {
+        if (publishFrame !== null) cancelAnimationFrame(publishFrame);
+        if (publishTimer !== null) clearTimeout(publishTimer);
+        flushStream();
+        return;
+      }
       if (document.hidden && publishFrame !== null) {
         cancelAnimationFrame(publishFrame);
         publishFrame = null;
@@ -3416,20 +3718,20 @@ export function useConversation(threadId: string) {
       else publishFrame = requestAnimationFrame(flushStream);
     };
 
-    const mintTicket = async (): Promise<
-      { status: "ok"; ticket: string } | { status: "auth_required" } | { status: "empty" }
-    > => {
-      try {
-        const res = await apiFetch("/api/auth/ticket", { method: "POST" });
-        if (res.status === 401 || res.status === 403) return { status: "auth_required" };
-        if (!res.ok) return { status: "empty" };
-        const data = await res.json().catch(() => ({}));
-        const ticket = data?.ticket ? String(data.ticket) : "";
-        return ticket ? { status: "ok", ticket } : { status: "empty" };
-      } catch {
-        return { status: "empty" };
-      }
+    const resumeAfter = () => pendingEvents.reduce(
+      (max, event) => Math.max(max, Number(event.seq) || 0),
+      streamRef.current.appliedSeq,
+    );
+    const handleDeletion = () => {
+      recentViews.delete(key);
+      freshView.current = null;
+      pendingRefresh.current?.controller.abort();
+      setView(() => null);
+      setError(threadLoadFailureMessage(404));
+      setStreamStatus("idle");
     };
+    let unwatch: (() => void) | undefined;
+    let installed = false;
 
     const connect = async (isReconnect: boolean) => {
       const version = ++connectionVersion;
@@ -3437,7 +3739,7 @@ export function useConversation(threadId: string) {
         setStreamStatus(isReconnect ? "reconnecting" : "connecting");
 
       }
-      const ticketResult = await mintTicket();
+      const ticketResult = await mintConversationTicket();
       if (cancelled || version !== connectionVersion) return;
       if (!isCurrentThread()) return;
       if (ticketResult.status === "auth_required") {
@@ -3448,15 +3750,11 @@ export function useConversation(threadId: string) {
       const ticket = ticketResult.status === "ok" ? ticketResult.ticket : "";
 
       const query = new URLSearchParams({ snapshot: "false", view: "timeline", browser_host: browserControlHost() });
-      const resumeAfter = pendingEvents.reduce(
-        (max, event) => Math.max(max, Number(event.seq) || 0),
-        streamRef.current.appliedSeq,
-      );
-      query.set("after", String(resumeAfter));
+      query.set("after", String(resumeAfter()));
       if (ticket) query.set("ticket", ticket);
 
       const nextEs = new EventSource(
-        `${API}/api/threads/${encodeURIComponent(threadId)}/events?${query}`,
+        apiRequestUrl(`/api/threads/${encodeURIComponent(threadId)}/events?${query}`),
       );
       nextEs.addEventListener("browser_request", (raw) => {
         if (es !== nextEs) return;
@@ -3497,12 +3795,25 @@ export function useConversation(threadId: string) {
         if (!isCurrentThread() || es !== nextEs) return;
         nextEs.close();
         es = null;
-        recentViews.delete(key);
-        freshView.current = null;
-        pendingRefresh.current?.controller.abort();
-        setView(() => null);
-        setError(threadLoadFailureMessage(404));
-        setStreamStatus("idle");
+        handleDeletion();
+      });
+      nextEs.addEventListener("src_workbench_focus", (raw) => {
+        if (!isCurrentThread() || es !== nextEs) return;
+        try {
+          const detail = JSON.parse((raw as MessageEvent).data);
+          window.dispatchEvent(new CustomEvent("muteki:src-workbench-focus", { detail }));
+        } catch (err) {
+          console.warn("src_workbench_focus payload parse failed", err);
+        }
+      });
+      nextEs.addEventListener("src_workbench_changed", (raw) => {
+        if (!isCurrentThread() || es !== nextEs) return;
+        try {
+          const detail = JSON.parse((raw as MessageEvent).data);
+          window.dispatchEvent(new CustomEvent("muteki:src-workbench-changed", { detail }));
+        } catch (err) {
+          console.warn("src_workbench_changed payload parse failed", err);
+        }
       });
       nextEs.addEventListener("event", (raw) => {
         if (!isCurrentThread() || es !== nextEs) return;
@@ -3517,17 +3828,45 @@ export function useConversation(threadId: string) {
     const install = (next: ConversationView) => {
       if (!isCurrentThread()) return;
       snapshotEventWatermark = Math.max(snapshotEventWatermark, next.event_watermark);
-      if (connectionVersion > 0) return;
+      if (installed) return;
+      installed = true;
       resumedTurnId = next.state.running_turn_id || null;
       streamRef.current = seedConversationStream(next);
       publish();
-      void connect(false);
+      if (!workspace) {
+        void connect(false);
+        return;
+      }
+      unwatch = workspace.watch({
+        threadId,
+        after: resumeAfter,
+        status: (status) => { if (isCurrentThread()) setStreamStatus(status); },
+        error: (message) => { if (isCurrentThread()) setError(message); },
+        legacy: () => { if (isCurrentThread()) void connect(false); },
+        frame: (kind, data) => {
+          if (!isCurrentThread()) return;
+          switch (kind) {
+            case "event": queueStreamEvent(data as ConversationEvent); break;
+            case "selected":
+            case "changed": scheduleRefresh(); break;
+            case "deleted": handleDeletion(); break;
+            case "browser_request": handleBrowserRequest(threadId, JSON.stringify(data)); break;
+            case "src_workbench_focus":
+              window.dispatchEvent(new CustomEvent("muteki:src-workbench-focus", { detail: data }));
+              break;
+            case "src_workbench_changed":
+              window.dispatchEvent(new CustomEvent("muteki:src-workbench-changed", { detail: data }));
+              break;
+          }
+        },
+      });
     };
     installStreamBase.current = install;
     void refresh();
 
     return () => {
       cancelled = true;
+      unwatch?.();
       if (installStreamBase.current === install) installStreamBase.current = null;
       if (pendingRefresh.current?.key === key) {
         pendingRefresh.current.controller.abort();
@@ -3546,12 +3885,15 @@ export function useConversation(threadId: string) {
       refreshTimer.current = null;
       olderAbortRef.current?.abort();
       olderAbortRef.current = null;
+      if (freshView.current?.key === key) freshView.current = null;
+      if (latestUsagePatchRef.current?.key === key) latestUsagePatchRef.current = null;
     };
-  }, [key, refresh, setError, setStreamStatus, setView, streamStore, threadId]);
+  }, [key, refresh, setError, setStreamStatus, setView, streamStore, threadId, workspace]);
 
   const jumpToLatestMessages = useCallback(async () => {
     if (!threadId) return false;
     const epoch = ++aroundEpochRef.current;
+    inspectingOlderHistoryRef.current = false;
     olderAbortRef.current?.abort();
     pendingAroundRef.current = null;
     const current = viewRef.current;
@@ -3567,21 +3909,24 @@ export function useConversation(threadId: string) {
         if (!previous || previous.thread.thread_id !== requestedThreadId) {
           return previous;
         }
+        const pageTurns = Array.isArray(page.turns) ? page.turns : [];
+        const pageMessages = Array.isArray(page.messages) ? page.messages : [];
+        const pageMeta = page.messages_page ?? deriveMessagesPage(pageMessages, previous.messages_page);
         const pruned = pruneSupersededBranch(
           previous.turns,
           previous.messages,
-          page.turns,
-          page.messages,
+          pageTurns,
+          pageMessages,
           previous.statistics?.turn_count,
         );
         return {
           ...previous,
-          messages: page.messages,
-          turns: mergeTurnLists(pruned.turns, page.turns),
+          messages: pageMessages,
+          turns: mergeTurnLists(pruned.turns, pageTurns),
           messages_page: {
-            ...page.messages_page,
+            ...pageMeta,
             around_message_id: undefined,
-            has_more_after: Boolean(page.messages_page.has_more_after),
+            has_more_after: Boolean(pageMeta.has_more_after),
           },
         };
       });
@@ -3598,6 +3943,7 @@ export function useConversation(threadId: string) {
     const target = String(messageId || "").trim();
     if (!threadId || !target) return "missing";
     const epoch = ++aroundEpochRef.current;
+    inspectingOlderHistoryRef.current = false;
     olderAbortRef.current?.abort();
     pendingAroundRef.current = null;
     const isLive = (): boolean => (
@@ -3625,20 +3971,22 @@ export function useConversation(threadId: string) {
       if (!isLive()) {
         return activeThreadIdRef.current !== requestedThreadId ? "missing" : "cancelled";
       }
-      const foundRaw = page.messages.some((message) => message.message_id === target);
+      const pageTurns = Array.isArray(page.turns) ? page.turns : [];
+      const pageMessages = Array.isArray(page.messages) ? page.messages : [];
+      const pageMeta = page.messages_page ?? deriveMessagesPage(pageMessages);
+      const foundRaw = pageMessages.some((message) => message.message_id === target);
       if (!foundRaw) {
         console.warn("[ensureMessageVisible] around page missing target", { requestedThreadId, target });
         return "missing";
       }
       const active = viewRef.current;
-      const superseded = collectSupersededTurnIds([
-        ...(active && active.thread.thread_id === requestedThreadId ? active.turns : []),
-        ...page.turns,
-        ...((active && active.thread.thread_id === requestedThreadId
-          ? active.superseded_turns
-          : undefined) || []),
-      ], active?.thread.thread_id === requestedThreadId ? active.superseded_turns || [] : []);
-      const cleaned = omitSupersededBranchRows(page.messages, page.turns, superseded);
+      const sameActive = active && active.thread.thread_id === requestedThreadId;
+      const superseded = collectCombinedSupersededTurnIds(
+        sameActive ? active.turns : [],
+        pageTurns,
+        sameActive ? active.superseded_turns : [],
+      );
+      const cleaned = omitSupersededBranchRows(pageMessages, pageTurns, superseded);
       const found = cleaned.messages.some((message) => message.message_id === target);
       if (!found) {
         console.warn("[ensureMessageVisible] around target superseded; skip remix", {
@@ -3647,8 +3995,8 @@ export function useConversation(threadId: string) {
         });
         if (!isLive()) return "cancelled";
         setAuditLanding({ threadId: requestedThreadId, messageId: target,
-          messages: page.messages.filter((message) => superseded.has(String(message.turn_id || ""))),
-          turns: page.turns.filter((turn) => superseded.has(turn.turn_id)) });
+          messages: pageMessages.filter((message) => superseded.has(String(message.turn_id || ""))),
+          turns: pageTurns.filter((turn) => superseded.has(turn.turn_id)) });
         return "superseded";
       }
 
@@ -3658,18 +4006,18 @@ export function useConversation(threadId: string) {
         messages: cleaned.messages,
         turns: cleaned.turns,
         messages_page: {
-          ...page.messages_page,
+          ...pageMeta,
           oldest_stream_seq: cleaned.messages[0]
             ? messageSeq(cleaned.messages[0])
-            : page.messages_page.oldest_stream_seq,
+            : pageMeta.oldest_stream_seq,
           newest_stream_seq: cleaned.messages.length
             ? messageSeq(cleaned.messages[cleaned.messages.length - 1])
-            : page.messages_page.newest_stream_seq,
+            : pageMeta.newest_stream_seq,
           oldest_message_id: cleaned.messages[0]?.message_id
-            ?? page.messages_page.oldest_message_id,
+            ?? pageMeta.oldest_message_id,
           newest_message_id: cleaned.messages.length
             ? cleaned.messages[cleaned.messages.length - 1].message_id
-            : page.messages_page.newest_message_id,
+            : pageMeta.newest_message_id,
         },
       };
       pendingAroundRef.current = pending;
@@ -3688,11 +4036,11 @@ export function useConversation(threadId: string) {
             if (pendingAroundRef.current === pending) {
               pendingAroundRef.current = null;
             }
-            const liveSuperseded = collectSupersededTurnIds([
-              ...currentView.turns,
-              ...pending.turns,
-              ...(currentView.superseded_turns || []),
-            ], currentView.superseded_turns || []);
+            const liveSuperseded = collectCombinedSupersededTurnIds(
+              currentView.turns,
+              pending.turns,
+              currentView.superseded_turns,
+            );
             const liveClean = omitSupersededBranchRows(
               pending.messages,
               pending.turns,

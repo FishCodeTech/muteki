@@ -5,12 +5,14 @@
 import { useState, type DragEvent, type ReactNode } from "react";
 import { EngineLogo } from "@/components/EngineLogo";
 import { Icon } from "@muteki/ui";
+import { AgentBot, type AgentBotState } from "@muteki/ui/agent";
 import { Badge, Button, IconButton, Menu, MenuItem, MenuSeparator, Switch, useContextMenu } from "@muteki/ui";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import type { WorkerVersionIssue } from "@/lib/agentVersionPolicy";
 import { engineDisplayName, readyCatalog, useProviderDescriptors } from "@/lib/providerDescriptors";
 import type { WorkerModelTestResult } from "@/lib/useRun";
+import { workerColor } from "@/lib/workers";
 import { CheckStatus } from "./CheckStatus";
 import { ConcurrencyStepper, SeatFields, type SeatFieldsProps } from "./SeatFields";
 
@@ -91,6 +93,12 @@ export function WorkerRow(props: WorkerRowProps) {
     />
   );
   const roleHint = [isReview ? "Review" : "", isVerifier ? "Verifier" : ""].filter(Boolean).join(" · ");
+  const botState: AgentBotState = !seat.enabled ? "offline"
+    : testing ? "working"
+    : versionIssue ? "blocked"
+    : failed ? "failed"
+    : testResult?.ok ? "done"
+    : "idle";
 
   return (
     <div
@@ -128,8 +136,11 @@ export function WorkerRow(props: WorkerRowProps) {
         >
           <Icon name="gripVertical" size={14} />
         </button>
-        <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-cx-border bg-cx-bg">
-          <EngineLogo engine={seat.engine} size={18} />
+        <span className="relative grid size-8 shrink-0 place-items-center rounded-lg border border-cx-border bg-cx-bg">
+          <AgentBot color={workerColor(seat.engine, seat.engine)} state={botState} size={24} live={testing} />
+          <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-[5px] bg-cx-bg ring-1 ring-cx-border">
+            <EngineLogo engine={seat.engine} size={11} />
+          </span>
         </span>
         <button type="button" onClick={onOpenDetail} className="min-w-0 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--cx-focus)]" title="打开详细设置">
           <div className="flex items-center gap-1.5">
@@ -158,7 +169,7 @@ export function WorkerRow(props: WorkerRowProps) {
 
       {versionIssue ? (
         <div className="order-4 flex w-full flex-wrap items-center gap-2 pl-10 text-cx-xs text-cx-danger">
-          <Icon name="circleAlert" size={13} className="shrink-0" />
+          <Icon name="circleAlert" size={14} className="shrink-0" />
           <span className="min-w-0 flex-1" title={versionIssue.detail}>
             {versionIssue.detail}
           </span>
@@ -184,7 +195,7 @@ export function WorkerRow(props: WorkerRowProps) {
       ) : null}
       {failed && !versionIssue ? (
         <div className="order-4 flex w-full items-center gap-2 pl-10 text-cx-xs text-cx-danger">
-          <Icon name="circleAlert" size={13} className="shrink-0" />
+          <Icon name="circleAlert" size={14} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate" title={testResult.detail}>{testResult.detail || "真实模型请求失败"}</span>
           <Button size="xs" variant="ghost" onClick={onOpenDetail}>查看日志</Button>
           <Button size="xs" variant="ghost" onClick={onTest}>重试</Button>

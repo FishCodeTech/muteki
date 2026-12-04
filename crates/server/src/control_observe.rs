@@ -24,6 +24,7 @@ pub fn reference_thread(s: &Arc<AppState>, caller: &str, args: &Value) -> Result
             "message": "target_thread_id must name another existing thread"
         }));
     }
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     let reason = args["reason"].as_str().unwrap_or("");
     let anchors: Vec<String> = args["anchors"]
         .as_array()
@@ -53,6 +54,13 @@ pub async fn get_git(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Va
         .filter(|p| !p.is_empty());
 
     let (root, scope_label, exclude_tid) = if let Some(pid) = project_id {
+        if !control::src_isolation_allows_project(s, caller, pid) {
+            return Err(json!({
+                "code": "control.scope.outside",
+                "category": "permission",
+                "message": format!("project {pid} is outside your SRC Project isolation scope.")
+            }));
+        }
         let root = project_bound_root(s, pid).map_err(|(_, axum::Json(b))| b["error"].clone())?;
         (root, json!({"project_id": pid}), "")
     } else {
@@ -60,6 +68,7 @@ pub async fn get_git(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Va
             caller,
             args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
         );
+        control::check_target(s, caller, tid, &control::Grant::standard())?;
         let root = bound_root(s, tid).map_err(|(_, axum::Json(b))| b["error"].clone())?;
         (root, json!({"thread_id": tid}), tid)
     };
@@ -162,6 +171,7 @@ pub async fn get_pull_request(
         caller,
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     );
+    control::check_target(s, caller, tid, &control::Grant::standard())?;
     let number = args["number"].as_u64();
     let include_comments = args["include_comments"].as_bool().unwrap_or(true);
     let include_checks = args["include_checks"].as_bool().unwrap_or(true);
@@ -176,6 +186,7 @@ pub fn read_terminal(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Va
         caller,
         args["thread_id"].as_str().unwrap_or(control::OWN_THREAD),
     );
+    control::check_target(s, caller, tid, &control::Grant::standard())?;
     let max_bytes = args["max_bytes"]
         .as_u64()
         .map(|n| n as usize)
@@ -240,28 +251,20 @@ pub fn review_candidates(s: &Arc<AppState>, caller: &str, args: &Value) -> Resul
         .map(str::trim)
         .filter(|p| !p.is_empty());
 
-    let (grant, _) =
-        control::effective(s, caller).map_err(|(_, axum::Json(b))| b["error"].clone())?;
-    let caller_project = control::thread_meta(s, caller)
-        .map(|(_, p)| p)
-        .unwrap_or_default();
     let cutoff = chrono::Utc::now() - chrono::Duration::hours(stale_hours);
 
     let ancestors = control::ancestor_restrictions(s, caller)?;
     let mut candidates = Vec::<Value>::new();
-    for doc in s.store.list(chat::COLLECTION).unwrap_or_default() {
-        let thread = &doc["thread"];
-        if thread["mode"] != "conversation"
+    for (tid, summary) in s.store.conversation_summary_rows().unwrap_or_default() {
+        let thread = &summary["thread"];
+        if !matches!(thread["mode"].as_str(), Some("conversation" | "src"))
             || thread["archived"] == true
             || chat::is_ctf_thread(thread)
             || chat::is_side_chat(thread)
         {
             continue;
         }
-        let Some(tid) = thread["thread_id"].as_str() else {
-            continue;
-        };
-        if tid == caller || ancestors.contains(tid) {
+        if tid == caller || ancestors.contains(&tid) || !control::src_isolation_allows(s, caller, &tid) {
             continue;
         }
         let pid = thread["project_id"].as_str().unwrap_or("");
@@ -270,13 +273,8 @@ pub fn review_candidates(s: &Arc<AppState>, caller: &str, args: &Value) -> Resul
         {
             continue;
         }
-        if !crate::chat_subagents::is_descendant_of(s, tid, caller)
-            && !grant.scope.reaches(&caller_project, pid)
-        {
-            continue;
-        }
 
-        let ctrl_doc = control::thread_doc(s, tid).unwrap_or(Value::Null);
+        let ctrl_doc = control::thread_doc(s, &tid).unwrap_or(Value::Null);
         let lifecycle = control::read_lifecycle(&ctrl_doc);
         if lifecycle.settled {
             continue;
@@ -287,6 +285,10 @@ pub fn review_candidates(s: &Arc<AppState>, caller: &str, args: &Value) -> Resul
         {
             continue;
         }
+        let Some(doc) = s.store.get(chat::COLLECTION, &tid).ok().flatten() else {
+            continue;
+        };
+        let thread = &doc["thread"];
 
         let status = thread["state"]["status"].as_str().unwrap_or("idle");
         let has_pending_approval = thread["state"]["pending_approvals"]

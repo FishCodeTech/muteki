@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter } from "@/lib/navigation";
 import {
   Badge,
   Button,
@@ -573,7 +573,10 @@ export function CompetitionCenter() {
         <div className="competition-hub-head-actions">
           <Button variant="ghost" onClick={() => void load()} disabled={loading}>
             <Icon name="refresh" size={14} />
-            {loading ? "正在刷新…" : "刷新"}
+            <span className="inline-grid">
+              <span className={loading ? "col-start-1 row-start-1" : "invisible col-start-1 row-start-1"} aria-hidden={!loading || undefined}>正在刷新…</span>
+              <span className={loading ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"} aria-hidden={loading || undefined}>刷新</span>
+            </span>
           </Button>
           {section === "connections" ? (
             <Button variant="primary" className="primary" onClick={beginNewConnection}>
@@ -686,7 +689,7 @@ export function CompetitionCenter() {
 
           {competitionsLoading ? (
             <div className="competition-hub-empty">
-              <Icon name="loader" size={18} />
+              <Icon name="loader" size={16} />
               <strong>正在读取比赛列表</strong>
             </div>
           ) : null}
@@ -705,7 +708,7 @@ export function CompetitionCenter() {
                   <Card key={item.competition_id} className="competition-card">
                     <CardHeader className="competition-card-header">
                       <div className="competition-card-icon">
-                        <Icon name="trophy" size={18} />
+                        <Icon name="trophy" size={16} />
                       </div>
                       <div className="competition-card-copy">
                         <CardTitle>{item.title || item.external_competition_id}</CardTitle>
@@ -761,7 +764,7 @@ export function CompetitionCenter() {
 
           {!competitionsLoading && !competitions.length && !loadError ? (
             <div className="competition-hub-empty">
-              <Icon name="trophy" size={22} />
+              <Icon name="trophy" size={20} />
               <strong>还没有登记比赛</strong>
               <span>
                 {connections.length
@@ -797,7 +800,7 @@ export function CompetitionCenter() {
 
           {connectionsLoading ? (
             <div className="competition-hub-empty">
-              <Icon name="loader" size={18} />
+              <Icon name="loader" size={16} />
               <strong>正在读取平台连接</strong>
             </div>
           ) : null}
@@ -813,7 +816,7 @@ export function CompetitionCenter() {
                   <Card key={item.connection_id} className="competition-card">
                     <CardHeader className="competition-card-header">
                       <div className="competition-card-icon">
-                        <Icon name={meta.icon} size={18} />
+                        <Icon name={meta.icon} size={16} />
                       </div>
                       <div className="competition-card-copy">
                         <CardTitle>{meta.label} · {item.account_key}</CardTitle>
@@ -866,7 +869,7 @@ export function CompetitionCenter() {
 
           {!connectionsLoading && !connections.length && !loadError ? (
             <div className="competition-hub-empty">
-              <Icon name="plug" size={22} />
+              <Icon name="plug" size={20} />
               <strong>还没有平台连接</strong>
               <span>添加 CTFd、rCTF、GZCTF、浏览器会话或本地模拟连接。本地模拟可不填凭据。</span>
               <Button variant="primary" className="primary" onClick={beginNewConnection}>

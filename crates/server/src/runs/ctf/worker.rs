@@ -147,7 +147,11 @@ pub fn stage_workspace(
         "MUTEKI_PLATFORM_CONFIRMATION_REQUIRED": "0",
         "MUTEKI_TARGET_EPOCH": "1",
     });
-    let _ = std::fs::write(skill_dir.join("env.json"), env_json.to_string());
+    let env_text = env_json.to_string();
+    let env_path = skill_dir.join("env.json");
+    if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_text.as_str()) {
+        let _ = std::fs::write(&env_path, env_text);
+    }
 
     for rel in [
         ".agents/skills",
@@ -163,12 +167,16 @@ pub fn stage_workspace(
         let parent = session_dir.join(rel);
         let _ = std::fs::create_dir_all(&parent);
         let dst = parent.join("muteki-blackboard");
+        let target = Path::new("../../.muteki-skills/muteki-blackboard");
+        if std::fs::read_link(&dst).ok().as_deref() == Some(target) {
+            continue;
+        }
         if dst.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&dst).or_else(|_| std::fs::remove_dir_all(&dst));
         }
         #[cfg(unix)]
         {
-            let _ = std::os::unix::fs::symlink("../../.muteki-skills/muteki-blackboard", &dst);
+            let _ = std::os::unix::fs::symlink(target, &dst);
         }
     }
 
@@ -208,9 +216,17 @@ pub fn stage_workspace(
     };
     // Pi/OMP receive the role contract through their system-prompt channel.
     if !matches!(norm_engine, "pi" | "omp") {
-        std::fs::write(session_dir.join(contract_file), &contract_body)?;
+        let primary_path = session_dir.join(contract_file);
+        if std::fs::read_to_string(&primary_path).ok().as_deref() != Some(contract_body.as_str()) {
+            std::fs::write(&primary_path, &contract_body)?;
+        }
         if contract_file != "AGENTS.md" {
-            std::fs::write(session_dir.join("AGENTS.md"), &contract_body)?;
+            let agents_path = session_dir.join("AGENTS.md");
+            if std::fs::read_to_string(&agents_path).ok().as_deref()
+                != Some(contract_body.as_str())
+            {
+                std::fs::write(&agents_path, &contract_body)?;
+            }
         }
     }
 
@@ -1757,6 +1773,7 @@ pub(super) async fn execute_worker_task(
         fork: false,
         instructions: (spec.norm_engine != "omp").then(|| sys_instructions.to_owned()),
         mcp_servers: Vec::new(),
+        extra_roots: Vec::new(),
     };
 
     #[cfg(test)]
@@ -2084,8 +2101,7 @@ pub(super) async fn execute_worker_task(
                                     &run_id,
                                     Some(&solver_id),
                                     "text.delta",
-                                    json!({"text": redact_operator_secrets(&text,&secret_values),
-                                        "delta": redact_operator_secrets(&text,&secret_values)}),
+                                    json!({"text": redact_operator_secrets(&text,&secret_values)}),
                                 );
                             }
                         }
@@ -2096,8 +2112,7 @@ pub(super) async fn execute_worker_task(
                                     &run_id,
                                     Some(&solver_id),
                                     "reasoning.delta",
-                                    json!({"text": redact_operator_secrets(&text,&secret_values),
-                                        "delta": redact_operator_secrets(&text,&secret_values)}),
+                                    json!({"text": redact_operator_secrets(&text,&secret_values)}),
                                 );
                             }
                         }
@@ -3213,7 +3228,7 @@ async fn execute_container_worker_task(
                                     &run_id,
                                     Some(&solver_id),
                                     "text.delta",
-                                    json!({"text": format!("{text}\n"), "delta": format!("{text}\n")}),
+                                    json!({"text": format!("{text}\n")}),
                                 );
                             }
                             for rtext in ev.reasoning_texts {
@@ -3223,7 +3238,7 @@ async fn execute_container_worker_task(
                                     &run_id,
                                     Some(&solver_id),
                                     "reasoning.delta",
-                                    json!({"text": format!("{rtext}\n"), "delta": format!("{rtext}\n")}),
+                                    json!({"text": format!("{rtext}\n")}),
                                 );
                             }
                             for (cid, cmd) in ev.commands_started {

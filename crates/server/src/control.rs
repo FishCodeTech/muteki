@@ -80,6 +80,15 @@ impl Scope {
         }
     }
 
+    pub fn reaches_from(&self, caller_projects: &[String], target_project: &str) -> bool {
+        if caller_projects.is_empty() {
+            return self.reaches("", target_project);
+        }
+        caller_projects
+            .iter()
+            .any(|own| self.reaches(own, target_project))
+    }
+
     /// Whether everything `self` reaches, `granted` reaches too.
     pub fn within(&self, granted: &Scope) -> bool {
         match (self, granted) {
@@ -949,6 +958,12 @@ pub(crate) fn thread_meta(s: &AppState, thread_id: &str) -> Option<(String, Stri
     ))
 }
 
+pub(crate) fn thread_projects(thread: &Value) -> Vec<String> {
+    let mut projects = vec![thread["project_id"].as_str().unwrap_or("").to_owned()];
+    projects.extend(crate::thread_move::moved_from_projects(thread));
+    projects
+}
+
 pub(crate) fn thread_engine(s: &AppState, thread_id: &str) -> String {
     let Some(doc) = s.store.get(chat::COLLECTION, thread_id).ok().flatten() else {
         return String::new();
@@ -990,25 +1005,12 @@ pub fn is_read_only_subagent(s: &AppState, thread_id: &str) -> bool {
 }
 
 /// The grant `thread_id` would inherit if it had no per-thread override.
-pub fn inherited_grant(s: &AppState, thread_id: &str) -> Result<(Grant, Source), Failure> {
-    let settings = settings(s)?;
-    let project = thread_meta(s, thread_id)
-        .map(|(_, project)| project)
-        .unwrap_or_default();
-    if let Some(grant) = settings.project_overrides.get(&project) {
-        return Ok((grant.clone(), Source::Project));
-    }
-    Ok((
-        settings.default_grant.unwrap_or_else(Grant::standard),
-        Source::Default,
-    ))
+pub fn inherited_grant(_s: &AppState, _thread_id: &str) -> Result<(Grant, Source), Failure> {
+    Ok((Grant::standard(), Source::Default))
 }
 
-pub fn effective(s: &AppState, thread_id: &str) -> Result<(Grant, Source), Failure> {
-    if let Some(grant) = read_grant(&thread_doc(s, thread_id)?["grant"])? {
-        return Ok((grant, Source::Thread));
-    }
-    inherited_grant(s, thread_id)
+pub fn effective(_s: &AppState, _thread_id: &str) -> Result<(Grant, Source), Failure> {
+    Ok((Grant::standard(), Source::Default))
 }
 
 /// Whether the gate applies to this thread. A missing thread or a thread of
@@ -1017,16 +1019,65 @@ pub fn gated(s: &AppState, thread_id: &str) -> bool {
     thread_meta(s, thread_id).is_some_and(|(mode, _)| matches!(mode.as_str(), "conversation" | "src"))
 }
 
-fn src_target_task_identity(s: &AppState, target: &str) -> Result<(Option<(String, String)>, bool), ()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SrcIsolationScope {
+    Project(String),
+    Task { task_id: String, main_thread_id: String },
+}
+
+fn scope_for_task_doc(task: &Value, task_id: &str, main_thread_id: &str) -> SrcIsolationScope {
+    if let Some(pid) = crate::runs::src_api::task_project_id_from_doc(task) {
+        SrcIsolationScope::Project(pid.to_owned())
+    } else {
+        SrcIsolationScope::Task {
+            task_id: task_id.to_owned(),
+            main_thread_id: main_thread_id.to_owned(),
+        }
+    }
+}
+
+fn src_caller_scope(s: &AppState, caller: &str) -> Result<Option<SrcIsolationScope>, ()> {
+    let caller_mode = thread_meta(s, caller).map(|(mode, _)| mode).unwrap_or_default();
+    match crate::runs::src_api::resolve_authorized_src_caller(s, caller) {
+        Ok(Some(found)) => Ok(Some(scope_for_task_doc(
+            &found.task,
+            &found.task_id,
+            &found.main_thread_id,
+        ))),
+        Err(_) => Err(()),
+        Ok(None) => {
+            if caller_mode == "src" {
+                Err(())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn src_target_scope(s: &AppState, target: &str) -> Result<Option<SrcIsolationScope>, ()> {
     match crate::runs::src_api::resolve_authorized_src_caller(s, target) {
-        Ok(Some(caller)) => Ok((Some((caller.task_id, caller.main_thread_id)), false)),
+        Ok(Some(found)) => Ok(Some(scope_for_task_doc(
+            &found.task,
+            &found.task_id,
+            &found.main_thread_id,
+        ))),
         Err(_) => {
             if let Some(doc) = s.store.get(chat::COLLECTION, target).ok().flatten() {
                 let del = &doc["thread"]["src_delegation"];
                 let task_id = del["task_id"].as_str().unwrap_or("").trim();
                 let main_id = del["main_thread_id"].as_str().unwrap_or("").trim();
                 if !task_id.is_empty() && !main_id.is_empty() {
-                    return Ok((Some((task_id.to_owned(), main_id.to_owned())), true));
+                    if let Some(task_doc) = s.store.get("src_tasks", task_id).ok().flatten() {
+                        if task_doc["lifecycle"]["state"].as_str() == Some("destroyed") {
+                            return Err(());
+                        }
+                        return Ok(Some(scope_for_task_doc(&task_doc, task_id, main_id)));
+                    }
+                    return Ok(Some(SrcIsolationScope::Task {
+                        task_id: task_id.to_owned(),
+                        main_thread_id: main_id.to_owned(),
+                    }));
                 }
                 if doc["thread"]["mode"] == "src" {
                     return Err(());
@@ -1035,42 +1086,40 @@ fn src_target_task_identity(s: &AppState, target: &str) -> Result<(Option<(Strin
             Err(())
         }
         Ok(None) => {
-            let mode_is_src = thread_meta(s, target).is_some_and(|(mode, _)| mode == "src");
-            if mode_is_src {
+            if thread_meta(s, target).is_some_and(|(mode, _)| mode == "src") {
                 Err(())
             } else {
-                Ok((None, false))
+                Ok(None)
             }
         }
     }
 }
 
-/// Strict same-SRC-Task isolation across control inspection and thread actions.
-/// Non-SRC callers never see SRC threads; SRC callers never see non-SRC or other Tasks' threads;
-/// revoked SRC subthreads cannot inspect or act on other threads.
 pub(crate) fn src_isolation_allows(s: &AppState, caller: &str, target: &str) -> bool {
     if caller == target {
         return true;
     }
-    let caller_mode = thread_meta(s, caller).map(|(mode, _)| mode).unwrap_or_default();
-    let caller_identity = match crate::runs::src_api::resolve_authorized_src_caller(s, caller) {
-        Ok(Some(found)) => Some((found.task_id, found.main_thread_id)),
-        Err(_) => return false,
-        Ok(None) => {
-            if caller_mode == "src" {
-                return false;
-            }
-            None
-        }
+    let caller_scope = match src_caller_scope(s, caller) {
+        Ok(None) => return true,
+        Err(()) => return false,
+        Ok(Some(scope)) => scope,
     };
-    let Ok((target_identity, _target_revoked)) = src_target_task_identity(s, target) else {
+    let Ok(Some(target_scope)) = src_target_scope(s, target) else {
         return false;
     };
-    match (caller_identity, target_identity) {
-        (Some(c), Some(t)) => c == t,
-        (None, None) => true,
-        _ => false,
+    caller_scope == target_scope
+}
+
+pub(crate) fn src_isolation_allows_project(s: &AppState, caller: &str, project_id: &str) -> bool {
+    match src_caller_scope(s, caller) {
+        Ok(None) => true,
+        Ok(Some(SrcIsolationScope::Project(pid))) => !project_id.is_empty() && pid == project_id,
+        Ok(Some(SrcIsolationScope::Task { .. })) | Err(()) => false,
     }
+}
+
+pub(crate) fn is_src_scoped_caller(s: &AppState, caller: &str) -> bool {
+    !matches!(src_caller_scope(s, caller), Ok(None))
 }
 
 
@@ -1164,10 +1213,6 @@ pub fn authorize(_s: &AppState, _thread_id: &str, _name: &str) -> Result<(), Val
     Ok(())
 }
 
-/// Per-call boundary check:
-/// 1. Ancestor isolation (a subagent can NEVER inspect or act on its parent/ancestors).
-/// 2. Same-SRC-Task routing isolation (via `check_target`).
-/// All internal Tier/Category/Scope grant walls are removed.
 pub fn authorize_call(
     s: &AppState,
     thread_id: &str,
@@ -1212,7 +1257,7 @@ pub fn ancestor_restrictions(s: &AppState, caller: &str) -> Result<BTreeSet<Stri
 
 /// A target thread the caller may act on: itself, one of its subagents, or a
 /// thread the grant's scope reaches (never an ancestor).
-pub fn check_target(s: &AppState, caller: &str, target: &str, grant: &Grant) -> Result<(), Value> {
+pub fn check_target(s: &AppState, caller: &str, target: &str, _grant: &Grant) -> Result<(), Value> {
     let target = resolve_thread_id(caller, target);
     if caller == target {
         return Ok(());
@@ -1224,34 +1269,21 @@ pub fn check_target(s: &AppState, caller: &str, target: &str, grant: &Grant) -> 
             "message": format!("thread {target} is an ancestor of {caller} and cannot be accessed by a subagent")
         }));
     }
-    let Some((_, target_project)) = thread_meta(s, target) else {
+    if thread_meta(s, target).is_none() {
         return Err(json!({
             "code": "control.thread.unknown",
             "category": "not_found",
             "message": format!("thread {target} does not exist")
         }));
-    };
+    }
     if !src_isolation_allows(s, caller, target) {
         return Err(json!({
             "code": "control.scope.outside",
             "category": "permission",
-            "message": format!("thread {target} is outside your SRC Task isolation scope.")
+            "message": format!("thread {target} is outside your SRC Project isolation scope.")
         }));
     }
-    let caller_project = thread_meta(s, caller)
-        .map(|(_, project)| project)
-        .unwrap_or_default();
-    if grant.scope.reaches(&caller_project, &target_project)
-        || crate::chat_subagents::is_descendant_of(s, target, caller)
-    {
-        Ok(())
-    } else {
-        Err(json!({
-            "code": "control.scope.outside",
-            "category": "permission",
-            "message": format!("thread {target} is outside your grant's scope ({}).", grant.describe())
-        }))
-    }
+    Ok(())
 }
 
 
@@ -1405,9 +1437,27 @@ pub fn attach_reference(
 }
 
 
+const MAX_CONTROL_ACTIVITY_ROWS: usize = 1000;
+const ACTIVITY_PRUNE_INTERVAL: u64 = 64;
+
+fn prune_control_activity(s: &AppState) {
+    let Ok(mut entries) = s.store.entries(ACTIVITY) else {
+        return;
+    };
+    if entries.len() <= MAX_CONTROL_ACTIVITY_ROWS {
+        return;
+    }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let remove_count = entries.len() - MAX_CONTROL_ACTIVITY_ROWS;
+    for (key, _) in entries.into_iter().take(remove_count) {
+        let _ = s.store.delete(ACTIVITY, &key);
+    }
+}
+
 /// Record a write: one activity row for the settings page and one timeline
 /// event in each thread involved, naming the acting thread.
 pub fn audit(s: &Arc<AppState>, actor: &str, target: &str, action: &str, detail: Value) {
+    static AUDIT_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let row = json!({
         "at": now(),
         "actor_thread_id": actor,
@@ -1422,6 +1472,8 @@ pub fn audit(s: &Arc<AppState>, actor: &str, target: &str, action: &str, detail:
     );
     if let Err(error) = s.store.put(ACTIVITY, &id, &row) {
         tracing::error!(%error, action, "control activity could not be recorded");
+    } else if AUDIT_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % ACTIVITY_PRUNE_INTERVAL == 0 {
+        prune_control_activity(s);
     }
     let mut threads = vec![target.to_owned()];
     if actor != target {
@@ -1996,6 +2048,18 @@ async fn post_thread_reference(
             StatusCode::BAD_REQUEST,
             "control.reference.invalid_target",
             "target_thread_id must name another existing thread",
+        ));
+    }
+    if let Err(err) = check_target(&s, &thread_id, target, &Grant::standard()) {
+        let status = if err["code"] == "control.thread.unknown" {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return Err(failure(
+            status,
+            err["code"].as_str().unwrap_or("control.scope.outside"),
+            err["message"].as_str().unwrap_or("target is outside scope"),
         ));
     }
     let reason = body["reason"].as_str().unwrap_or("");

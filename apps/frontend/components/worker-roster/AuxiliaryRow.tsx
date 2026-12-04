@@ -63,7 +63,7 @@ export function AuxiliaryRow({
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-cx-border-subtle px-4 py-3 last:border-b-0 hover:bg-cx-hover/60">
       <div className="order-1 flex min-w-0 flex-1 items-center gap-2 @[960px]:w-[184px] @[960px]:flex-none">
         <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-dashed border-cx-border-strong text-cx-fg-3">
-          <Icon name={icon} size={15} />
+          <Icon name={icon} size={16} />
         </span>
         <button type="button" onClick={onOpenSettings} className="min-w-0 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--cx-focus)]">
           <div className="flex items-center gap-1.5">

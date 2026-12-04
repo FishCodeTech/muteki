@@ -37,9 +37,9 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
       { action: "toggleSidebar", keys: ["mod+b"], description: "切换对话侧栏" },
       { keys: ["mod+1"], description: "跳到第 1–9 个对话（按住 ⌘ 显示编号）" },
       { keys: ["mod+shift+[", "mod+shift+]"], description: "上一个 / 下一个对话" },
-      { keys: ["mod+shift+s"], description: "归置 / 移回当前对话" },
+      { keys: ["mod+shift+s"], description: "归档 / 取消归档当前对话" },
       { keys: ["mod+shift+p"], description: "置顶 / 取消置顶当前对话" },
-      { keys: ["mod+z"], description: "在输入框内撤销上一步输入；其他位置撤销刚才的归置、稍后提醒或置顶" },
+      { keys: ["mod+z"], description: "在输入框内撤销上一步输入；其他位置撤销刚才的稍后提醒或置顶" },
       { label: "⌘ / Shift + 点击", description: "多选对话，右键批量操作" },
       { label: "双击标题", description: "重命名对话" },
     ],
@@ -120,8 +120,8 @@ const KEY_WORDS: Record<string, string> = {
 
 const ENGLISH: Record<string, string> = {
   "导航": "Navigation", "侧栏": "Sidebar", "跳到第 1–9 个对话（按住 ⌘ 显示编号）": "Jump to conversation 1–9 (hold ⌘ to show numbers)",
-  "上一个 / 下一个对话": "Previous / next conversation", "归置 / 移回当前对话": "Settle / unsettle the current conversation",
-  "置顶 / 取消置顶当前对话": "Pin / unpin the current conversation", "在输入框内撤销上一步输入；其他位置撤销刚才的归置、稍后提醒或置顶": "Undo the last composer edit inside the composer; elsewhere undo the last settle, snooze, or pin",
+  "上一个 / 下一个对话": "Previous / next conversation", "归档 / 取消归档当前对话": "Archive / unarchive the current conversation",
+  "置顶 / 取消置顶当前对话": "Pin / unpin the current conversation", "在输入框内撤销上一步输入；其他位置撤销刚才的稍后提醒或置顶": "Undo the last composer edit inside the composer; elsewhere undo the last snooze or pin",
   "在输入框内重做": "Redo the last composer edit inside the composer",
   "⌘ / Shift + 点击": "⌘ / Shift + click", "多选对话，右键批量操作": "Select several conversations; right-click for bulk actions",
   "双击标题": "Double-click a title", "重命名对话": "Rename the conversation", "新建对话": "New chat", "命令面板（搜索 / 跳转对话）": "Search and switch conversations",

@@ -152,7 +152,7 @@ export function FileDiff({
         onClick={() => setOpen(!currentOpen)}
         className="group flex min-h-9 w-full items-center gap-2 rounded-[8px] px-1 py-1 text-left outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]"
       >
-        <Icon name="fileCode" size={15} className="shrink-0 text-cx-fg-3" />
+        <Icon name="fileCode" size={16} className="shrink-0 text-cx-fg-3" />
         {label ? <span className="shrink-0 font-medium text-cx-fg/90">{label}</span> : null}
         <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg/80">
           {file}

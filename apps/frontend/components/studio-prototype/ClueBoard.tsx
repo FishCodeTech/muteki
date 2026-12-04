@@ -914,7 +914,7 @@ function EvidenceDetail({ evidence, parent, onBack }: { evidence: StudioEvidence
               <SectionHeader title="截图" action={evidence.imageReviewedBy ? <span className="text-cx-xs text-cx-fg-4">已审阅 · {evidence.imageReviewedBy}</span> : undefined} />
               <div className="overflow-hidden rounded-xl border border-cx-border bg-cx-bg-subtle" data-testid="studio-evidence-screenshot">
                 <div className="flex items-center gap-2 border-b border-cx-border-subtle bg-cx-hover px-3 py-1.5 text-cx-xs text-cx-fg-3">
-                  <Icon name="globe" size={13} />
+                  <Icon name="globe" size={14} />
                   <span className="truncate font-cx-mono">{evidence.captureUrl || evidence.title}</span>
                   <span className="ml-auto shrink-0">{evidence.dimensions}</span>
                 </div>
@@ -1121,7 +1121,7 @@ function ClueRow({ clue, checked, selecting, onToggle }: {
   const lead = (
     <span className="relative grid size-8 shrink-0 place-items-center" onPointerDownCapture={(e) => { shiftRef.current = e.shiftKey; }}>
       <span className={cn("absolute inset-0 grid place-items-center rounded-lg bg-cx-hover text-cx-fg-3", (selecting || checked) && "hidden", "group-hover/row:hidden")}>
-        <Icon name="bookmark" size={15} />
+        <Icon name="bookmark" size={16} />
       </span>
       <span className={cn("absolute inset-0 place-items-center", (selecting || checked) ? "grid" : "hidden group-hover/row:grid")}>
         <Checkbox checked={checked} aria-label={`勾选「${clue.title}」`} onCheckedChange={(next) => onToggle(Boolean(next), shiftRef.current)} className="[&>button]:size-5" />

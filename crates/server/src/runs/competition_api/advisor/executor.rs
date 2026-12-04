@@ -108,7 +108,7 @@ async fn native_turn(
         cwd: workspace.clone(),
         binary_override: instance["binary_path"].as_str().filter(|value| !value.is_empty()).map(PathBuf::from),
         env, home: instance["home"].as_str().filter(|value| !value.is_empty()).map(PathBuf::from),
-        extra_args, resume: None, fork: false, instructions: None, mcp_servers: Vec::new(),
+        extra_args, resume: None, fork: false, instructions: None, mcp_servers: Vec::new(), extra_roots: Vec::new(),
     };
     let started = state.agents.start(request).await.map_err(|error| error.message);
     let live_session = started.as_ref().ok().map(|(session, _)| session.clone());

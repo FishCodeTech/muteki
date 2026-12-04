@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter } from "@/lib/navigation";
 import type { ConversationExperience, ConversationNavigation } from "@/components/conversation/ConversationShell";
 import { queueSideChatQuote, requestSideChatFocus, type SideChatParentStatus } from "@/components/conversation/ConversationSideChat";
 import { Badge, Button, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Popover, ResizeHandle, toast } from "@muteki/ui";
@@ -249,7 +249,7 @@ function RunSideTargetPicker({
       title={targets.length ? "切换为该 Run 已出战的 Worker 或出战 Agent" : "正在加载可用出战对象"}
       className="inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-cx-border-subtle bg-cx-bg-subtle px-2 text-cx-xs text-cx-fg hover:bg-cx-hover disabled:cursor-not-allowed disabled:opacity-50"
     >
-      {currentEngine ? <EngineLogo engine={currentEngine} size={14} className="shrink-0" /> : <Icon name="cpu" size={13} className="shrink-0 text-cx-fg-3" />}
+      {currentEngine ? <EngineLogo engine={currentEngine} size={14} className="shrink-0" /> : <Icon name="cpu" size={14} className="shrink-0 text-cx-fg-3" />}
       <span className="max-w-[140px] truncate font-medium">{currentTitle}</span>
       <span className="hidden max-w-[120px] truncate text-cx-fg-3 sm:inline">· {currentModel || "默认模型"}</span>
       <Badge tone={currentKind === "worker" ? "accent" : "neutral"} className="hidden md:inline-flex">
@@ -520,7 +520,7 @@ export function RunSideChatPanel({ run, layout, onNewChat, controls, sheetPanel,
                     if (confirming) void remove(thread.thread_id);
                     else setPendingDelete(thread.thread_id);
                   }}>
-                  {confirming ? "确认删除" : <Icon name="trash" size={13} />}
+                  {confirming ? "确认删除" : <Icon name="trash" size={14} />}
                 </button>
               </div>
             );
@@ -538,7 +538,7 @@ export function RunSideChatPanel({ run, layout, onNewChat, controls, sheetPanel,
           </Suspense>
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-            <Icon name="messages" size={22} className="text-cx-fg-3" />
+            <Icon name="messages" size={20} className="text-cx-fg-3" />
             <p className="text-cx-sm leading-5 text-cx-fg-3">没有打开的侧边聊天。新建一个，或从 + 菜单重新打开之前的对话。</p>
             <Button size="md" onClick={() => void create()} disabled={creating} data-testid="run-side-empty-new">新建侧边聊天</Button>
           </div>
@@ -559,7 +559,7 @@ export function RunSideChatColumn({ controller, run }: { controller: RunSideChat
   if (popout.popped) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center" data-testid="run-side-popped">
-        <Icon name="externalLink" size={22} className="text-cx-fg-3" />
+        <Icon name="externalLink" size={20} className="text-cx-fg-3" />
         <p className="text-cx-sm leading-5 text-cx-fg-2">侧边聊天已在独立窗口打开</p>
         <div className="flex gap-2">
           <Button size="md" onClick={popout.reclaim} data-testid="run-side-reclaim">收回到这里</Button>
@@ -625,7 +625,7 @@ export function RunSelectionAsk({ containerRef, onAsk }: { containerRef: RefObje
       style={{ left: anchor.x, top: anchor.y }}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => { const text = anchor.text; setAnchor(null); window.getSelection()?.removeAllRanges(); onAsk(text); }}>
-      <Icon name="messages" size={13} />在侧边聊天中提问
+      <Icon name="messages" size={14} />在侧边聊天中提问
     </button>
   );
 }
@@ -651,7 +651,7 @@ export function RunSideChatWindow({ runId, threadId, detached }: { runId: string
   return (
     <div className="run-side-window flex h-full min-h-0 w-full flex-col bg-cx-bg" data-detached={detached ? "true" : undefined} data-testid="run-side-window">
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-cx-border px-3">
-        <Icon name="messages" size={15} className="shrink-0 text-cx-fg-3" />
+        <Icon name="messages" size={16} className="shrink-0 text-cx-fg-3" />
         <span className="min-w-0 truncate text-cx-sm font-medium text-cx-fg" title={title}>侧边聊天 · {title}</span>
         <span className={cn("shrink-0 text-cx-xs", run.status.tone === "running" ? "text-cx-accent" : run.status.tone === "attention" ? "text-cx-warning" : "text-cx-fg-3")}>{run.status.label}</span>
         <span className="flex-1" />
@@ -659,7 +659,7 @@ export function RunSideChatWindow({ runId, threadId, detached }: { runId: string
           <Button size="sm" variant="ghost" icon="cornerDownLeft" onClick={reclaim} data-testid="run-side-window-reclaim">收回到 Run 页面</Button>
         ) : (
           <a href={runHref} className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-cx-xs text-cx-fg-2 hover:bg-cx-hover">
-            <Icon name="arrowLeft" size={13} />返回 Run
+            <Icon name="arrowLeft" size={14} />返回 Run
           </a>
         )}
       </header>

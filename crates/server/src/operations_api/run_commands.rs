@@ -736,24 +736,55 @@ pub(super) async fn handle(
                 .and_then(|row| row["thread_id"].as_str().map(str::to_owned))
                 .unwrap_or_default();
         }
-        if let Some(task) = state
-            .store
-            .list("src_tasks")
-            .map_err(storage)?
-            .into_iter()
-            .find(|task| task["binding"]["thread_id"] == thread_id && !thread_id.is_empty())
-        {
-            if state
-                .store
-                .get("runs", &run_id)
-                .map_err(storage)?
-                .is_none_or(|run| run["src_task_id"] != task["task_id"])
-            {
-                return Err(fail(
-                    StatusCode::FORBIDDEN,
-                    "run.not_owner",
-                    format!("run {run_id:?} is not bound to this SRC Task"),
-                ));
+        if !thread_id.is_empty() {
+            match crate::runs::src_api::resolve_authorized_src_caller(&state, &thread_id) {
+                Ok(Some(caller)) => {
+                    let run_task_id = state
+                        .store
+                        .get("runs", &run_id)
+                        .map_err(storage)?
+                        .and_then(|run| run["src_task_id"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let allowed = !run_task_id.is_empty()
+                        && crate::runs::src_api::same_src_project_task(
+                            &state.store,
+                            &caller.task,
+                            &run_task_id,
+                        )
+                        .map_err(|error| {
+                            (
+                                error.status,
+                                Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                            )
+                        })?;
+                    if !allowed {
+                        return Err(fail(
+                            StatusCode::FORBIDDEN,
+                            "run.not_owner",
+                            format!("run {run_id:?} is not bound to this SRC Project"),
+                        ));
+                    }
+                }
+                Ok(None) => {
+                    let is_src = state
+                        .store
+                        .get(crate::chat::COLLECTION, &thread_id)
+                        .map_err(storage)?
+                        .is_some_and(|doc| doc["thread"]["mode"] == "src");
+                    if is_src {
+                        return Err(fail(
+                            StatusCode::FORBIDDEN,
+                            "task_binding_invalid",
+                            "Thread is not bound to exactly one SRC Task",
+                        ));
+                    }
+                }
+                Err(error) => {
+                    return Err((
+                        error.status,
+                        Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                    ));
+                }
             }
         }
     }

@@ -487,19 +487,66 @@ fn create_claim(
 ) -> Api<Value> {
     let status = require(input, "status")?;
     if !matches!(status, "observed" | "supported_inference" | "unverified") {
-        return Err(failure("claim_status_invalid", "unsupported claim status"));
+        return Err(failure(
+            "claim_status_invalid",
+            "unsupported claim status; expected one of: observed, supported_inference, unverified",
+        ));
     }
     let text = require(input, "text")
         .map_err(|_| failure("claim_text_required", "claim text is required"))?;
-    let evidence_refs = evidence(s, task_id, input, "evidence_refs")?;
+    let raw_evidence_refs = values(input, "evidence_refs")?;
+    let mut evidence_refs = evidence(s, task_id, input, "evidence_refs")?;
     let counterevidence_refs = evidence(s, task_id, input, "counterevidence_refs")?;
+    let mut exchange_refs = texts(input, "exchange_refs")?;
+    let exchange_ids = texts(input, "exchange_ids")?;
+    if !exchange_ids.is_empty() {
+        let eid_list: Vec<String> = exchange_ids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let resolved_refs = super::task_graph::resolve_exchange_artifacts(s, task_id, &eid_list)?;
+        let mut seen_aids: std::collections::HashSet<String> = evidence_refs
+            .iter()
+            .filter_map(|r| r["artifact_id"].as_str().map(str::to_owned))
+            .collect();
+        for reference in &resolved_refs {
+            let aid = reference["artifact_id"].as_str().unwrap_or("").to_owned();
+            if seen_aids.insert(aid) {
+                verify_ref(s, task_id, reference)?;
+                evidence_refs.push(json!({"schema_version":1,"artifact_id":reference["artifact_id"],
+                    "media_type":reference["media_type"].as_str().unwrap_or("application/octet-stream"),
+                    "size":reference["size"].as_u64().unwrap_or(0),"task_id":task_id,
+                    "source_run_id":reference["source_run_id"],"source_event_seq":reference["source_event_seq"],
+                    "version":reference["version"].as_u64().unwrap_or(1),
+                    "original":reference["original"].as_bool().unwrap_or(true),
+                    "complete":reference["complete"].as_str().unwrap_or("complete"),
+                    "name":reference["name"].as_str().unwrap_or("")}));
+            }
+        }
+        let mut seen_eids: std::collections::HashSet<String> = exchange_refs
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for eid in eid_list {
+            if seen_eids.insert(eid.clone()) {
+                exchange_refs.push(json!(eid));
+            }
+        }
+    }
     if status != "unverified" && evidence_refs.is_empty() {
         return Err(failure(
             "evidence_required",
             "an observed or inferred claim needs source evidence",
         ));
     }
-    let exchange_refs = texts(input, "exchange_refs")?;
+    if status == "observed" {
+        for reference in &raw_evidence_refs {
+            super::task_graph::artifact_provenance_ok(s, task_id, reference)?;
+        }
+        for reference in &evidence_refs {
+            super::task_graph::artifact_provenance_ok(s, task_id, reference)?;
+        }
+    }
     let identity_refs = texts(input, "identity_refs")?;
     let limitations = texts(input, "limitations")?;
     let missing_proof = values(input, "missing_proof")?;

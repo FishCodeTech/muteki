@@ -39,9 +39,14 @@ const CONVERSATION_STREAM_TRIM_SLACK = 500;
 const TRANSIENT_EVENT_TYPES = new Set([
   "core.message.delta",
   "core.reasoning.summary",
+  "core.tool.invoked",
   "core.tool.started",
   "core.tool.progress",
   "core.tool.completed",
+  "core.tool.failed",
+  "core.turn.timing",
+  "core.turn.changes_updated",
+  "core.turn.retry_scheduled",
   "core.usage.updated",
 ]);
 

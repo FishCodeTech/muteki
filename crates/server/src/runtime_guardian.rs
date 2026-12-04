@@ -118,10 +118,26 @@ fn terminate(record:&Record)->std::io::Result<bool>{
 #[cfg(not(unix))]
 fn terminate(_: &Record)->std::io::Result<bool>{Ok(false)}
 
+pub(crate) fn server_executable() -> std::io::Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    let sibling_name = if cfg!(windows) {
+        "muteki-server.exe"
+    } else {
+        "muteki-server"
+    };
+    if let Some(dir) = current.parent() {
+        let sibling = dir.join(sibling_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(current)
+}
+
 pub fn configure(root:&Path)->anyhow::Result<()> {
     let runtime=root.canonicalize()?.join("runtime");private_dir(&runtime)?;let dir=runtime.join("processes");private_dir(&dir)?;
     let owner=identity(std::process::id())?.ok_or_else(||anyhow::anyhow!("Server process identity unavailable"))?;
-    let exe=std::env::current_exe()?;
+    let exe=server_executable()?;
     agent::configure_process_supervisor(exe,vec!["--runtime-guardian".into(),dir.into_os_string(),serde_json::to_string(&owner)?.into(),"--".into()]);
     Ok(())
 }
@@ -140,7 +156,7 @@ pub fn entry()->anyhow::Result<bool>{
             use sha2::{Digest,Sha256};let digest=format!("{:x}",Sha256::digest(command.iter().map(|v|v.to_string_lossy()).collect::<Vec<_>>().join("\0").as_bytes()));
             // Pre-init guardian supervisor spawns its own watchdog and already-resolved target.
             #[allow(clippy::disallowed_methods)]
-            let mut watchdog=Command::new(std::env::current_exe()?).arg("--runtime-watchdog").arg(&path).arg(serde_json::to_string(&owner)?).arg(serde_json::to_string(&leader)?).arg(digest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            let mut watchdog=Command::new(server_executable()?).arg("--runtime-watchdog").arg(&path).arg(serde_json::to_string(&owner)?).arg(serde_json::to_string(&leader)?).arg(digest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
             let deadline=Instant::now()+Duration::from_secs(5);
             while !path.is_file(){if watchdog.try_wait()?.is_some() || Instant::now()>deadline{anyhow::bail!("Process watchdog did not register its identity");}std::thread::sleep(Duration::from_millis(10));}
             if !alive(&owner)?{return Ok(true);}

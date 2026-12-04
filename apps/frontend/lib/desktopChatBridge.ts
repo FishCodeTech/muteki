@@ -43,7 +43,23 @@ export interface DesktopReportPointer {
 export type NativeCapabilityId = "pathSelection" | "workspaceFileActions" | "preview" | "attachmentCache" | "terminal" | "microphone" | "notifications" | "deepLinks";
 export interface NativeCapability { supported: boolean; host: "desktop-client" | "service"; code?: string; reason?: string }
 export interface NativeCapabilityManifest { version: 1; host: "desktop-client"; entries: Record<NativeCapabilityId, NativeCapability> }
-export interface DesktopNativeState { configuring?:boolean; status?:string; message?:string; connectionMode?:"local"|"external"; previewFocused?: boolean; dockBadge?: string | null; notificationOwner?: boolean; notificationWorkspaceKey?: string; notificationVisibleThreadIds?: string[]; route?: string; environment?: { id: string }; connectionVersion?: number; serviceId?: string; identityId?: string; origin?: string; transportOrigin?: string; desktopVersion?: string; serviceVersion?: string; remoteUiBuild?: string; remoteAppearanceContract?: string; capabilities?: unknown }
+export type DesktopChannelTransport = "pipe" | "quic" | "tls" | "tcp" | "ws" | "wss" | "unix";
+export interface DesktopChannelStats {
+  transport: string;
+  txRawBytes: number;
+  txWireBytes: number;
+  rxRawBytes: number;
+  rxWireBytes: number;
+  activeStreams: number;
+  lastRttMs: number | null;
+}
+export interface DesktopConnectionProfile {
+  id: string;
+  name: string;
+  uri: string;
+  lastConnectedAt?: number;
+}
+export interface DesktopNativeState { configuring?:boolean; status?:string; message?:string; platform?:string; connectionMode?:"local"|"external"; channelTransport?:DesktopChannelTransport; channelStats?:DesktopChannelStats; localAvailable?:boolean; profiles?:DesktopConnectionProfile[]; previewFocused?: boolean; dockBadge?: string | null; notificationOwner?: boolean; notificationWorkspaceKey?: string; notificationVisibleThreadIds?: string[]; route?: string; environment?: { id: string }; connectionVersion?: number; serviceId?: string; identityId?: string; origin?: string; transportOrigin?: string; desktopVersion?: string; serviceVersion?: string; remoteUiBuild?: string; remoteAppearanceContract?: string; capabilities?: unknown }
 export interface DesktopDockBadgeThread { threadId: string; visibleThreadIds?: string[] }
 export interface DesktopDockBadgeInput extends DesktopNotificationScope { threads: DesktopDockBadgeThread[] }
 export interface DesktopDockBadgeResult extends DesktopNotificationScope { count: number; badge: string | null }
@@ -56,12 +72,12 @@ export interface DesktopNotificationScope { connectionVersion: number; serviceId
 export type DesktopNotificationStage = "submitted" | "awaiting_show" | "shown" | "failed" | "outcome_unknown" | "clicked" | "closed";
 export interface DesktopNotificationEvent extends DesktopNotificationScope {
   test?: boolean;
-  id: string; threadId: string; eventId: string; requestedEventId?: string; dedupeKey: string; seq: number;
-  status: DesktopNotificationStage; shown: boolean; code?: string; message?: string;
+  id: string; threadId: string; eventId: string; requestedEventId?: string; dedupeKey: string; route?: string; seq: number;
+  status: DesktopNotificationStage; shown: boolean; soundRequested?: boolean; soundDelivery?: "none" | "system-notification" | "app-cue"; code?: string; message?: string;
   history: Array<{ status: DesktopNotificationStage; at: string; code?: string; message?: string }>;
 }
 export interface DesktopNotificationInput extends DesktopNotificationScope {
-  threadId: string; eventId: string; dedupeKey: string; title: string; body: string; wantSound?: boolean;
+  threadId: string; eventId: string; dedupeKey: string; title: string; body: string; wantSound?: boolean; route?: string;
 }
 export interface DesktopNotificationStatus extends DesktopNotificationScope {
   permission: NotificationPermission | "unsupported"; workspacePermission: NotificationPermission;
@@ -106,7 +122,7 @@ export type DesktopBrowserAction = (
   | { action: "press"; ref?: number; selector?: string; key: string; modifiers: string[]; repeat: number }
   | { action: "scroll"; ref?: number; selector?: string; direction?: "up" | "down" | "left" | "right"; amount?: number; to?: "top" | "bottom" }
   | { action: "evaluate"; expression: string }
-  | { action: "logs"; kind: "console" | "network"; level?: string | null; failed_only: boolean; offset: number; limit: number }
+  | { action: "logs"; kind: "console" | "network"; level?: string | null; failed_only: boolean; include_bodies?: boolean; url_contains?: string | null; method?: string | null; offset: number; limit: number }
   | { action: "resize"; width: number; height: number }
 );
 
@@ -141,7 +157,35 @@ export interface DesktopNavigateEvent {
   handled?: boolean;
 }
 
+export type DesktopNavigateThreadEvent =
+  | string
+  | {
+    threadId: string;
+    route?: string;
+    source?: string;
+    handled?: boolean;
+  };
+
+export interface DesktopSharedAttachment {
+  id?: string;
+  cacheId?: string;
+  draftId?: string;
+  name: string;
+  type: string;
+  size: number;
+  lastModified?: number;
+}
+
+export interface DesktopSharePayload {
+  id: string;
+  text?: string;
+  attachments?: DesktopSharedAttachment[];
+  receivedAt?: number;
+}
+
 export interface DesktopChatBridge {
+  platform?: string;
+  setTheme?: (theme: "light" | "dark") => Promise<unknown>;
   setWindowChrome?: (input: { theme: "light" | "dark"; mode?: "system" | "light" | "dark"; title: string }) => Promise<{ canGoBack: boolean; canGoForward: boolean }>;
   windowAction?: (action: "back" | "forward" | "drag" | "zoom" | "close") => Promise<unknown>;
   openWindow?: (input: { route: string }) => Promise<{ windowId: string; route: string }>;
@@ -149,6 +193,9 @@ export interface DesktopChatBridge {
   connectLocal?: ()=>Promise<DesktopNativeState>;
   configure?: ()=>Promise<DesktopNativeState>;
   resume?: ()=>Promise<DesktopNativeState>;
+  saveProfile?: (profile: { id?: string; name: string; uri: string }) => Promise<DesktopNativeState>;
+  deleteProfile?: (id: string) => Promise<DesktopNativeState>;
+  getChannelStats?: () => Promise<DesktopChannelStats>;
   updates?: { getStatus: () => Promise<DesktopUpdateStatus>; check: () => Promise<DesktopUpdateStatus>; install: () => Promise<DesktopUpdateStatus>; onStatus: (callback: (status: DesktopUpdateStatus) => void) => () => void };
   openExternal?: (url: string) => Promise<unknown>;
   createVisualization?: (input: { threadId: string; html: string }) => Promise<{ id: string; url: string }>;
@@ -186,6 +233,7 @@ export interface DesktopChatBridge {
   requestMicrophone?: () => Promise<{ granted: boolean; status?: string; code?: string }>;
   startSpeech?: (input: DesktopSpeechInput) => Promise<{ id: string }>;
   finishSpeech?: (input: { id: string }) => Promise<unknown>;
+  stopSpeech?: (input: { id: string }) => Promise<unknown>;
   cancelSpeech?: (input: { id: string }) => Promise<unknown>;
   onSpeech?: (callback: (event: DesktopSpeechEvent) => void) => () => void;
   playNotificationSound?: (input: DesktopNotificationScope & { threadId: string; eventId: string; dedupeKey: string }) => Promise<DesktopNotificationScope & { threadId: string; eventId: string; dedupeKey: string; status: "sound-requested" | "already-requested" | "suppressed"; host: "desktop-client" }>;
@@ -207,6 +255,9 @@ export interface DesktopChatBridge {
   setVisibleThreads?: (threadIds: string[]) => Promise<unknown>;
   onCommand?: (callback: (command: { name: DesktopCommand }) => void) => () => void;
   onNavigate?: (callback: (event: DesktopNavigateEvent) => boolean | void) => () => void;
+  onNavigateThread?: (callback: (event: DesktopNavigateThreadEvent) => boolean | void) => () => void;
+  consumePendingShare?: () => Promise<DesktopSharePayload | null>;
+  onSharePayload?: (callback: (payload: DesktopSharePayload) => void) => () => void;
   onBeforeClose?: (callback: (event: { token: string }) => void) => () => void;
   onQuitRequested?: (callback: (request: DesktopQuitRequest | null) => void) => () => void;
   getQuitRequest?: () => Promise<DesktopQuitRequest | null>;
@@ -244,6 +295,10 @@ export function rehydrateDesktopBridge<T>(raw: T): T {
 export function desktopChatBridge(): DesktopChatBridge | undefined {
   if (typeof window === "undefined") return undefined;
   return rehydrateDesktopBridge((window as Window & { mutekiDesktop?: DesktopChatBridge }).mutekiDesktop);
+}
+
+export function isAndroidClient(state?: DesktopNativeState | null): boolean {
+  return state?.platform === "android" || desktopChatBridge()?.platform === "android";
 }
 
 export type TerminalSocket = Pick<WebSocket, "send" | "close" | "onopen" | "onmessage" | "onclose" | "onerror"> & { readyState: number };

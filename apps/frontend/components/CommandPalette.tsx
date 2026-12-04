@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter } from "@/lib/navigation";
 import { Dialog, Kbd, OptionList, SearchInput, useListKeyboard, type ListOption } from "@muteki/ui";
 import type { IconName } from "@muteki/ui";
 import { useT, useLang } from "@/lib/i18n";

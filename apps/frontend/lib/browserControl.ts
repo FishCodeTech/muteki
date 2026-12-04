@@ -94,7 +94,9 @@ async function perform(threadId: string, request: BrowserRequest): Promise<Recor
       return call({ action: "evaluate", expression: String(args.expression ?? "") });
     case "logs":
       return call({ action: "logs", kind: args.kind as "console" | "network", level: (args.level as string | null) ?? null,
-        failed_only: args.failed_only === true, offset: Number(args.offset) || 0, limit: Number(args.limit) || 100 });
+        failed_only: args.failed_only === true, include_bodies: args.include_bodies === true,
+        url_contains: (args.url_contains as string | null) ?? null, method: (args.method as string | null) ?? null,
+        offset: Number(args.offset) || 0, limit: Number(args.limit) || 100 });
     case "resize": {
       const currentSettings = readDeviceSettings();
       const width = clampViewport(Number(args.width), currentSettings.width);

@@ -78,9 +78,9 @@ export function modelThinkingControls(
     canReset: true,
   };
   if (nativeLevels.length || !model?.variant
-    || !MODEL_THINKING_PARAMETERS.some(key => model.variant?.parameters[key] !== undefined)) return native;
+    || !MODEL_THINKING_PARAMETERS.some(key => model.variant?.parameters?.[key] !== undefined)) return native;
 
-  const parameters = model.variant.parameters;
+  const parameters = model.variant.parameters || {};
   const keyOf = (parameters: Record<string, string>) => JSON.stringify([
     parameters.thinking || "",
     parameters.thinking === "No Thinking" ? "" : parameters.effort || "",
@@ -88,18 +88,18 @@ export function modelThinkingControls(
   const family = models.filter(candidate => candidate.variant?.family_id === model.variant?.family_id);
   const choices = new Map<string, { value: string; label: string; model: ConversationCredentialModel }>();
   for (const candidate of family) {
-    const next = candidate.variant!.parameters;
+    const next = candidate.variant?.parameters || {};
     if (!variantParameterKeys([model, candidate]).every(key => MODEL_THINKING_PARAMETERS.some(parameter => parameter === key)
       || next[key] === parameters[key])) continue;
     const value = keyOf(next);
     const kept = choices.get(value);
     if (!kept || candidate.id === model.id || (kept.model.id !== model.id
-      && next.effort === parameters.effort && kept.model.variant?.parameters.effort !== parameters.effort)) {
+      && next.effort === parameters.effort && kept.model.variant?.parameters?.effort !== parameters.effort)) {
       choices.set(value, { value, label: next.thinking === "No Thinking" ? next.thinking : next.effort || next.thinking, model: candidate });
     }
   }
   const declaredDefault = family.find(candidate => candidate.variant?.default);
-  const defaultValue = declaredDefault ? keyOf(declaredDefault.variant!.parameters) : "";
+  const defaultValue = declaredDefault ? keyOf(declaredDefault.variant?.parameters || {}) : "";
   const value = keyOf(parameters);
   return {
     choices: [...choices.values()].sort((a, b) => effortOrder(a.label) - effortOrder(b.label)),

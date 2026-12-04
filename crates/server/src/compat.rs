@@ -375,15 +375,83 @@ async fn competitions(State(state): State<Arc<AppState>>) -> ApiResult {
     )))
 }
 
-pub(crate) fn public_account(value: Value) -> Value {
-    let present = ["secret", "codex_auth_json", "imported_home"]
+pub(crate) fn account_engine(value: &Value) -> String {
+    [
+        value["details"]["target_engine"].as_str(),
+        value["target_engine"].as_str(),
+        value["worker_engine"].as_str(),
+        value["engine"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("")
+    .to_ascii_lowercase()
+}
+
+pub(crate) fn supports_keyless_custom_endpoint(engine: &str) -> bool {
+    matches!(engine, "" | "api" | "pi" | "omp" | "opencode")
+}
+
+pub(crate) fn has_valid_custom_base_url(value: &Value) -> bool {
+    if value["connection"].as_str() == Some("official") {
+        return false;
+    }
+    let Some(base) = value["base_url"]
+        .as_str()
+        .or_else(|| value["endpoint"]["base_url"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+    })
+}
+
+pub(crate) fn account_has_secret(value: &Value, state_dir: Option<&std::path::Path>) -> bool {
+    let inline = ["secret", "codex_auth_json", "imported_home"]
         .iter()
         .any(|key| {
             value
                 .get(*key)
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+                .is_some_and(|s| !s.trim().is_empty())
         });
+    if inline {
+        return true;
+    }
+    if let Some(dir) = state_dir {
+        let id = value["account_id"]
+            .as_str()
+            .or_else(|| value["id"].as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !id.is_empty() && crate::quota::stored_material(dir, id, value).0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn account_present(value: &Value, state_dir: Option<&std::path::Path>) -> bool {
+    if value["disabled"] == true || value["enabled"] == false {
+        return false;
+    }
+    if account_has_secret(value, state_dir) {
+        return true;
+    }
+    supports_keyless_custom_endpoint(&account_engine(value)) && has_valid_custom_base_url(value)
+}
+
+pub(crate) fn public_account_with_state_dir(
+    value: Value,
+    state_dir: Option<&std::path::Path>,
+) -> Value {
+    let has_secret = account_has_secret(&value, state_dir);
+    let present = account_present(&value, state_dir);
     let mut result = serde_json::Map::new();
     for key in [
         "id",
@@ -410,12 +478,12 @@ pub(crate) fn public_account(value: Value) -> Value {
         result.insert("connection".into(), json!("custom_endpoint"));
     }
     result.insert("present".into(), json!(present));
-    result.insert("has_secret".into(), json!(present));
+    result.insert("has_secret".into(), json!(has_secret));
     let filled = |key: &str| {
         value
             .get(key)
             .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty())
+            .is_some_and(|v| !v.trim().is_empty())
     };
     result.insert(
         "mode".into(),
@@ -432,13 +500,18 @@ pub(crate) fn public_account(value: Value) -> Value {
     result.insert("details".into(), json!({}));
     Value::Object(result)
 }
+
+pub(crate) fn public_account(value: Value) -> Value {
+    public_account_with_state_dir(value, None)
+}
 pub(crate) async fn credential_accounts(State(state): State<Arc<AppState>>) -> ApiResult {
+    let state_dir = crate::native_chat::state_dir(&state);
     let accounts: Vec<_> = state
         .store
         .list("credential_accounts")
         .map_err(internal)?
         .into_iter()
-        .map(public_account)
+        .map(|account| public_account_with_state_dir(account, Some(&state_dir)))
         .collect();
     Ok(Json(json!({"accounts": accounts})))
 }
@@ -662,14 +735,10 @@ pub(crate) async fn credentials(
             } else {
                 "stored"
             });
-            if row["source"] == "stored" && row["http_compatible"] == true {
-                row["present"] = json!(true);
-                row["status"] = json!("untested");
-            }
             if let Some(account) = accounts.iter().find(|account| {
                 account["account_id"] == row["account_id"] && row["account_id"].is_string()
             }) {
-                let metadata = public_account(account.clone());
+                let metadata = public_account_with_state_dir(account.clone(), Some(&state_dir));
                 for key in [
                     "base_url",
                     "revision",
@@ -693,6 +762,20 @@ pub(crate) async fn credentials(
                 } else {
                     "official"
                 });
+                let account_present = metadata["present"] == true;
+                if row["source"] == "stored" && row["http_compatible"] == true && account_present {
+                    row["present"] = json!(true);
+                    row["status"] = json!(match row["last_test"]["ok"].as_bool() {
+                        Some(true) => "ready",
+                        Some(false) => "failed",
+                        None => "untested",
+                    });
+                } else if row["source"] == "stored" && !account_present {
+                    row["present"] = json!(false);
+                    if row["status"] == "configured" {
+                        row["status"] = json!("unavailable");
+                    }
+                }
                 crate::native_credentials::native_account_status(
                     &state.store,
                     &state_dir,
@@ -700,7 +783,26 @@ pub(crate) async fn credentials(
                     &mut row,
                     environment,
                 );
+                if account_present && row["present"] != true {
+                    row["present"] = json!(true);
+                }
+                if account_present && row["status"] == "unavailable" {
+                    row["status"] = json!(match row["last_test"]["ok"].as_bool() {
+                        Some(true) => "ready",
+                        Some(false) => "failed",
+                        None => "untested",
+                    });
+                    row["status_detail"] = Value::Null;
+                }
             } else {
+                if row["source"] == "stored" && row["http_compatible"] == true {
+                    row["present"] = json!(true);
+                    row["status"] = json!(match row["last_test"]["ok"].as_bool() {
+                        Some(true) => "ready",
+                        Some(false) => "failed",
+                        None => "untested",
+                    });
+                }
                 row["connection"] = json!("custom_endpoint");
             }
             crate::native_credentials::decorate_account(&state.store, &mut row, environment);
@@ -711,14 +813,14 @@ pub(crate) async fn credentials(
     rows.extend(crate::native_credentials::system_rows(&state.store, &usage, fresh).await);
     Ok(Json(json!({"credentials":rows})))
 }
-fn public_endpoint(mut account: Value, id: &str) -> Value {
+fn public_endpoint(mut account: Value, id: &str, state_dir: Option<&std::path::Path>) -> Value {
     account["id"] = json!(format!("endpoint:{id}"));
     account["label"] = account
         .get("label")
         .filter(|v| v.is_string())
         .cloned()
         .unwrap_or_else(|| json!(id));
-    let mut value = public_account(account);
+    let mut value = public_account_with_state_dir(account, state_dir);
     value["status"] = json!(if value["present"] == true {
         "configured"
     } else {
@@ -733,6 +835,7 @@ fn public_endpoint(mut account: Value, id: &str) -> Value {
 }
 pub(crate) async fn model_endpoints(State(state): State<Arc<AppState>>) -> ApiResult {
     let mut rows = std::collections::BTreeMap::new();
+    let state_dir = crate::native_chat::state_dir(&state);
     let catalog = crate::provider::public_catalog(&state.store).map_err(internal)?;
     let accounts = state.store.list("credential_accounts").map_err(internal)?;
     let legacy_endpoints = state.store.list("model_endpoints").map_err(internal)?;
@@ -762,7 +865,7 @@ pub(crate) async fn model_endpoints(State(state): State<Arc<AppState>>) -> ApiRe
                 .as_str()
                 .is_none_or(|v| ["custom_endpoint", "custom"].contains(&v))
         {
-            let mut row = public_endpoint(account.clone(), &id);
+            let mut row = public_endpoint(account.clone(), &id, Some(&state_dir));
             if let Some(entry) = catalog
                 .iter()
                 .find(|row| row["id"] == format!("account:{id}"))
@@ -798,7 +901,7 @@ pub(crate) async fn model_endpoints(State(state): State<Arc<AppState>>) -> ApiRe
             .iter()
             .find(|account| account["account_id"] == id)
             .is_some_and(|a| !crate::store::same_http_identity(a, &legacy));
-        let mut row = public_endpoint(legacy, &id);
+        let mut row = public_endpoint(legacy, &id, Some(&state_dir));
         row["usage"] = json!(
             usage
                 .get(&format!("endpoint:{id}"))
@@ -858,7 +961,7 @@ pub(crate) async fn put_model_endpoint(
         .map_err(internal)?
     {
         Ok((saved, updated)) => Ok(Json(
-            json!({"ok":true,"endpoint":public_endpoint(saved,id),"updated":updated}),
+            json!({"ok":true,"endpoint":public_endpoint(saved,id,Some(&crate::native_chat::state_dir(&state))),"updated":updated}),
         )),
         Err(()) => Err((
             StatusCode::CONFLICT,

@@ -118,9 +118,4 @@
 }
 .cx-chat-viewport[data-narrow="true"] .cx-chat-stream:has(~ [data-testid="conversation-summary-card"]) .cx-timeline { padding-top: 3.5rem; }
 
-.ai-conv-main:has([data-testid="thread-details-card"]) {
-  --cx-details-push: clamp(0px, calc(1376px - 100%), 304px);
-}
 .cx-chat-stream { contain: layout; }
-.ai-conv-main:has([data-testid="thread-details-card"]) .cx-chat-stream { padding-right: var(--cx-details-push); }
-.ai-conv-main:has([data-testid="thread-details-card"]) .cx-chat-footer { padding-right: calc(1.5rem + var(--cx-details-push)); }

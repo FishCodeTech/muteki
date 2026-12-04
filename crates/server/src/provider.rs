@@ -212,7 +212,8 @@ pub fn public_catalog_for_environment(store: &Store, environment: &str) -> Resul
         }
         let usable =
             provider_from(&account, &credential_id, models.first().and_then(model_id)).is_ok();
-        result.push(json!({"id":credential_id,"account_id":id,"credential_id":credential_id,"label":string(&account,"label").unwrap_or(id),"engine":string(&account,"engine").unwrap_or("api"),"provider":account["provider"],"models":models,"default_model":account["default_model"],"present":account["present"].as_bool().unwrap_or_else(||string(&account,"secret").is_some()),"http_compatible":usable,"status":if usable{"configured"}else{"unavailable"},"status_detail":if usable{"HTTP text configuration imported; connectivity has not been tested"}else{"Credential files preserved; this login requires a CLI runtime"}}));
+        let present = crate::compat::account_present(&account, None);
+        result.push(json!({"id":credential_id,"account_id":id,"credential_id":credential_id,"label":string(&account,"label").unwrap_or(id),"engine":string(&account,"engine").unwrap_or("api"),"provider":account["provider"],"models":models,"default_model":account["default_model"],"present":present,"http_compatible":usable,"status":if usable{"configured"}else{"unavailable"},"status_detail":if usable{"HTTP text configuration imported; connectivity has not been tested"}else{"Credential files preserved; this login requires a CLI runtime"}}));
     }
     for account in store.list("model_endpoints")? {
         if let Some(raw_id) = string(&account, "id").map(account_id) {

@@ -4,6 +4,7 @@ import React, { memo, useCallback, useEffect, useId, useMemo, useRef, useState }
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "@/lib/cn";
 import { copyToClipboard } from "@/lib/clipboard";
+import { resolveAppUrl } from "@/lib/appOrigin";
 import { Icon } from "@muteki/ui";
 import { useDesktopChrome } from "@/components/DesktopConnection";
 import {
@@ -19,8 +20,7 @@ import {
   MenuSub,
   Popover,
   ScrollArea,
-  SearchInput,
-  Shortcut,
+  splitShortcut,
   handleMenuKeyDown,
   shouldUseNativeContextMenu,
   toast,
@@ -30,7 +30,6 @@ import {
 import {
   FolderHeader,
   ROW_SELECTOR,
-  SearchHits,
   SectionLabel,
   SkeletonRows,
   ThreadRow,
@@ -42,6 +41,8 @@ import { ThreadHoverCard } from "./ThreadHoverCard";
 import { SnoozeDialog } from "./SnoozeDialog";
 import { createDragGhost, type DragGhost } from "./dragGhost";
 import { formatWakeTime, snoozePresets } from "@/lib/sidebarInbox";
+import { useShortcutBindings } from "@/lib/shortcutBindings";
+import { displayThreadTitle } from "./title";
 
 const COLLAPSED_SECTIONS_KEY = "muteki.sidebar.collapsed-sections.v1";
 const HOVER_CARD_DELAY_MS = 450;
@@ -132,19 +133,13 @@ function persistCollapsed(ids: Set<string>, namespace?: string): void {
   }
 }
 
-export function queryLooksSearchable(raw: string): boolean {
-  const q = raw.trim();
-  if (!q) return false;
-  return /[\u4e00-\u9fff]/.test(q) ? q.length >= 1 : q.length >= 2;
-}
-
 function sectionKeyOf(section: NavSection): string {
   return section.id || section.title;
 }
 
 function absoluteHref(href: string): string {
   try {
-    return new URL(href, window.location.origin).toString();
+    return resolveAppUrl(href).toString();
   } catch {
     return href;
   }
@@ -167,34 +162,24 @@ export const SidebarNav = memo(function SidebarNav({
   onCreateFolder,
   onDeleteEmptyFolders,
   emptyFolderCount = 0,
-  searchQuery = "",
-  onSearchChange,
+  onOpenSearch,
   sortMode = "updated",
   onSortChange,
   groupMode = "project",
   onGroupChange,
   className = "",
-  bodyHits = [],
-  bodyHitsLoading = false,
-  bodyHitsLoadingMore = false,
-  bodyHitsError = "",
-  bodyHitsHasMore = false,
-  onLoadMoreBodyHits,
-  onRetryBodyHits,
-  includeSuperseded = false,
-  onIncludeSupersededChange,
-  onSelectBodyHit,
   loading = false,
 }: SidebarNavProps) {
   const instanceId = useId();
   const listId = `${instanceId}-list`;
-  const searchHintId = `${instanceId}-search-hint`;
   const projectsId = `${instanceId}-projects`;
   const desktop = useDesktopChrome()?.native === true;
+  const shortcuts = useShortcutBindings();
   const reduced = useReducedMotion();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
+  const [emptyProjectsOpen, setEmptyProjectsOpen] = useState(false);
   const [expandedPreviewIds, setExpandedPreviewIds] = useState<Set<string>>(() => new Set());
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [draggedItem, setDraggedItem] = useState<{ sectionKey: string; itemId: string } | null>(null);
@@ -214,7 +199,7 @@ export const SidebarNav = memo(function SidebarNav({
   const [pageLimits, setPageLimits] = useState<Record<string, number>>({});
 
   const listRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLButtonElement>(null);
   const menuAnchorRef = useRef<HTMLElement | null>(null);
   const lastMenuRef = useRef<OpenMenu | null>(null);
   const didDragRef = useRef(false);
@@ -222,9 +207,6 @@ export const SidebarNav = memo(function SidebarNav({
   const dragGhostRef = useRef<DragGhost | null>(null);
   const dragFrameRef = useRef({ id: 0, x: 0, y: 0, moved: false, scrollSpeed: 0 });
   const renderDragFrame = useRef<() => boolean>(() => false);
-
-  const query = searchQuery.trim();
-  const searching = query.length > 0;
 
   useEffect(() => {
     setCollapsedIds(readCollapsed(storageNamespace));
@@ -351,7 +333,9 @@ export const SidebarNav = memo(function SidebarNav({
 
   const dropTargetAt = (x: number, y: number, kind: PointerDragState["kind"]) => (
     document.elementFromPoint(x, y)?.closest<HTMLElement>(
-      kind === "item" ? "[data-sidebar-item], section[data-sidebar-section]" : "[data-cx-folder-header][data-sidebar-section]",
+      kind === "item"
+        ? "[data-sidebar-item], [data-cx-folder-header][data-sidebar-section], [data-sidebar-folder-group][data-sidebar-section]"
+        : "[data-cx-folder-header][data-sidebar-section]",
     ) ?? null
   );
 
@@ -461,8 +445,11 @@ export const SidebarNav = memo(function SidebarNav({
         } else if (targetSection && targetSection !== current.sectionKey && current.crossDrop
           && sectionsByKey.get(targetSection)?.onAcceptItem) {
           current.crossDrop(targetSection, targetId);
-          moved = true;
-          setLiveMessage(`对话 ${current.label} 已移动到「${sectionsByKey.get(targetSection)?.title || "新分组"}」`);
+          const blocked = itemsById.get(current.sourceId)?.moveBlockedReason;
+          moved = !blocked;
+          setLiveMessage(blocked
+            ? `对话 ${current.label} 未移动：${blocked}`
+            : `对话 ${current.label} 已移动到「${sectionsByKey.get(targetSection)?.title || "新分组"}」`);
         }
       } else {
         const targetId = target?.dataset.sidebarSection;
@@ -537,11 +524,6 @@ export const SidebarNav = memo(function SidebarNav({
       setLiveMessage(`对话 ${item.label} 已${event.key === "ArrowUp" ? "上移" : "下移"}`);
       refocusItem(item.id);
     }
-  };
-
-  const openFirstResult = () => {
-    const first = visibleRows().find((el) => el.hasAttribute("data-cx-openable"));
-    first?.click();
   };
 
   const itemsById = useMemo(() => {
@@ -753,7 +735,7 @@ export const SidebarNav = memo(function SidebarNav({
 
 
   const subjectOf = useCallback((ids: string[]) => (
-    ids.length === 1 ? `「${itemsById.get(ids[0])?.label || "未命名对话"}」` : `${ids.length} 个对话`
+    ids.length === 1 ? `「${displayThreadTitle(itemsById.get(ids[0])?.label || "") || "未命名对话"}」` : `${ids.length} 个对话`
   ), [itemsById]);
 
   const renderSnoozeItems = (ids: string[], apply: (until: number) => void) => (
@@ -775,36 +757,6 @@ export const SidebarNav = memo(function SidebarNav({
     });
   };
 
-  const onSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      visibleRows()[0]?.focus();
-      return;
-    }
-    if (event.key === "Enter" && searching) {
-      event.preventDefault();
-      openFirstResult();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && /^[1-9]$/.test(event.key)) {
-      const index = Number(event.key) - 1;
-      const rows = visibleThreadIds();
-      if (!rows.length && bodyHits.length > index) {
-        event.preventDefault();
-        const hit = bodyHits[index];
-        onSelectBodyHit?.({ threadId: hit.threadId, messageId: hit.messageId });
-        onSearchChange?.("");
-        return;
-      }
-      const target = rows[index];
-      if (!target) return;
-      event.preventDefault();
-      onSelect(target);
-      onSearchChange?.("");
-    }
-  };
-
-
   const renderMenu = (open: OpenMenu, close: () => void) => {
     const run = (fn?: () => void) => () => {
       close();
@@ -818,80 +770,97 @@ export const SidebarNav = memo(function SidebarNav({
         const href = item.href;
         const current = item.id === activeId;
         const filteringThis = Boolean(item.projectId && projectFilter?.value === item.projectId);
+        const shownLabel = displayThreadTitle(item.label);
         return (
           <>
-            {item.onNewInProject ? (
-              <>
-                <MenuItem icon="edit" onSelect={run(item.onNewInProject)}>在「{item.projectName}」中新建对话</MenuItem>
-                <MenuSeparator />
-              </>
-            ) : null}
+            {item.onRenameCommit ? (
+              <MenuItem icon="pencil" hint="双击" onSelect={run(() => setRenamingId(item.id))}>重命名</MenuItem>
+            ) : item.onRename ? <MenuItem icon="pencil" onSelect={run(item.onRename)}>重命名</MenuItem> : null}
             {item.onPin ? (
               <MenuItem
                 icon={item.pinned ? "pinOff" : "pin"}
                 shortcut={current ? "mod+shift+p" : undefined}
                 onSelect={run(() => {
-                  setLiveMessage(item.pinned ? `已取消置顶 ${item.label}` : `已置顶 ${item.label}`);
+                  setLiveMessage(item.pinned ? `已取消置顶 ${shownLabel}` : `已置顶 ${shownLabel}`);
                   item.onPin?.();
                 })}
               >
                 {item.pinned ? "取消置顶" : "置顶"}
               </MenuItem>
             ) : null}
-            {item.onSettle ? (
-              <MenuItem icon={item.settled ? "undo" : "checkCheck"} shortcut={current ? "mod+shift+s" : undefined} onSelect={run(item.onSettle)}>
-                {item.settled ? "移回列表" : "归置"}
-              </MenuItem>
-            ) : null}
-            {item.onSnooze ? (
-              <>
-                {item.snoozedUntil ? <MenuItem icon="bell" onSelect={run(() => item.onSnooze?.(null))}>立即唤醒</MenuItem> : null}
-                <MenuSub icon="clock" label={item.snoozedUntil ? "更改提醒时间" : "稍后提醒"}>
-                  {renderSnoozeItems([item.id], (until) => item.onSnooze?.(until))}
+            {item.onShare ? <MenuItem icon="share" onSelect={run(item.onShare)}>分享</MenuItem> : null}
+            {item.onMoveToProject && item.moveProjects?.length ? (
+              item.moveBlockedReason ? (
+                <MenuItem icon="folder" disabled description={item.moveBlockedReason}>移动到项目…</MenuItem>
+              ) : (
+                <MenuSub icon="folder" label="移动到项目…">
+                  {item.moveProjects.map((project) => (
+                    <MenuItem
+                      key={project.id}
+                      icon="folder"
+                      description={project.path}
+                      onSelect={run(() => {
+                        item.onMoveToProject?.(project.id);
+                        setLiveMessage(`正在把 ${shownLabel} 移动到「${project.name}」`);
+                      })}
+                    >
+                      {project.name}
+                    </MenuItem>
+                  ))}
                 </MenuSub>
-              </>
+              )
             ) : null}
+            {item.onArchive || item.onUnarchive ? <MenuSeparator /> : null}
+            {item.archived && item.onUnarchive ? (
+              <MenuItem icon="undo" onSelect={run(item.onUnarchive)}>取消归档</MenuItem>
+            ) : item.onArchive ? (
+              <MenuItem icon="archive" shortcut={current ? "mod+shift+s" : undefined} onSelect={run(item.onArchive)}>归档</MenuItem>
+            ) : null}
+            {item.onDelete ? <MenuItem icon="trash" danger agentConfirm onSelect={run(item.onDelete)}>删除</MenuItem> : null}
             <MenuSeparator />
-            {item.onRenameCommit ? (
-              <MenuItem icon="pencil" hint="双击" onSelect={run(() => setRenamingId(item.id))}>重命名</MenuItem>
-            ) : item.onRename ? <MenuItem icon="pencil" onSelect={run(item.onRename)}>重命名</MenuItem> : null}
-            {item.onFork ? <MenuItem icon="gitFork" onSelect={run(item.onFork)}>分叉对话</MenuItem> : null}
-            {item.onFilterProject ? (
-              <MenuItem icon="filter" onSelect={run(item.onFilterProject)}>
-                {filteringThis ? "显示全部项目" : `只看「${item.projectName}」`}
-              </MenuItem>
-            ) : null}
-            <MenuSub icon="copy" label="复制">
-              {href ? <MenuItem icon="link" onSelect={() => copyText(absoluteHref(href), "对话链接")}>对话链接</MenuItem> : null}
-              <MenuItem icon="hash" onSelect={() => copyText(item.id, "对话 ID")}>对话 ID</MenuItem>
-              <MenuItem icon="quote" onSelect={() => copyText(item.label, "对话标题")}>对话标题</MenuItem>
-              {item.projectPath ? <MenuItem icon="folder" onSelect={() => copyText(item.projectPath || "", "项目路径")}>项目路径</MenuItem> : null}
+            <MenuSub icon="more" label="更多">
+                  {item.onNewInProject ? (
+                    <MenuItem icon="edit" onSelect={run(item.onNewInProject)}>在「{item.projectName}」中新建对话</MenuItem>
+                  ) : null}
+                  {item.onSnooze ? (
+                    <>
+                      {item.snoozedUntil ? <MenuItem icon="bell" onSelect={run(() => item.onSnooze?.(null))}>立即唤醒</MenuItem> : null}
+                      <MenuSub icon="clock" label={item.snoozedUntil ? "更改提醒时间" : "稍后提醒"}>
+                        {renderSnoozeItems([item.id], (until) => item.onSnooze?.(until))}
+                      </MenuSub>
+                    </>
+                  ) : null}
+                  {item.onFork ? <MenuItem icon="gitFork" onSelect={run(item.onFork)}>分叉对话</MenuItem> : null}
+                  {item.onFilterProject ? (
+                    <MenuItem icon="filter" onSelect={run(item.onFilterProject)}>
+                      {filteringThis ? "显示全部项目" : `只看「${item.projectName}」`}
+                    </MenuItem>
+                  ) : null}
+                  <MenuSub icon="copy" label="复制">
+                    {href ? <MenuItem icon="link" onSelect={() => copyText(absoluteHref(href), "对话链接")}>对话链接</MenuItem> : null}
+                    <MenuItem icon="hash" onSelect={() => copyText(item.id, "对话 ID")}>对话 ID</MenuItem>
+                    <MenuItem icon="quote" onSelect={() => copyText(shownLabel, "对话标题")}>对话标题</MenuItem>
+                    {item.projectPath ? <MenuItem icon="folder" onSelect={() => copyText(item.projectPath || "", "项目路径")}>项目路径</MenuItem> : null}
+                  </MenuSub>
+                  {href ? (
+                    <MenuItem icon="externalLink" onSelect={run(() => { window.open(href, "_blank", "noopener"); })}>
+                      在新标签页打开
+                    </MenuItem>
+                  ) : null}
+                  {manual && (item.onMoveUp || item.onMoveDown) ? (
+                    <>
+                      <MenuSeparator />
+                      <MenuItem icon="arrowUp" shortcut="alt+up" disabled={!item.onMoveUp} onSelect={run(() => { item.onMoveUp?.(); setLiveMessage(`对话 ${shownLabel} 已上移`); })}>上移</MenuItem>
+                      <MenuItem icon="arrowDown" shortcut="alt+down" disabled={!item.onMoveDown} onSelect={run(() => { item.onMoveDown?.(); setLiveMessage(`对话 ${shownLabel} 已下移`); })}>下移</MenuItem>
+                    </>
+                  ) : null}
             </MenuSub>
-            {href ? (
-              <MenuItem icon="externalLink" onSelect={run(() => { window.open(href, "_blank", "noopener"); })}>
-                在新标签页打开
-              </MenuItem>
-            ) : null}
-            {manual && (item.onMoveUp || item.onMoveDown) ? (
-              <>
-                <MenuSeparator />
-                <MenuItem icon="arrowUp" shortcut="alt+up" disabled={!item.onMoveUp} onSelect={run(() => { item.onMoveUp?.(); setLiveMessage(`对话 ${item.label} 已上移`); })}>上移</MenuItem>
-                <MenuItem icon="arrowDown" shortcut="alt+down" disabled={!item.onMoveDown} onSelect={run(() => { item.onMoveDown?.(); setLiveMessage(`对话 ${item.label} 已下移`); })}>下移</MenuItem>
-              </>
-            ) : null}
-            {item.onArchive ? (
-              <>
-                <MenuSeparator />
-                <MenuItem icon="archive" danger onSelect={run(item.onArchive)}>归档</MenuItem>
-              </>
-            ) : null}
           </>
         );
       }
       case "bulk": {
         const { ids } = target;
         const allPinned = ids.every((id) => itemsById.get(id)?.pinned);
-        const allSettled = ids.every((id) => itemsById.get(id)?.settled);
         const done = (message: string) => { clearSelection(); setLiveMessage(message); };
         return (
           <>
@@ -900,9 +869,6 @@ export const SidebarNav = memo(function SidebarNav({
               <>
                 <MenuItem icon={allPinned ? "pinOff" : "pin"} onSelect={run(() => { bulkActions.pin(ids); done(allPinned ? "已取消置顶" : "已置顶"); })}>
                   {allPinned ? "取消置顶" : "全部置顶"}
-                </MenuItem>
-                <MenuItem icon={allSettled ? "undo" : "checkCheck"} onSelect={run(() => { bulkActions.settle(ids); done(allSettled ? "已移回列表" : "已归置"); })}>
-                  {allSettled ? "移回列表" : "全部归置"}
                 </MenuItem>
                 <MenuSub icon="clock" label="稍后提醒">
                   {renderSnoozeItems(ids, (until) => { bulkActions.snooze(ids, until); done("已设置稍后提醒"); })}
@@ -993,7 +959,7 @@ export const SidebarNav = memo(function SidebarNav({
   const visibleSections = activityView ? activitySections : sections;
   const pinnedSections = activityView ? [] : visibleSections.filter((section) => section.kind === "pinned");
   const folderSections = activityView ? [] : visibleSections.filter((section) => section.kind === "folder");
-  const isFooterSection = (section: NavSection) => section.kind === "snoozed" || section.kind === "settled";
+  const isFooterSection = (section: NavSection) => section.kind === "snoozed" || section.kind === "archived";
   const footerSections = activityView ? [] : visibleSections.filter(isFooterSection);
   const otherSections = activityView
     ? visibleSections
@@ -1040,9 +1006,9 @@ export const SidebarNav = memo(function SidebarNav({
 
   const renderRows = (section: NavSection, sectionKey: string, items: NavItem[], indent: boolean, suppressEnter = false) => {
     const isActivity = section.kind === "activity";
-    const reorderable = Boolean(section.onReorderItems) && !isActivity && !searching;
+    const reorderable = Boolean(section.onReorderItems) && !isActivity;
     return (
-      <AnimatePresence initial={false} presenceAffectsLayout={!searching}>
+      <AnimatePresence initial={false}>
         {items.map((item, index) => (
           <ThreadRow
             key={item.id}
@@ -1053,13 +1019,12 @@ export const SidebarNav = memo(function SidebarNav({
             variant={isActivity ? "activity" : "default"}
             indent={indent}
             clockLabel={rowClockLabel(item, nowMs)}
-            highlight={query}
             menuOpen={menu?.key === `item:${sectionKey}:${item.id}`}
             selected={selectedIds.has(item.id)}
             jumpHint={jumpHints?.get(item.id)}
             renaming={renamingId === item.id}
             dragging={draggedItem?.itemId === item.id && draggedItem.sectionKey === sectionKey}
-            dragOver={dragOverItem?.itemId === item.id && dragOverItem.sectionKey === sectionKey && draggedItem?.itemId !== item.id}
+            dragOver={dragOverItem?.itemId === item.id && dragOverItem.sectionKey === sectionKey && draggedItem?.sectionKey === sectionKey && draggedItem.itemId !== item.id}
             reduced={reduced}
             suppressEnter={suppressEnter}
             didDragRef={didDragRef}
@@ -1081,7 +1046,7 @@ export const SidebarNav = memo(function SidebarNav({
     const limit = section.kind === "folder" && typeof section.previewLimit === "number" && section.previewLimit > 0
       ? Math.floor(section.previewLimit)
       : null;
-    if (searching || limit === null || section.items.length <= limit) {
+    if (limit === null || section.items.length <= limit) {
       return { items: section.items, overflow: 0, expanded: false, limit };
     }
     const expanded = expandedPreviewIds.has(sectionKey);
@@ -1131,16 +1096,16 @@ export const SidebarNav = memo(function SidebarNav({
 
   const renderFolder = (section: NavSection) => {
     const sectionKey = sectionKeyOf(section);
-    const collapsed = !searching && collapsedIds.has(sectionKey);
+    const collapsed = collapsedIds.has(sectionKey);
     const bodyId = `sidebar-section-${sectionKey}`;
     const preview = previewItems(section, sectionKey);
     const prevSnapshot = sectionExpandSnapshotRef.current.get(sectionKey);
-    const justProjectsExpanded = prevProjectsCollapsedRef.current && !(!searching && projectsCollapsed);
+    const justProjectsExpanded = prevProjectsCollapsedRef.current && !projectsCollapsed;
     const justExpanded = Boolean(
       justProjectsExpanded
       || (prevSnapshot && ((prevSnapshot.collapsed && !collapsed) || (!prevSnapshot.previewExpanded && preview.expanded))),
     );
-    const suppressEnter = searching || justExpanded;
+    const suppressEnter = justExpanded;
     const menuKey = `folder:${sectionKey}`;
     const folderMenuKey = menu && (
       menu.key === menuKey
@@ -1150,7 +1115,7 @@ export const SidebarNav = memo(function SidebarNav({
     const projectOpenIcon = labels?.projectOpenIcon ?? "folderOpen";
     const newThreadInProjectLabel = labels?.newThreadInProject ?? "在此项目中新建对话";
     const deps: readonly unknown[] = [
-      section, collapsed, searching, query, folderMenuKey, reduced, desktop, selectedIds, jumpHints, renamingId,
+      section, collapsed, folderMenuKey, reduced, desktop, selectedIds, jumpHints, renamingId,
       draggedItem, dragOverItem, draggedSection === sectionKey, dragOverSection === sectionKey,
       preview.overflow, preview.expanded, preview.limit, suppressEnter,
       projectIcon, projectOpenIcon, newThreadInProjectLabel,
@@ -1160,11 +1125,21 @@ export const SidebarNav = memo(function SidebarNav({
     ];
     const cachedFolder = folderElementsRef.current.get(sectionKey);
     if (cachedFolder && sameElementDeps(cachedFolder.deps, deps)) return cachedFolder.element;
+    const dropping = Boolean(draggedItem && draggedItem.sectionKey !== sectionKey && dragOverItem?.sectionKey === sectionKey);
+    const dropBlocked = dropping && Boolean(draggedItem && itemsById.get(draggedItem.itemId)?.moveBlockedReason);
     const element = (
       <div
         key={sectionKey}
         data-sidebar-folder-group=""
-        className={cn("flex flex-col transition-opacity duration-150", draggedSection === sectionKey && "opacity-45")}
+        data-sidebar-section={section.onAcceptItem ? sectionKey : undefined}
+        data-sidebar-label={section.title}
+        data-drop-target={dropping ? (dropBlocked ? "blocked" : "accept") : undefined}
+        className={cn(
+          "flex flex-col rounded-xl transition-[opacity,background-color,box-shadow] duration-150",
+          draggedSection === sectionKey && "opacity-45",
+          dropping && !dropBlocked && "bg-cx-hover shadow-[inset_0_0_0_1px_var(--cx-focus)]",
+          dropping && dropBlocked && "cursor-not-allowed shadow-[inset_0_0_0_1px_var(--cx-warning)]",
+        )}
       >
         <FolderHeader
           section={section}
@@ -1175,7 +1150,7 @@ export const SidebarNav = memo(function SidebarNav({
           dragOver={dragOverSection === sectionKey && draggedSection !== sectionKey}
           controlsId={bodyId}
           didDragRef={didDragRef}
-          drag={section.onReorderSection && !searching ? folderDrag : undefined}
+          drag={section.onReorderSection ? folderDrag : undefined}
           icon={projectIcon}
           openIcon={projectOpenIcon}
           newThreadLabel={newThreadInProjectLabel}
@@ -1276,26 +1251,26 @@ export const SidebarNav = memo(function SidebarNav({
     const isActivity = section.kind === "activity";
     if (!section.items.length && !(isActivity && section.emptyLabel)) return null;
     const toggleKey = section.defaultCollapsed ? `${sectionKey}:open` : sectionKey;
-    const collapsed = !searching && (section.defaultCollapsed ? !collapsedIds.has(toggleKey) : collapsedIds.has(toggleKey));
+    const collapsed = section.defaultCollapsed ? !collapsedIds.has(toggleKey) : collapsedIds.has(toggleKey);
     const bodyId = `sidebar-section-${sectionKey}`;
     const menuKey = `pinned:${sectionKey}`;
     const pageLimit = section.pageSize ? pageLimits[sectionKey] ?? section.pageSize : null;
-    const shownItems = pageLimit !== null && !searching ? section.items.slice(0, pageLimit) : section.items;
+    const shownItems = pageLimit !== null ? section.items.slice(0, pageLimit) : section.items;
     const hiddenCount = section.items.length - shownItems.length;
-    const receded = section.kind === "settled" || section.kind === "snoozed";
+    const receded = section.kind === "archived" || section.kind === "snoozed";
     const prevSnapshot = sectionExpandSnapshotRef.current.get(sectionKey);
     const justExpanded = Boolean(
       prevSnapshot
       && ((prevSnapshot.collapsed && !collapsed)
         || (prevSnapshot.pageLimit !== null && pageLimit !== null && pageLimit > prevSnapshot.pageLimit)),
     );
-    const suppressEnter = searching || justExpanded;
+    const suppressEnter = justExpanded;
     return (
       <section key={sectionKey} className={cn("mt-3 flex flex-col first:mt-0", receded && "mt-0.5")} aria-label={section.title}>
         <SectionLabel
           title={(
             <span className="flex items-center gap-1.5">
-              {section.kind === "settled" ? <Icon name="checkCheck" size={12} /> : section.kind === "snoozed" ? <Icon name="clock" size={12} /> : null}
+              {section.kind === "archived" ? <Icon name="archive" size={12} /> : section.kind === "snoozed" ? <Icon name="clock" size={12} /> : null}
               {section.title}
             </span>
           )}
@@ -1311,7 +1286,7 @@ export const SidebarNav = memo(function SidebarNav({
               onClick={(event) => openMenuFromButton(menuKey, { kind: "pinned", section }, event.currentTarget, event.currentTarget)}
               className="cx-press grid size-6 place-items-center rounded-lg text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"
             >
-              <Icon name="more" size={14} />
+              <Icon name="more" size={16} />
             </button>
           ) : undefined}
         />
@@ -1338,10 +1313,11 @@ export const SidebarNav = memo(function SidebarNav({
     );
   };
 
-  const visibleFolders = searching ? folderSections.filter((section) => section.items.length) : folderSections;
-  const showProjects = !activityView && groupMode === "project" && (visibleFolders.length > 0 || (!searching && Boolean(onCreateFolder)));
+  const visibleFolders = folderSections.filter((section) => !section.empty);
+  const emptyFolders = folderSections.filter((section) => section.empty);
+  const showProjects = !activityView && groupMode === "project" && (folderSections.length > 0 || Boolean(onCreateFolder));
   const totalItems = visibleSections.reduce((total, section) => total + section.items.length, 0);
-  const showSkeleton = loading && totalItems === 0 && !activityView && !searching;
+  const showSkeleton = loading && totalItems === 0 && !activityView;
   const showEmpty = !loading && totalItems === 0 && !activityView;
 
   useEffect(() => {
@@ -1349,14 +1325,14 @@ export const SidebarNav = memo(function SidebarNav({
     for (const section of visibleSections) {
       const sectionKey = sectionKeyOf(section);
       const toggleKey = section.kind !== "folder" && section.defaultCollapsed ? `${sectionKey}:open` : sectionKey;
-      const collapsed = !searching && (section.kind !== "folder" && section.defaultCollapsed ? !collapsedIds.has(toggleKey) : collapsedIds.has(toggleKey));
-      const previewExpanded = !searching && expandedPreviewIds.has(sectionKey);
+      const collapsed = section.kind !== "folder" && section.defaultCollapsed ? !collapsedIds.has(toggleKey) : collapsedIds.has(toggleKey);
+      const previewExpanded = expandedPreviewIds.has(sectionKey);
       const pageLimit = section.pageSize ? pageLimits[sectionKey] ?? section.pageSize : null;
       next.set(sectionKey, { collapsed, previewExpanded, pageLimit });
     }
     sectionExpandSnapshotRef.current = next;
-    prevProjectsCollapsedRef.current = !searching && projectsCollapsed;
-  }, [visibleSections, collapsedIds, expandedPreviewIds, pageLimits, projectsCollapsed, searching]);
+    prevProjectsCollapsedRef.current = projectsCollapsed;
+  }, [visibleSections, collapsedIds, expandedPreviewIds, pageLimits, projectsCollapsed]);
 
   const renderedMenu = menu ?? lastMenuRef.current;
 
@@ -1364,62 +1340,62 @@ export const SidebarNav = memo(function SidebarNav({
     <nav className={cn("cx-sidebar-nav flex h-full min-h-0 flex-col", className)} aria-label={labels?.title ?? "对话列表"}>
       <p className="sr-only" aria-live="polite" aria-atomic="true">{liveMessage}</p>
 
-      <div className="flex flex-none flex-col gap-2.5 px-3 pb-3 pt-3">
-        <div className="flex flex-col gap-0.5">
-          <button type="button" onClick={onNewChat} data-cx-new-chat="" className="cx-sb-new group/new">
-            <Icon name="edit" size={16} />
-            <span className="flex-1 text-left">{labels?.newThread ?? "新对话"}</span>
-            <Shortcut keys="mod+shift+n" tone="subtle" className="cx-sb-new-kbd" />
-          </button>
-          {onToggleActivityView ? (
+      <div className="flex flex-none flex-col gap-2 px-3 pb-3 pt-3">
+        <button type="button" onClick={onNewChat} data-cx-new-chat="" data-testid="sidebar-new-chat" className="cx-sb-new group/new">
+          <Icon name="edit" size={16} />
+          <span className="flex-1 text-left">{labels?.newThread ?? "新对话"}</span>
+          <span aria-hidden="true" className="text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.newChat).join("")}</span>
+        </button>
+        <div className="flex items-center gap-1">
+          {onOpenSearch ? (
             <button
+              ref={searchRef}
               type="button"
-              className="cx-sb-new"
-              aria-label={activityBadge > 0 ? `查看活动，${activityBadge} 个对话已结束` : "查看活动"}
+              data-testid="sidebar-search-entry"
+              aria-label={labels?.search ?? "搜索对话"}
+              onClick={onOpenSearch}
+              className="cx-sb-search-entry"
+            >
+              <Icon name="search" size={16} className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate text-left">{labels?.search ?? "搜索对话"}</span>
+              <span aria-hidden="true" className="text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.search).join("")}</span>
+            </button>
+          ) : <span className="min-w-0 flex-1" />}
+          {onToggleActivityView ? (
+            <IconButton
+              icon="bell"
+              label="活动"
+              shortcut="alt+mod+u"
+              size="md"
+              data-testid="sidebar-activity-toggle"
+              aria-label={activityBadge > 0 ? `活动，${activityBadge} 个对话已结束` : "活动"}
               aria-pressed={activityView}
               aria-controls={listId}
+              active={activityView}
+              badge={activityBadge > 0 ? (activityBadge > 99 ? "99+" : activityBadge) : undefined}
               onClick={onToggleActivityView}
-            >
-              <Icon name="bell" size={16} />
-              <span className="flex-1 text-left">活动</span>
-              <Shortcut keys="alt+mod+u" tone="subtle" className="cx-sb-new-kbd" />
-              {activityBadge > 0 ? (
-                <span className="cx-sb-count" aria-hidden="true">{activityBadge > 99 ? "99+" : activityBadge}</span>
-              ) : null}
-            </button>
-          ) : null}
-        </div>
-        {onSearchChange ? (
-          <div className="flex items-center gap-1">
-            <SearchInput
-              ref={searchRef}
-              value={searchQuery}
-              onValueChange={onSearchChange}
-              onKeyDown={onSearchKeyDown}
-              placeholder={labels?.search ?? "搜索对话"}
-              aria-label={labels?.search ?? "搜索对话"}
-              aria-describedby={searchHintId}
-              className="cx-sb-search cx-field-quiet min-w-0 flex-1"
+              className="cx-sb-tool"
             />
-            <span id={searchHintId} className="sr-only">回车打开第一个结果，方向键下移到列表</span>
+          ) : null}
+          <Menu
+            placement="bottom-end"
+            ariaLabel="筛选与整理"
+            className="w-[260px]"
+            trigger={(
+              <IconButton
+                icon="sliders"
+                label={projectFilter?.value ? "筛选与整理（已筛选）" : "筛选与整理"}
+                size="md"
+                data-testid="sidebar-organize-menu"
+                active={Boolean(projectFilter?.value)}
+                className="cx-sb-tool"
+              />
+            )}
+          >
             {projectFilter && projectFilter.options.length ? (
-              <Menu
-                placement="bottom-end"
-                ariaLabel="按项目筛选"
-                className="w-[260px]"
-                trigger={(
-                  <IconButton
-                    icon="filter"
-                    label={projectFilter.value ? "按项目筛选（已启用）" : "按项目筛选"}
-                    size="md"
-                    active={Boolean(projectFilter.value)}
-                    className="cx-sb-tool"
-                  />
-                )}
-              >
+              <>
                 <MenuLabel>按项目筛选</MenuLabel>
                 <MenuItem icon="messages" checked={!projectFilter.value} onSelect={() => projectFilter.onChange(null)}>全部项目</MenuItem>
-                <MenuSeparator />
                 {projectFilter.options.map((option) => (
                   <MenuItem
                     key={option.id}
@@ -1432,49 +1408,44 @@ export const SidebarNav = memo(function SidebarNav({
                     {option.name}
                   </MenuItem>
                 ))}
-              </Menu>
+                <MenuSeparator />
+              </>
             ) : null}
-            <Menu
-              placement="bottom-end"
-              ariaLabel="整理侧边栏"
-              trigger={<IconButton icon="sliders" label="整理侧边栏" size="md" className="cx-sb-tool" />}
-            >
-              <MenuLabel>分组方式</MenuLabel>
-              <MenuItem icon={labels?.projectIcon ?? "folder"} checked={groupMode === "project"} onSelect={() => onGroupChange?.("project")}>{labels?.groupByProject ?? "按项目"}</MenuItem>
-              <MenuItem icon="rows" checked={groupMode === "list"} onSelect={() => onGroupChange?.("list")}>单一列表</MenuItem>
-              <MenuSeparator />
-              <MenuLabel>排序方式</MenuLabel>
-              {(["updated", "priority", "manual"] as const).map((mode) => (
-                <MenuItem key={mode} checked={sortMode === mode} description={SORT_DESCRIPTION[mode]} onSelect={() => onSortChange?.(mode)}>
-                  {SORT_LABEL[mode]}
+            <MenuLabel>分组方式</MenuLabel>
+            <MenuItem icon={labels?.projectIcon ?? "folder"} checked={groupMode === "project"} onSelect={() => onGroupChange?.("project")}>{labels?.groupByProject ?? "按项目"}</MenuItem>
+            <MenuItem icon="rows" checked={groupMode === "list"} onSelect={() => onGroupChange?.("list")}>单一列表</MenuItem>
+            <MenuSeparator />
+            <MenuLabel>排序方式</MenuLabel>
+            {(["updated", "priority", "manual"] as const).map((mode) => (
+              <MenuItem key={mode} checked={sortMode === mode} description={SORT_DESCRIPTION[mode]} onSelect={() => onSortChange?.(mode)}>
+                {SORT_LABEL[mode]}
+              </MenuItem>
+            ))}
+            {onCreateFolder ? (
+              <>
+                <MenuSeparator />
+                <MenuItem icon={labels?.createProjectIcon ?? "folderPlus"} onSelect={onCreateFolder}>{labels?.createProject ?? "新建项目文件夹"}</MenuItem>
+              </>
+            ) : null}
+            {onDeleteEmptyFolders ? (
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  icon="trash"
+                  danger
+                  disabled={!emptyFolderCount}
+                  onSelect={onDeleteEmptyFolders}
+                  description={emptyFolderCount ? `共 ${emptyFolderCount} 个没有未归档对话的项目` : "没有可删除的空项目"}
+                >
+                  {labels?.deleteEmptyProjects ?? "删除空项目文件夹"}
                 </MenuItem>
-              ))}
-              {onCreateFolder ? (
-                <>
-                  <MenuSeparator />
-                  <MenuItem icon={labels?.createProjectIcon ?? "folderPlus"} onSelect={onCreateFolder}>{labels?.createProject ?? "新建项目文件夹"}</MenuItem>
-                </>
-              ) : null}
-              {onDeleteEmptyFolders ? (
-                <>
-                  <MenuSeparator />
-                  <MenuItem
-                    icon="trash"
-                    danger
-                    disabled={!emptyFolderCount}
-                    onSelect={onDeleteEmptyFolders}
-                    description={emptyFolderCount ? `共 ${emptyFolderCount} 个没有未归档对话的项目` : "没有可删除的空项目"}
-                  >
-                    {labels?.deleteEmptyProjects ?? "删除空项目文件夹"}
-                  </MenuItem>
-                </>
-              ) : null}
-            </Menu>
-          </div>
-        ) : null}
+              </>
+            ) : null}
+          </Menu>
+        </div>
         {projectFilter?.value && !activityView ? (
           <div className="flex h-8 items-center gap-1.5 rounded-xl bg-cx-hover pl-2.5 pr-1 text-cx-xs text-cx-fg-2">
-            <Icon name="filter" size={13} className="shrink-0 text-cx-fg-3" />
+            <Icon name="filter" size={14} className="shrink-0 text-cx-fg-3" />
             <span className="min-w-0 flex-1 truncate">
               仅显示「{projectFilter.options.find((option) => option.id === projectFilter.value)?.name || "项目"}」
             </span>
@@ -1503,25 +1474,6 @@ export const SidebarNav = memo(function SidebarNav({
           if (hoverCard) setHoverCard(null);
         }}
       >
-        {searching && !activityView && (bodyHits.length > 0 || bodyHitsLoading || queryLooksSearchable(query)) ? (
-          <SearchHits
-            hits={bodyHits}
-            loading={bodyHitsLoading}
-            loadingMore={bodyHitsLoadingMore}
-            error={bodyHitsError}
-            hasMore={bodyHitsHasMore}
-            onLoadMore={onLoadMoreBodyHits}
-            onRetry={onRetryBodyHits}
-            activeId={activeId}
-            includeSuperseded={includeSuperseded}
-            onIncludeSupersededChange={onIncludeSupersededChange}
-            onSelect={(hit) => {
-              onSelectBodyHit?.({ threadId: hit.threadId, messageId: hit.messageId });
-              onSearchChange?.("");
-            }}
-          />
-        ) : null}
-
         {activityView && !activitySections.some((section) => section.id === "activity-priority") ? (
           <div className="flex h-8 items-center justify-between pl-2.5">
             <span className="text-cx-sm font-medium text-cx-fg-2">活动</span>
@@ -1537,7 +1489,7 @@ export const SidebarNav = memo(function SidebarNav({
           <section className="mt-3 flex flex-col first:mt-0" aria-label={labels?.projectsTitle ?? "项目"}>
             <SectionLabel
               title={labels?.projectsTitle ?? "项目"}
-              collapsed={!searching && projectsCollapsed}
+              collapsed={projectsCollapsed}
               controlsId={projectsId}
               onToggle={() => setProjectsCollapsed((value) => !value)}
               actions={onCreateFolder ? (
@@ -1552,17 +1504,34 @@ export const SidebarNav = memo(function SidebarNav({
                 </button>
               ) : undefined}
             />
-            <Collapse open={searching || !projectsCollapsed} stableGeometry={desktop}>
+            <Collapse open={!projectsCollapsed} stableGeometry={desktop}>
               <div id={projectsId} className="flex flex-col gap-0.5">
                 {visibleFolders.map(renderFolder)}
-                {!visibleFolders.length && onCreateFolder ? (
+                {emptyFolders.length ? (
+                  <>
+                    <button
+                      type="button"
+                      data-cx-nav-row=""
+                      data-testid="sidebar-empty-projects"
+                      aria-expanded={emptyProjectsOpen}
+                      onClick={() => setEmptyProjectsOpen((value) => !value)}
+                      className="cx-press flex h-8 items-center gap-2 rounded-xl pl-2.5 pr-2 text-left text-cx-sm text-cx-fg-4 outline-none hover:bg-cx-hover hover:text-cx-fg-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--cx-focus)]"
+                    >
+                      <Icon name="folder" size={16} className="shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">另外 {emptyFolders.length} 个空项目</span>
+                      <Icon name="chevronRight" size={12} className={cn("shrink-0 transition-transform duration-200 ease-cx-out", emptyProjectsOpen && "rotate-90")} />
+                    </button>
+                    {emptyProjectsOpen ? emptyFolders.map(renderFolder) : null}
+                  </>
+                ) : null}
+                {!folderSections.length && onCreateFolder ? (
                   <button
                     type="button"
                     data-cx-nav-row=""
                     onClick={onCreateFolder}
                     className="cx-press flex h-8 items-center gap-2 rounded-xl pl-2.5 text-left text-cx-sm text-cx-fg-4 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--cx-focus)]"
                   >
-                    <Icon name={labels?.createProjectIcon ?? "folderPlus"} size={15} />
+                    <Icon name={labels?.createProjectIcon ?? "folderPlus"} size={16} />
                     {labels?.createProject ?? "新建项目文件夹"}
                   </button>
                 ) : null}
@@ -1574,15 +1543,11 @@ export const SidebarNav = memo(function SidebarNav({
         {otherSections.map(renderPlainSection)}
 
         {showEmpty ? (
-          searching ? (
-            <EmptyState compact icon="search" title={`没有匹配的${labels?.thread ?? "对话"}`} description={`找不到标题包含「${query}」的${labels?.thread ?? "对话"}`} />
-          ) : (
-            <EmptyState
-              compact
-              title={`还没有${labels?.thread ?? "对话"}`}
-              description={`开始一段新${labels?.thread ?? "对话"}，它会出现在这里。`}
-            />
-          )
+          <EmptyState
+            compact
+            title={`还没有${labels?.thread ?? "对话"}`}
+            description={`开始一段新${labels?.thread ?? "对话"}，它会出现在这里。`}
+          />
         ) : null}
       </ScrollArea>
 
@@ -1615,12 +1580,6 @@ export const SidebarNav = memo(function SidebarNav({
                   label="置顶所选对话"
                   size="sm"
                   onClick={() => { bulkActions.pin([...selectedIds]); clearSelection(); }}
-                />
-                <IconButton
-                  icon="checkCheck"
-                  label="归置所选对话"
-                  size="sm"
-                  onClick={() => { bulkActions.settle([...selectedIds]); clearSelection(); }}
                 />
                 <Menu
                   placement="top-end"

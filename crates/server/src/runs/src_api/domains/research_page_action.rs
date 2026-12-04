@@ -120,7 +120,11 @@ fn commit_action(
 
 fn commit_action_inner(s:&AppState,record:&Value,documents:Vec<(String,Value)>,command_id:Option<&str>)->Api<Value>{
     if let Some(command)=command_id&&let Some(marker)=s.store.get(RESEARCH_OBSERVATION_APPLIED,command).map_err(db)?{return Ok(marker["output"].clone());}
-    for old in s.store.list(RECORDS).map_err(db)?{let old=&old["values"];if old["task_id"]==record["task_id"]&&old["kind"]=="page_action"&&old["payload"]==record["payload"]{return Err(Error::conflict("Page action content already exists in this Task"));}}
+    for old in records(s, record["task_id"].as_str().unwrap_or(""), "page_action")? {
+        if old["payload"] == record["payload"] {
+            return Err(Error::conflict("Page action content already exists in this Task"));
+        }
+    }
     let natural_key=json!([record["task_id"],"page_action",record["natural_key"]]).to_string();
     let identity=json!({"record_id":record["record_id"]});
     let marker = command_id.map(|command_id| json!({"command_id":command_id,"output":record}));

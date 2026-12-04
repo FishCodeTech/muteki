@@ -1,13 +1,33 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
-    path::Path,
+    borrow::Cow,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+const CHAT_EVENT_ZSTD_MIN_BYTES: usize = 512;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MAX_CHAT_EVENT_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const ZSTD_CONTEXT_RESET_BYTES: usize = 2 * 1024 * 1024;
+const COMPACT_PAGE_SIZE: i64 = 256;
+const HISTORICAL_COMPRESS_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
 #[derive(Clone)]
 pub struct Store {
+    store_id: u64,
+    db_path: Option<Arc<PathBuf>>,
     connection: Arc<Mutex<Connection>>,
     snapshot_connection: Option<Arc<Mutex<Connection>>>,
     document_gate: Arc<parking_lot::ReentrantMutex<()>>,
@@ -119,8 +139,10 @@ impl Store {
                 [floor],
             )?;
         }
-        let mut committed = Vec::new();
-        for event in value["_pending_events"].as_array().into_iter().flatten() {
+        let pending_events = value["_pending_events"].as_array();
+        let mut committed = Vec::with_capacity(pending_events.map_or(0, Vec::len));
+        let mut touched_turns = HashSet::new();
+        for event in pending_events.into_iter().flatten() {
             tx.execute("UPDATE chat_event_clock SET head=head+1 WHERE id=1", [])?;
             let seq: u64 =
                 tx.query_row("SELECT head FROM chat_event_clock WHERE id=1", [], |r| {
@@ -128,20 +150,28 @@ impl Store {
                 })?;
             let mut event = event.clone();
             event["seq"] = json!(seq);
+            let turn_id = event["payload"]["turn_id"].as_str().unwrap_or("");
+            if !turn_id.is_empty() {
+                touched_turns.insert(turn_id.to_owned());
+            }
+            let encoded = encode_chat_event_payload(&event.to_string());
             tx.execute("INSERT INTO chat_events(seq,thread_id,turn_id,stream_seq,event_id,event_type,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![seq,id,event["payload"]["turn_id"].as_str().unwrap_or(""),event["stream_seq"].as_u64(),event["event_id"].as_str(),event["event_type"].as_str(),event.to_string()])?;
+                params![seq,id,turn_id,event["stream_seq"].as_u64(),event["event_id"].as_str(),event["event_type"].as_str(),encoded])?;
             committed.push(event);
         }
-        let mut document = value.clone();
-        document
-            .as_object_mut()
-            .ok_or(rusqlite::Error::InvalidQuery)?
-            .remove("_pending_events");
+        for turn_id in touched_turns {
+            tx.execute(
+                "DELETE FROM chat_compacted_turns WHERE thread_id=?1 AND turn_id=?2",
+                params![id, turn_id],
+            )?;
+        }
+        let map = value.as_object().ok_or(rusqlite::Error::InvalidQuery)?;
         let watermark = tx.query_row("SELECT head FROM chat_event_clock WHERE id=1", [], |r| {
             r.get::<_, u64>(0)
         })?;
-        document["event_watermark"] = json!(watermark);
-        put_locked(&tx, "conversation_threads", id, &document)?;
+        let serialized = serde_json::to_string(&ChatThreadDocumentView { map, watermark })
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        put_raw_locked(&tx, "conversation_threads", id, &serialized)?;
         for (collection, record_id, record) in records {
             put_locked(&tx, collection, record_id, record)?;
         }
@@ -183,22 +213,34 @@ impl Store {
         }
         let mut events=vec![Vec::new();documents.len()];
         for (index,(id,value,_)) in documents.iter().enumerate() {
+            let mut touched_turns = HashSet::new();
             for event in value["_pending_events"].as_array().into_iter().flatten() {
                 tx.execute("UPDATE chat_event_clock SET head=head+1 WHERE id=1", [])?;
                 let seq: u64 = tx.query_row("SELECT head FROM chat_event_clock WHERE id=1", [], |row| row.get(0))?;
                 let mut event = event.clone();
                 event["seq"] = json!(seq);
+                let turn_id = event["payload"]["turn_id"].as_str().unwrap_or("");
+                if !turn_id.is_empty() {
+                    touched_turns.insert(turn_id.to_owned());
+                }
+                let encoded = encode_chat_event_payload(&event.to_string());
                 tx.execute("INSERT INTO chat_events(seq,thread_id,turn_id,stream_seq,event_id,event_type,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![seq,id,event["payload"]["turn_id"].as_str().unwrap_or(""),event["stream_seq"].as_u64(),event["event_id"].as_str(),event["event_type"].as_str(),event.to_string()])?;
+                    params![seq,id,turn_id,event["stream_seq"].as_u64(),event["event_id"].as_str(),event["event_type"].as_str(),encoded])?;
                 events[index].push(event);
+            }
+            for turn_id in touched_turns {
+                tx.execute(
+                    "DELETE FROM chat_compacted_turns WHERE thread_id=?1 AND turn_id=?2",
+                    params![id, turn_id],
+                )?;
             }
         }
         let watermark: u64 = tx.query_row("SELECT head FROM chat_event_clock WHERE id=1", [], |row| row.get(0))?;
         for (id,value,_) in documents {
-            let mut document = (*value).clone();
-            document.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?.remove("_pending_events");
-            document["event_watermark"] = json!(watermark);
-            put_locked(&tx, "conversation_threads", id, &document)?;
+            let map = (*value).as_object().ok_or(rusqlite::Error::InvalidQuery)?;
+            let serialized = serde_json::to_string(&ChatThreadDocumentView { map, watermark })
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            put_raw_locked(&tx, "conversation_threads", id, &serialized)?;
         }
         for(collection,id,value)in records{put_locked(&tx,collection,id,value)?;}
         tx.commit()?;Ok(Some((events,watermark)))
@@ -224,9 +266,80 @@ impl Store {
         };
         let mut stmt = conn.prepare(sql)?;
         stmt.query_map(params![tid, turn, after, through, limit], |r| {
-            decode(r.get(0)?)
+            decode_chat_event_value(r.get_ref(0)?)
         })?
         .collect()
+    }
+
+    pub(crate) fn chat_event_by_seq(&self, seq: u64) -> rusqlite::Result<Option<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row("SELECT payload FROM chat_events WHERE seq=?1", [seq], |r| {
+            decode_chat_event_value(r.get_ref(0)?)
+        })
+        .optional()
+    }
+
+    pub(crate) fn chat_events_has_native_turn_ids(&self, tid: &str) -> rusqlite::Result<HashSet<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT turn_id
+             FROM chat_events
+             WHERE thread_id=?1 AND event_type='core.agent.event' AND turn_id<>''",
+        )?;
+        let rows = stmt.query_map([tid], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            let turn_id = row?;
+            if !turn_id.is_empty() {
+                set.insert(turn_id);
+            }
+        }
+        Ok(set)
+    }
+
+    pub(crate) fn chat_events_filtered(
+        &self,
+        tid: &str,
+        after: u64,
+        through: u64,
+        limit: usize,
+        event_types: &[&str],
+    ) -> rusqlite::Result<Vec<Value>> {
+        if event_types.is_empty() {
+            return self.chat_events(tid, None, after, through, limit);
+        }
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let placeholders = std::iter::repeat_n("?", event_types.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT payload FROM chat_events
+             WHERE thread_id=? AND seq>? AND seq<=? AND event_type IN ({placeholders})
+             ORDER BY seq LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(event_types.len() + 4);
+        args.push(tid.to_owned().into());
+        args.push((after.min(i64::MAX as u64) as i64).into());
+        args.push((through.min(i64::MAX as u64) as i64).into());
+        for kind in event_types {
+            args.push((*kind).to_owned().into());
+        }
+        args.push((limit.min(i64::MAX as usize) as i64).into());
+        stmt.query_map(rusqlite::params_from_iter(args), |r| decode_chat_event_value(r.get_ref(0)?))?
+            .collect()
     }
 
     pub(crate) fn chat_tail_cursor(
@@ -260,14 +373,22 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT payload FROM chat_events WHERE thread_id=?1
                  AND event_type IN ('core.tool.completed','core.agent.event')
-                 AND (instr(payload,?2)>0 OR instr(payload,?3)>0)
-                 ORDER BY seq DESC LIMIT ?4",
+                 ORDER BY seq DESC",
             )?;
-            statement
-                .query_map(params![thread_id, needle, alternate, limit], |row| {
-                    decode(row.get(0)?)
-                })?
-                .collect()
+            let mut rows = statement.query([thread_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                if out.len() >= limit {
+                    break;
+                }
+                let raw = decode_chat_event_raw(row.get_ref(0)?)?;
+                if (!needle.is_empty() && raw.contains(needle))
+                    || (!alternate.is_empty() && raw.contains(alternate))
+                {
+                    out.push(decode(raw)?);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -283,7 +404,7 @@ impl Store {
                 "SELECT payload FROM chat_events WHERE thread_id=?1 AND turn_id=?2 AND stream_seq<=?3 ORDER BY stream_seq DESC LIMIT ?4",
             )?;
             statement.query_map(params![thread_id, turn_id, through, limit], |row| {
-                decode(row.get(0)?)
+                decode_chat_event_value(row.get_ref(0)?)
             })?.collect()
         })
     }
@@ -482,11 +603,22 @@ impl Store {
             }
         }
         let mut connection = Connection::open(path.as_ref())?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS documents (collection TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(collection,id)); CREATE INDEX IF NOT EXISTS documents_usage_history_run ON documents(json_extract(value,'$.run_id')) WHERE collection='usage_history'; CREATE INDEX IF NOT EXISTS documents_src_live_task_kind ON documents(json_extract(value,'$.values.task_id'),json_extract(value,'$.values.kind')) WHERE collection='src_live_records'; CREATE INDEX IF NOT EXISTS documents_competition_events_scope ON documents(json_extract(value,'$.competition_id')) WHERE collection='competition_events_live'; CREATE INDEX IF NOT EXISTS documents_competition_events_seq ON documents(json_extract(value,'$.global_seq')) WHERE collection='competition_events_live'; CREATE TABLE IF NOT EXISTS chat_event_clock (id INTEGER PRIMARY KEY CHECK(id=1), head INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS chat_events (seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, stream_seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, event_type TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(thread_id,stream_seq)); CREATE INDEX IF NOT EXISTS chat_events_turn ON chat_events(thread_id,turn_id,stream_seq); CREATE INDEX IF NOT EXISTS chat_events_stream ON chat_events(thread_id,seq);")?;
+        connection.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let page_count: i64 = connection.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        if page_count == 0 {
+            connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        }
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA cache_size=-16384; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS documents (collection TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(collection,id)); CREATE INDEX IF NOT EXISTS documents_collection_rowid ON documents(collection); CREATE INDEX IF NOT EXISTS documents_usage_history_run ON documents(json_extract(value,'$.run_id')) WHERE collection='usage_history'; CREATE INDEX IF NOT EXISTS documents_src_live_task_kind ON documents(json_extract(value,'$.values.task_id'),json_extract(value,'$.values.kind')) WHERE collection='src_live_records'; CREATE INDEX IF NOT EXISTS documents_src_task_events_agg ON documents(json_extract(value,'$.aggregate_id'),json_extract(value,'$.stream_seq')) WHERE collection='src_task_events'; CREATE INDEX IF NOT EXISTS documents_platform_domain_events_agg ON documents(json_extract(value,'$.aggregate_type'),json_extract(value,'$.aggregate_id'),json_extract(value,'$.stream_seq')) WHERE collection='platform_domain_events'; CREATE INDEX IF NOT EXISTS documents_src_outbox_status ON documents(json_extract(value,'$.status')) WHERE collection='src_domain_outbox'; CREATE INDEX IF NOT EXISTS documents_competition_events_scope ON documents(json_extract(value,'$.competition_id')) WHERE collection='competition_events_live'; CREATE INDEX IF NOT EXISTS documents_competition_events_seq ON documents(json_extract(value,'$.global_seq')) WHERE collection='competition_events_live'; CREATE TABLE IF NOT EXISTS chat_event_clock (id INTEGER PRIMARY KEY CHECK(id=1), head INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS chat_events (seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, stream_seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, event_type TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(thread_id,stream_seq)); CREATE INDEX IF NOT EXISTS chat_events_turn ON chat_events(thread_id,turn_id,stream_seq); CREATE INDEX IF NOT EXISTS chat_events_stream ON chat_events(thread_id,seq); CREATE INDEX IF NOT EXISTS chat_events_thread_type_seq ON chat_events(thread_id,event_type,seq); CREATE TABLE IF NOT EXISTS chat_event_compaction (thread_id TEXT PRIMARY KEY, removed_count INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS chat_compacted_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY(thread_id, turn_id));")?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS documents_conversation_queue
              ON documents(json_array_length(value,'$.queue'), id)
-             WHERE collection='conversation_threads' AND json_array_length(value,'$.queue')>0;",
+             WHERE collection='conversation_threads' AND json_array_length(value,'$.queue')>0;
+             CREATE INDEX IF NOT EXISTS documents_src_effect_receipts_cmd
+             ON documents(json_extract(value,'$.command_id'))
+             WHERE collection='src_domain_effect_receipts';
+             CREATE INDEX IF NOT EXISTS documents_src_effect_receipts_state
+             ON documents(json_extract(value,'$.state'), json_extract(value,'$.created_at'))
+             WHERE collection='src_domain_effect_receipts';",
         )?;
         connection.execute_batch(
             "BEGIN IMMEDIATE;
@@ -516,7 +648,40 @@ impl Store {
         )?;
         let summary = |doc: &str| {
             format!(
-                "json_object('thread',json_extract({doc},'$.thread'),'event_seq',json_extract({doc},'$.event_seq'),\
+                "json_object('thread',\
+                  json_replace(\
+                    json_remove(json_extract({doc},'$.thread'),'$.state.subagent_report.last_report'),\
+                    '$.state.agents.agents',json(CASE WHEN json_type({doc},'$.thread.state.agents.agents')='array' \
+                      THEN (SELECT json_group_array(json_object(\
+                        'agent_id',json_extract(a.value,'$.agent_id'),\
+                        'thread_id',json_extract(a.value,'$.thread_id'),\
+                        'parent_id',json_extract(a.value,'$.parent_id'),\
+                        'title',json_extract(a.value,'$.title'),\
+                        'role',json_extract(a.value,'$.role'),\
+                        'model',json_extract(a.value,'$.model'),\
+                        'status',json_extract(a.value,'$.status'),\
+                        'origin',json_extract(a.value,'$.origin'),\
+                        'updated_at',json_extract(a.value,'$.updated_at')\
+                      )) FROM json_each({doc},'$.thread.state.agents.agents') a) \
+                      ELSE NULL END),\
+                    '$.state.subagents',json(CASE WHEN json_type({doc},'$.thread.state.subagents')='array' \
+                      THEN (SELECT json_group_array(json_object(\
+                        'agent_id',json_extract(sa.value,'$.agent_id'),\
+                        'thread_id',json_extract(sa.value,'$.thread_id'),\
+                        'title',json_extract(sa.value,'$.title'),\
+                        'status',json_extract(sa.value,'$.status'),\
+                        'origin',json_extract(sa.value,'$.origin')\
+                      )) FROM json_each({doc},'$.thread.state.subagents') sa) \
+                      ELSE NULL END),\
+                    '$.state.subagent_report.pending_delivery',json(CASE WHEN json_type({doc},'$.thread.state.subagent_report.pending_delivery')='object' \
+                      THEN json_object('id',json_extract({doc},'$.thread.state.subagent_report.pending_delivery.id')) \
+                      ELSE NULL END),\
+                    '$.state.subagent_report.pending_reports',json(CASE WHEN json_type({doc},'$.thread.state.subagent_report.pending_reports')='array' \
+                      THEN (SELECT json_group_array(json_object('id',json_extract(pr.value,'$.id'))) \
+                        FROM json_each({doc},'$.thread.state.subagent_report.pending_reports') pr) \
+                      ELSE NULL END)\
+                  ),\
+                 'event_seq',json_extract({doc},'$.event_seq'),\
                  'preview',substr(json_extract({doc},'$.messages[#-1].text'),1,240),\
                  'runtime',json_object('adapter_id',json_extract({doc},'$.runtime.adapter_id'),\
                  'instance_id',json_extract({doc},'$.runtime.instance_id'),'model',json_extract({doc},'$.runtime.model')))"
@@ -545,6 +710,22 @@ impl Store {
             new = summary("NEW.value"),
             current = summary("value"),
         ))?;
+        if connection.query_row(
+            "SELECT 1 FROM documents WHERE collection='system' AND id='conversation_summary_slim_v1'",
+            [],
+            |_| Ok(()),
+        ).optional()?.is_none() {
+            connection.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM conversation_summary_cache;
+                 INSERT INTO conversation_summary_cache(thread_id,summary)
+                   SELECT id,{current} FROM documents WHERE collection='conversation_threads';
+                 INSERT OR REPLACE INTO documents(collection,id,value)
+                   VALUES('system','conversation_summary_slim_v1','true');
+                 COMMIT;",
+                current = summary("value"),
+            ))?;
+        }
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversation_share_lookup (
                share_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, token_hash TEXT NOT NULL);
@@ -594,20 +775,62 @@ impl Store {
             )?;
             tx.commit()?;
         }
-        let snapshot_connection = if path.as_ref() == Path::new(":memory:") {
+        let db_path = if path.as_ref() == Path::new(":memory:") {
             None
         } else {
-            Some(Arc::new(Mutex::new(Connection::open_with_flags(
+            Some(Arc::new(path.as_ref().to_path_buf()))
+        };
+        let snapshot_connection = if db_path.is_none() {
+            None
+        } else {
+            let snap = Connection::open_with_flags(
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?)))
+            )?;
+            snap.busy_timeout(std::time::Duration::from_millis(5000))?;
+            Some(Arc::new(Mutex::new(snap)))
         };
         Ok(Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            db_path,
             connection: Arc::new(Mutex::new(connection)),
             snapshot_connection,
             document_gate:Arc::new(parking_lot::ReentrantMutex::new(())),
             post_commit:Arc::new(Mutex::new(Vec::new())),
         })
+    }
+    pub(crate) fn pricing_fingerprint(
+        &self,
+        live_col: &str,
+        live_key: &str,
+        imp_col: &str,
+        imp_key: &str,
+    ) -> rusqlite::Result<(
+        u64,
+        Option<(i64, i64, Option<String>, Option<String>)>,
+        Option<(i64, i64)>,
+    )> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let live = conn
+            .query_row(
+                "SELECT rowid, length(value), CAST(json_extract(value,'$.last_attempt_at') AS TEXT), CAST(json_extract(value,'$.last_error') AS TEXT)
+                 FROM documents WHERE collection=?1 AND id=?2",
+                params![live_col, live_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let imported = conn
+            .query_row(
+                "SELECT rowid, length(value) FROM documents WHERE collection=?1 AND id=?2",
+                params![imp_col, imp_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok((self.store_id, live, imported))
     }
     pub(crate) fn read_committed(&self, collection: &str, id: &str) -> rusqlite::Result<Option<Value>> {
         let Some(connection) = &self.snapshot_connection else {
@@ -813,6 +1036,574 @@ impl Store {
         let mut stmt = conn.prepare("SELECT summary FROM conversation_summary_cache ORDER BY thread_id")?;
         stmt.query_map([], |row| decode(row.get(0)?))?.collect()
     }
+    pub fn conversation_summary_rows(&self) -> rusqlite::Result<Vec<(String, Value)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt =
+            conn.prepare_cached("SELECT thread_id, summary FROM conversation_summary_cache ORDER BY thread_id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, decode(row.get(1)?)?)))?;
+        rows.collect()
+    }
+    pub fn conversation_metadata_doc(&self, id: &str) -> rusqlite::Result<Option<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json_object(
+                    'thread', json_extract(value,'$.thread'),
+                    'runtime', json_extract(value,'$.runtime'),
+                    'ctf_binding', json_extract(value,'$.ctf_binding'),
+                    'event_seq', json_extract(value,'$.event_seq')
+                 )
+                 FROM documents WHERE collection='conversation_threads' AND id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(decode).transpose()
+    }
+    pub fn conversation_thread_ids_by_parent(&self, parent_id: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM conversation_summary_cache
+             WHERE json_extract(summary,'$.thread.state.lineage.parent_thread_id')=?1
+             ORDER BY thread_id",
+        )?;
+        stmt.query_map([parent_id], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_by_root(&self, root_id: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM conversation_summary_cache
+             WHERE json_extract(summary,'$.thread.state.lineage.root_thread_id')=?1
+             ORDER BY thread_id",
+        )?;
+        stmt.query_map([root_id], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_with_pending_subagent_reports(&self) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM conversation_summary_cache
+             WHERE json_type(summary,'$.thread.state.subagent_report.pending_delivery')='object'
+                OR json_array_length(summary,'$.thread.state.subagent_report.pending_reports')>0
+             ORDER BY thread_id",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_with_native_agents(&self) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM conversation_summary_cache
+             WHERE json_type(summary,'$.thread.state.lineage.native_subagent') IS NULL
+               AND json_array_length(summary,'$.thread.state.agents.agents')>0
+             ORDER BY thread_id",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_for_subagent_recovery(&self) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT c.thread_id
+             FROM conversation_summary_cache c
+             JOIN documents d ON d.collection='conversation_threads' AND d.id=c.thread_id
+             WHERE json_extract(c.summary,'$.thread.archived')=1
+                OR json_array_length(c.summary,'$.thread.state.subagents')>0
+                OR instr(d.value,'\"interrupted\"')>0
+                OR instr(d.value,'\"cancelled\"')>0
+             ORDER BY c.thread_id",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_referencing_child(&self, child_id: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM conversation_summary_cache
+             WHERE instr(summary, ?1) > 0
+             ORDER BY thread_id",
+        )?;
+        stmt.query_map([child_id], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_containing(&self, needle: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM documents
+             WHERE collection='conversation_threads' AND instr(value, ?1) > 0
+             ORDER BY id",
+        )?;
+        stmt.query_map([needle], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_matching_text(&self, needle_lower: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM documents
+             WHERE collection='conversation_threads' AND instr(lower(value), ?1) > 0
+             ORDER BY id",
+        )?;
+        stmt.query_map([needle_lower], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_thread_ids_for_receipt_recovery(&self) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM documents
+             WHERE collection='conversation_threads' AND instr(value,'\"native_controls\"')>0
+             ORDER BY id",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect()
+    }
+    pub fn conversation_lineage_edges(&self) -> rusqlite::Result<Vec<(String, String, Vec<String>)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id,
+                    COALESCE(json_extract(summary,'$.thread.state.lineage.parent_thread_id'),''),
+                    COALESCE(json_extract(summary,'$.thread.state.subagents'),'[]')
+             FROM conversation_summary_cache
+             ORDER BY thread_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tid: String = row.get(0)?;
+            let parent: String = row.get(1)?;
+            let children_raw: String = row.get(2)?;
+            let children_val: Value = serde_json::from_str(&children_raw).unwrap_or(Value::Null);
+            let children = children_val
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|node| {
+                    node["agent_id"]
+                        .as_str()
+                        .or_else(|| node["thread_id"].as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            Ok((tid, parent, children))
+        })?;
+        rows.collect()
+    }
+    pub fn conversation_occupancy_rows(
+        &self,
+    ) -> rusqlite::Result<Vec<(String, String, String, String, String)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id,
+                    COALESCE(json_extract(value,'$.thread.workspace_id'),''),
+                    COALESCE(json_extract(value,'$.thread.state.status'),''),
+                    COALESCE(json_extract(value,'$.runtime_epoch'),''),
+                    COALESCE(json_extract(value,'$.thread.title'),id)
+             FROM documents
+             WHERE collection='conversation_threads'
+               AND COALESCE(json_extract(value,'$.thread.state.status'),'')!='archived'
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })?;
+        rows.collect()
+    }
+    pub fn conversation_running_turn_id(&self, id: &str) -> rusqlite::Result<Option<Option<String>>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row(
+            "SELECT json_extract(value,'$.thread.state.running_turn_id')
+             FROM documents WHERE collection='conversation_threads' AND id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+    }
+    pub fn list_src_live_records_with_rowid(
+        &self,
+        task_id: &str,
+        kind: &str,
+    ) -> rusqlite::Result<Vec<(i64, Value)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let sql = if kind.is_empty() {
+            "SELECT rowid, value FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.task_id')=?1
+             ORDER BY rowid"
+        } else {
+            "SELECT rowid, value FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.task_id')=?1
+               AND json_extract(value,'$.values.kind')=?2
+             ORDER BY rowid"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let args = if kind.is_empty() { vec![task_id] } else { vec![task_id, kind] };
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+            Ok((row.get(0)?, decode(row.get(1)?)?))
+        })?;
+        rows.collect()
+    }
+    pub fn list_src_live_records_page(
+        &self,
+        task_id: &str,
+        kind: &str,
+        after_rowid: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(i64, Value)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let limit = limit.clamp(1, 5000) as i64;
+        let rows = if kind.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, value FROM documents
+                 WHERE collection='src_live_records'
+                   AND json_extract(value,'$.values.task_id')=?1
+                   AND rowid>?2
+                 ORDER BY rowid
+                 LIMIT ?3",
+            )?;
+            let mapped = stmt.query_map(params![task_id, after_rowid, limit], |row| {
+                Ok((row.get(0)?, decode(row.get(1)?)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, value FROM documents
+                 WHERE collection='src_live_records'
+                   AND json_extract(value,'$.values.task_id')=?1
+                   AND json_extract(value,'$.values.kind')=?2
+                   AND rowid>?3
+                 ORDER BY rowid
+                 LIMIT ?4",
+            )?;
+            let mapped = stmt.query_map(params![task_id, kind, after_rowid, limit], |row| {
+                Ok((row.get(0)?, decode(row.get(1)?)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+    pub fn list_src_live_records_by_kind(&self, kind: &str) -> rusqlite::Result<Vec<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare(
+            "SELECT value FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.kind')=?1
+             ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([kind], |row| decode(row.get(0)?))?;
+        rows.collect()
+    }
+    pub fn src_live_version_sum(&self, task_id: &str) -> rusqlite::Result<u64> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(COALESCE(
+                CAST(json_extract(value,'$.version') AS INTEGER),
+                CAST(json_extract(value,'$.values.revision') AS INTEGER),
+                1
+             )),0)
+             FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.task_id')=?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        Ok(sum.max(0) as u64)
+    }
+    pub fn count_src_live_records_filtered(
+        &self,
+        task_id: &str,
+        kind: &str,
+        parent_id: Option<&str>,
+        exclude_kinds: &[&str],
+    ) -> rusqlite::Result<usize> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut sql = String::from(
+            "SELECT COUNT(*) FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.task_id')=?",
+        );
+        let mut args: Vec<String> = vec![task_id.to_owned()];
+        if !kind.is_empty() {
+            sql.push_str(" AND json_extract(value,'$.values.kind')=?");
+            args.push(kind.to_owned());
+        }
+        if let Some(parent) = parent_id {
+            sql.push_str(" AND json_extract(value,'$.values.parent_id')=?");
+            args.push(parent.to_owned());
+        }
+        if !exclude_kinds.is_empty() {
+            let placeholders = vec!["?"; exclude_kinds.len()].join(",");
+            sql.push_str(" AND COALESCE(json_extract(value,'$.values.kind'),'') NOT IN (");
+            sql.push_str(&placeholders);
+            sql.push(')');
+            args.extend(exclude_kinds.iter().map(|s| (*s).to_owned()));
+        }
+        let count: i64 = conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(args.iter()),
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+    pub fn src_live_record_count_by_kind(&self, task_id: &str, kind: &str) -> rusqlite::Result<usize> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM documents
+             WHERE collection='src_live_records'
+               AND json_extract(value,'$.values.task_id')=?1
+               AND json_extract(value,'$.values.kind')=?2",
+            params![task_id, kind],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+    pub fn find_src_live_record_by_kind_and_key(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> rusqlite::Result<Option<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let suffix = format!(":{kind}:{key}");
+        let pattern = format!("%{suffix}");
+        conn.query_row(
+            "SELECT value FROM documents
+             WHERE collection='src_live_records'
+               AND id LIKE ?1
+               AND json_extract(value,'$.values.kind')=?2
+               AND json_extract(value,'$.values.natural_key')=?3
+             LIMIT 1",
+            params![pattern, kind, key],
+            |row| decode(row.get(0)?),
+        )
+        .optional()
+    }
+    pub fn pending_src_outbox_command_ids(&self, collection: &str) -> rusqlite::Result<Vec<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT COALESCE(json_extract(value,'$.command_id'),'')
+             FROM documents
+             WHERE collection=?1 AND json_extract(value,'$.status')='pending'",
+        )?;
+        let rows = stmt.query_map([collection], |row| row.get::<_, String>(0))?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .collect())
+    }
+    pub fn accepted_platform_commands(&self, collection: &str) -> rusqlite::Result<Vec<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT value FROM documents
+             WHERE collection=?1
+               AND json_extract(value,'$.response.receipt.state')='accepted'",
+        )?;
+        stmt.query_map([collection], |row| decode(row.get(0)?))?.collect()
+    }
+    pub fn list_src_task_events_after(
+        &self,
+        aggregate_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(u64, Value)>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT CAST(json_extract(value,'$.stream_seq') AS INTEGER), value
+             FROM documents
+             WHERE collection='src_task_events'
+               AND json_extract(value,'$.aggregate_id')=?1
+               AND CAST(json_extract(value,'$.stream_seq') AS INTEGER) > ?2
+             ORDER BY CAST(json_extract(value,'$.stream_seq') AS INTEGER)
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                aggregate_id,
+                after_seq.min(i64::MAX as u64) as i64,
+                limit.min(i64::MAX as usize) as i64
+            ],
+            |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, decode(row.get(1)?)?)),
+        )?;
+        rows.collect()
+    }
+    pub fn list_platform_domain_events(
+        &self,
+        collection: &str,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> rusqlite::Result<(Vec<(u64, Value)>, u64)> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let head: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(CAST(json_extract(value,'$.stream_seq') AS INTEGER)),0)
+             FROM documents
+             WHERE collection=?1
+               AND json_extract(value,'$.aggregate_type')=?2
+               AND json_extract(value,'$.aggregate_id')=?3",
+            params![collection, aggregate_type, aggregate_id],
+            |row| row.get(0),
+        )?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT CAST(json_extract(value,'$.stream_seq') AS INTEGER), value
+             FROM documents
+             WHERE collection=?1
+               AND json_extract(value,'$.aggregate_type')=?2
+               AND json_extract(value,'$.aggregate_id')=?3
+               AND CAST(json_extract(value,'$.stream_seq') AS INTEGER) > ?4
+             ORDER BY CAST(json_extract(value,'$.stream_seq') AS INTEGER)
+             LIMIT ?5",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    collection,
+                    aggregate_type,
+                    aggregate_id,
+                    after_seq.min(i64::MAX as u64) as i64,
+                    limit.min(i64::MAX as usize) as i64
+                ],
+                |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, decode(row.get(1)?)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rows, head.max(0) as u64))
+    }
+    pub fn src_task_bindings(&self) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT COALESCE(json_extract(value, '$.binding.thread_id'), json_extract(value, '$.thread_id')),
+                    COALESCE(json_extract(value, '$.task_id'), id)
+             FROM documents
+             WHERE collection = 'src_tasks'
+               AND COALESCE(json_extract(value, '$.lifecycle.state'), '') != 'destroyed'",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut bindings = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            if let (Some(thread_id), Some(task_id)) = (
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ) && !thread_id.is_empty()
+                && !task_id.is_empty()
+            {
+                bindings.insert(thread_id, task_id);
+            }
+        }
+        Ok(bindings)
+    }
+    pub fn src_task_id_for_thread(&self, thread_id: &str) -> rusqlite::Result<Option<String>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT COALESCE(json_extract(value, '$.task_id'), id)
+             FROM documents
+             WHERE collection = 'src_tasks'
+               AND COALESCE(json_extract(value, '$.lifecycle.state'), '') != 'destroyed'
+               AND (json_extract(value, '$.binding.thread_id') = ?1 OR json_extract(value, '$.thread_id') = ?1)
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row([thread_id], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .filter(|id| !id.is_empty()))
+    }
     pub fn scheduled_conversation_threads(&self) -> rusqlite::Result<Vec<String>> {
         let _connection_gate = self.document_gate.lock();
         let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -872,9 +1663,11 @@ impl Store {
             .unwrap_or(0);
         let gaps: i64 = conn.query_row(
             r#"WITH candidates AS (
-                SELECT thread_id,MIN(stream_seq) lo,MAX(stream_seq) hi,COUNT(*) n
-                FROM chat_events GROUP BY thread_id
-                HAVING MAX(stream_seq)-MIN(stream_seq)+1>COUNT(*)
+                SELECT e.thread_id,MIN(e.stream_seq) lo,MAX(e.stream_seq) hi,COUNT(*) n
+                FROM chat_events e
+                LEFT JOIN chat_event_compaction cc ON cc.thread_id=e.thread_id
+                GROUP BY e.thread_id
+                HAVING MAX(e.stream_seq)-MIN(e.stream_seq)+1>COUNT(*)+COALESCE(MAX(cc.removed_count),0)
              ), seqs AS (
                 SELECT e.thread_id,e.stream_seq FROM chat_events e JOIN candidates c USING(thread_id)
                 UNION SELECT c.thread_id,CAST(json_extract(m.value,'$.stream_seq') AS INTEGER)
@@ -886,7 +1679,7 @@ impl Store {
              ) SELECT COUNT(*) FROM (
                 SELECT c.thread_id FROM candidates c JOIN seqs s USING(thread_id)
                 WHERE s.stream_seq BETWEEN c.lo AND c.hi GROUP BY c.thread_id
-                HAVING MAX(s.stream_seq)-MIN(s.stream_seq)+1!=COUNT(*)
+                HAVING MAX(s.stream_seq)-MIN(s.stream_seq)+1!=COUNT(*)+COALESCE((SELECT removed_count FROM chat_event_compaction cc WHERE cc.thread_id=c.thread_id),0)
              )"#,
             [],
             |row| row.get(0),
@@ -967,6 +1760,60 @@ impl Store {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         conn.execute("DELETE FROM documents WHERE json_extract(value,'$.credential_id')=?1 AND (collection='model_test_results' OR (collection='model_catalogs' AND json_extract(value,'$.source')='http_openai_models'))", [credential_id])?;
         Ok(())
+    }
+    pub fn src_effect_receipts_for_command(&self, command_id: &str) -> rusqlite::Result<Vec<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT value FROM documents
+             WHERE collection='src_domain_effect_receipts'
+               AND json_extract(value,'$.command_id')=?1
+             ORDER BY id",
+        )?;
+        stmt.query_map([command_id], |row| decode(row.get(0)?))?.collect()
+    }
+    pub fn src_effect_receipts_filtered(
+        &self,
+        states: &[&str],
+        limit: usize,
+    ) -> rusqlite::Result<Vec<Value>> {
+        let _connection_gate = self.document_gate.lock();
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let capped = limit.clamp(1, 1000) as i64;
+        if states.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT value FROM documents
+                 WHERE collection='src_domain_effect_receipts'
+                 ORDER BY json_extract(value,'$.created_at') DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map([capped], |row| decode(row.get(0)?))?.collect()
+        } else {
+            let placeholders = std::iter::repeat_n("?", states.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT value FROM documents
+                 WHERE collection='src_domain_effect_receipts'
+                   AND json_extract(value,'$.state') IN ({placeholders})
+                 ORDER BY json_extract(value,'$.created_at') DESC, id DESC
+                 LIMIT ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bound: Vec<rusqlite::types::Value> = states
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_owned()))
+                .collect();
+            bound.push(rusqlite::types::Value::Integer(capped));
+            stmt.query_map(rusqlite::params_from_iter(bound), |row| decode(row.get(0)?))?
+                .collect()
+        }
     }
     pub fn put(&self, collection: &str, id: &str, value: &Value) -> rusqlite::Result<()> {
         let _connection_gate=self.document_gate.lock();
@@ -1254,11 +2101,468 @@ impl Store {
         let tx = document_transaction(&mut connection, rusqlite::TransactionBehavior::Immediate)?;
         let deleted = tx.execute("DELETE FROM documents WHERE collection='conversation_threads' AND id=?1", [id])? > 0;
         tx.execute("DELETE FROM chat_events WHERE thread_id=?1", [id])?;
-        tx.execute("DELETE FROM documents WHERE collection IN ('control_threads','control_index_positions','conversation_share_records') AND id=?1", [id])?;
-        tx.execute("DELETE FROM documents WHERE collection='conversation_commands' AND (instr(id,?1)=1 OR instr(id,?2)=1)",
-            params![format!("thread:{id}:"),format!("idem:thread:{id}:")])?;
+        tx.execute("DELETE FROM chat_event_compaction WHERE thread_id=?1", [id])?;
+        tx.execute("DELETE FROM chat_compacted_turns WHERE thread_id=?1", [id])?;
+        tx.execute("DELETE FROM documents WHERE collection IN ('control_threads','control_index_positions','conversation_share_records','agent_runtime_sessions','chat_computer_dirs','capability_bindings','native_control_delivery_results') AND id=?1", [id])?;
+        tx.execute("DELETE FROM documents WHERE collection='control_terminals' AND json_extract(value,'$.thread_id')=?1", [id])?;
+        tx.execute("DELETE FROM documents WHERE collection='control_watches' AND json_extract(value,'$.watcher')=?1", [id])?;
+        tx.execute("DELETE FROM documents WHERE collection='conversation_commands' AND (instr(id,?1)=1 OR instr(id,?2)=1 OR ((instr(id,'create:')=1 OR instr(id,'idem:create:')=1) AND json_extract(value,'$.response.receipt.aggregate.id')=?3))",
+            params![format!("thread:{id}:"),format!("idem:thread:{id}:"),id])?;
         tx.commit()?;
         Ok(deleted)
+    }
+
+    pub fn compact_turn_events(&self, thread_id: &str, turn_id: &str) -> rusqlite::Result<u64> {
+        if thread_id.is_empty() || turn_id.is_empty() {
+            return Ok(0);
+        }
+        let nested = {
+            let _gate = self.document_gate.lock();
+            let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            !conn.is_autocommit()
+        };
+
+        let mut plan = TurnCompactionPlan::default();
+        let mut cursor: i64 = i64::MIN;
+        let mut any_rows = false;
+        let mut max_scanned_stream_seq: i64 = i64::MIN;
+
+        loop {
+            let page_count = {
+                let _gate = self.document_gate.lock();
+                let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT seq, stream_seq, event_type,
+                            CASE WHEN event_type IN (
+                                'core.tool.completed',
+                                'core.tool.progress',
+                                'core.message.completed',
+                                'core.reasoning.summary',
+                                'core.agent.event',
+                                'core.agent.updated'
+                            ) THEN payload ELSE NULL END
+                     FROM chat_events
+                     WHERE thread_id=?1 AND turn_id=?2 AND stream_seq>?3
+                     ORDER BY stream_seq ASC
+                     LIMIT ?4",
+                )?;
+                let mut rows = stmt.query(params![thread_id, turn_id, cursor, COMPACT_PAGE_SIZE])?;
+                let mut count = 0i64;
+                while let Some(row) = rows.next()? {
+                    count += 1;
+                    any_rows = true;
+                    let seq: i64 = row.get(0)?;
+                    let stream_seq_i64: i64 = row.get(1)?;
+                    cursor = stream_seq_i64;
+                    max_scanned_stream_seq = max_scanned_stream_seq.max(stream_seq_i64);
+                    let event_type: String = row.get(2)?;
+                    let payload_ref = row.get_ref(3)?;
+                    if matches!(payload_ref, rusqlite::types::ValueRef::Null) {
+                        continue;
+                    }
+                    let meta = decode_chat_event_meta(payload_ref)?;
+                    plan.observe_pass1(seq, &event_type, &meta);
+                }
+                count
+            };
+            if page_count < COMPACT_PAGE_SIZE {
+                break;
+            }
+            if !nested {
+                std::thread::yield_now();
+            }
+        }
+
+        if !any_rows {
+            let _gate = self.document_gate.lock();
+            let mut conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let tx = document_transaction(&mut conn, rusqlite::TransactionBehavior::Immediate)?;
+            let doc_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE collection='conversation_threads' AND id=?1)",
+                [thread_id],
+                |r| r.get(0),
+            )?;
+            if doc_exists {
+                tx.execute(
+                    "INSERT OR IGNORE INTO chat_compacted_turns(thread_id, turn_id) VALUES(?1, ?2)",
+                    params![thread_id, turn_id],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut changes = 0u64;
+        let mut cursor2: i64 = i64::MIN;
+        loop {
+            let (page_rows, page_changes) = {
+                let _gate = self.document_gate.lock();
+                let mut conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let tx = document_transaction(&mut conn, rusqlite::TransactionBehavior::Immediate)?;
+
+                let old_removed: i64 = tx
+                    .query_row(
+                        "SELECT removed_count FROM chat_event_compaction WHERE thread_id=?1",
+                        [thread_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let (min_thread_stream_seq, max_thread_stream_seq): (Option<u64>, Option<u64>) =
+                    if old_removed > 0 {
+                        tx.query_row(
+                            "SELECT MIN(stream_seq), MAX(stream_seq) FROM chat_events WHERE thread_id=?1",
+                            [thread_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?
+                    } else {
+                        (None, None)
+                    };
+
+                let mut page_deletes: Vec<(i64, u64)> = Vec::new();
+                let mut page_compress_seqs: Vec<i64> = Vec::new();
+                let mut fetched = 0i64;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT seq, stream_seq, event_type, typeof(payload), length(CAST(payload AS BLOB)),
+                                CASE WHEN event_type IN (
+                                    'core.message.delta',
+                                    'core.tool.progress',
+                                    'core.reasoning.summary',
+                                    'core.agent.event',
+                                    'core.agent.updated'
+                                ) THEN payload ELSE NULL END
+                         FROM chat_events
+                         WHERE thread_id=?1 AND turn_id=?2 AND stream_seq>?3 AND stream_seq<=?4
+                         ORDER BY stream_seq ASC
+                         LIMIT ?5",
+                    )?;
+                    let mut rows = stmt.query(params![
+                        thread_id,
+                        turn_id,
+                        cursor2,
+                        max_scanned_stream_seq,
+                        COMPACT_PAGE_SIZE
+                    ])?;
+                    while let Some(row) = rows.next()? {
+                        fetched += 1;
+                        let seq: i64 = row.get(0)?;
+                        let stream_seq_i64: i64 = row.get(1)?;
+                        let stream_seq = stream_seq_i64.max(0) as u64;
+                        cursor2 = stream_seq_i64;
+                        let event_type: String = row.get(2)?;
+                        let is_text = row.get::<_, String>(3)? == "text";
+                        let byte_len: i64 = row.get(4)?;
+                        let payload_ref = row.get_ref(5)?;
+
+                        let protected = min_thread_stream_seq == Some(stream_seq)
+                            || max_thread_stream_seq == Some(stream_seq);
+                        let superseded = if protected || matches!(payload_ref, rusqlite::types::ValueRef::Null) {
+                            false
+                        } else {
+                            let meta = decode_chat_event_meta(payload_ref)?;
+                            plan.is_superseded(seq, &event_type, &meta)
+                        };
+
+                        if superseded {
+                            page_deletes.push((seq, stream_seq));
+                        } else if is_text && byte_len >= CHAT_EVENT_ZSTD_MIN_BYTES as i64 {
+                            page_compress_seqs.push(seq);
+                        }
+                    }
+                }
+
+                let mut batch_changes = 0u64;
+                let mut deleted_stream_seqs: Vec<u64> = Vec::with_capacity(page_deletes.len());
+                for (seq, stream_seq) in page_deletes {
+                    if tx.execute("DELETE FROM chat_events WHERE seq=?1", [seq])? > 0 {
+                        deleted_stream_seqs.push(stream_seq);
+                        batch_changes += 1;
+                    }
+                }
+                if !deleted_stream_seqs.is_empty() {
+                    let (surv_lo, surv_hi): (Option<u64>, Option<u64>) = tx.query_row(
+                        "SELECT MIN(stream_seq), MAX(stream_seq) FROM chat_events WHERE thread_id=?1",
+                        [thread_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    if let (Some(surv_lo), Some(surv_hi)) = (surv_lo, surv_hi) {
+                        let in_span = deleted_stream_seqs
+                            .iter()
+                            .filter(|&&ss| ss >= surv_lo && ss <= surv_hi)
+                            .count() as i64;
+                        if in_span > 0 {
+                            tx.execute(
+                                "INSERT INTO chat_event_compaction(thread_id, removed_count) VALUES(?1, ?2)
+                                 ON CONFLICT(thread_id) DO UPDATE SET removed_count=removed_count+excluded.removed_count",
+                                params![thread_id, in_span],
+                            )?;
+                        }
+                    }
+                }
+
+                for seq in page_compress_seqs {
+                    let raw: Option<String> = tx
+                        .query_row(
+                            "SELECT payload FROM chat_events WHERE seq=?1 AND typeof(payload)='text'",
+                            [seq],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(raw) = raw
+                        && raw.len() >= CHAT_EVENT_ZSTD_MIN_BYTES
+                        && let rusqlite::types::Value::Blob(blob) = encode_chat_event_payload(&raw)
+                        && tx.execute(
+                            "UPDATE chat_events SET payload=?1 WHERE seq=?2 AND typeof(payload)='text'",
+                            params![blob, seq],
+                        )? > 0
+                    {
+                        batch_changes += 1;
+                    }
+                }
+
+                tx.commit()?;
+                (fetched, batch_changes)
+            };
+            changes += page_changes;
+            if page_rows < COMPACT_PAGE_SIZE {
+                break;
+            }
+            if !nested {
+                std::thread::yield_now();
+            }
+        }
+
+        {
+            let _gate = self.document_gate.lock();
+            let mut conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let tx = document_transaction(&mut conn, rusqlite::TransactionBehavior::Immediate)?;
+            let has_newer_events: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_events WHERE thread_id=?1 AND turn_id=?2 AND stream_seq>?3)",
+                params![thread_id, turn_id, max_scanned_stream_seq],
+                |r| r.get(0),
+            )?;
+            let thread_present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_events WHERE thread_id=?1)
+                     OR EXISTS(SELECT 1 FROM documents WHERE collection='conversation_threads' AND id=?1)",
+                [thread_id],
+                |r| r.get(0),
+            )?;
+            if !has_newer_events && thread_present {
+                tx.execute(
+                    "INSERT OR IGNORE INTO chat_compacted_turns(thread_id, turn_id) VALUES(?1, ?2)",
+                    params![thread_id, turn_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(changes)
+    }
+
+    pub(crate) fn compact_historical_chat_events_batch(
+        &self,
+        max_turns: usize,
+        max_compress_rows: usize,
+    ) -> rusqlite::Result<(usize, u64, u64)> {
+        let active_turns: HashSet<(String, String)> = {
+            let _gate = self.document_gate.lock();
+            let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, json_extract(value,'$.thread.state.running_turn_id')
+                 FROM documents
+                 WHERE collection='conversation_threads'
+                   AND json_extract(value,'$.thread.state.running_turn_id') IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut set = HashSet::new();
+            for row in rows {
+                let (tid, turn) = row?;
+                if !turn.is_empty() {
+                    set.insert((tid, turn));
+                }
+            }
+            set
+        };
+
+        let candidate_turns: Vec<(String, String)> = {
+            let _gate = self.document_gate.lock();
+            let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let limit = (max_turns + active_turns.len() + 4).min(i64::MAX as usize) as i64;
+            let mut stmt = conn.prepare(
+                "SELECT e.thread_id, e.turn_id
+                 FROM chat_events e
+                 WHERE e.turn_id<>''
+                   AND NOT EXISTS (
+                       SELECT 1 FROM chat_compacted_turns ct
+                       WHERE ct.thread_id=e.thread_id AND ct.turn_id=e.turn_id
+                   )
+                 GROUP BY e.thread_id, e.turn_id
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let pair = row?;
+                if !active_turns.contains(&pair) {
+                    out.push(pair);
+                    if out.len() >= max_turns {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        let mut compacted_turns = 0usize;
+        let mut turn_changes = 0u64;
+        for (tid, turn_id) in candidate_turns {
+            turn_changes += self.compact_turn_events(&tid, &turn_id)?;
+            compacted_turns += 1;
+        }
+
+        let compressed_rows = if max_compress_rows > 0 {
+            let _gate = self.document_gate.lock();
+            let mut conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let tx = document_transaction(&mut conn, rusqlite::TransactionBehavior::Immediate)?;
+            let cursor: i64 = get_locked(&tx, "system", "chat_events_zstd_cursor")?
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let mut updates: Vec<(i64, Vec<u8>)> = Vec::new();
+            let mut updates_bytes = 0usize;
+            let mut next_cursor = cursor;
+            let mut hit_active = false;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, thread_id, turn_id,
+                            CASE WHEN typeof(payload)='text' AND length(CAST(payload AS BLOB)) >= ?3
+                                 THEN payload ELSE NULL END
+                     FROM chat_events
+                     WHERE seq > ?1
+                     ORDER BY seq ASC
+                     LIMIT ?2",
+                )?;
+                let mut rows = stmt.query(params![
+                    cursor,
+                    max_compress_rows as i64,
+                    CHAT_EVENT_ZSTD_MIN_BYTES as i64
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let seq: i64 = row.get(0)?;
+                    let tid: String = row.get(1)?;
+                    let turn_id: String = row.get(2)?;
+                    let raw: Option<String> = row.get(3)?;
+                    if !turn_id.is_empty() && active_turns.contains(&(tid, turn_id)) {
+                        hit_active = true;
+                        continue;
+                    }
+                    if !hit_active {
+                        next_cursor = seq;
+                    }
+                    if let Some(raw) = raw
+                        && raw.len() >= CHAT_EVENT_ZSTD_MIN_BYTES
+                        && let rusqlite::types::Value::Blob(blob) = encode_chat_event_payload(&raw)
+                    {
+                        updates_bytes = updates_bytes.saturating_add(blob.len());
+                        updates.push((seq, blob));
+                        if updates_bytes >= HISTORICAL_COMPRESS_BATCH_MAX_BYTES {
+                            break;
+                        }
+                    }
+                }
+            }
+            let updated_count = updates.len() as u64;
+            for (seq, blob) in updates {
+                tx.execute(
+                    "UPDATE chat_events SET payload=?1 WHERE seq=?2",
+                    params![blob, seq],
+                )?;
+            }
+            if next_cursor > cursor {
+                put_locked(&tx, "system", "chat_events_zstd_cursor", &json!(next_cursor))?;
+            }
+            tx.commit()?;
+            updated_count
+        } else {
+            0
+        };
+
+        Ok((compacted_turns, turn_changes, compressed_rows))
+    }
+
+    pub(crate) fn reclaim_sqlite_space(&self, allow_full_vacuum: bool) -> rusqlite::Result<Value> {
+        self.reclaim_sqlite_space_with_available(allow_full_vacuum, None)
+    }
+
+    pub(crate) fn reclaim_sqlite_space_with_available(
+        &self,
+        allow_full_vacuum: bool,
+        available_override: Option<Option<u64>>,
+    ) -> rusqlite::Result<Value> {
+        let _gate = self.document_gate.lock();
+        let conn = self.connection.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let _snap = self
+            .snapshot_connection
+            .as_ref()
+            .map(|snap| snap.lock().map_err(|_| rusqlite::Error::InvalidQuery))
+            .transpose()?;
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let logical_size = (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+        let file_size = self
+            .db_path
+            .as_deref()
+            .and_then(|path| std::fs::metadata(path).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let db_file_size = file_size.max(logical_size);
+        let required_disk_bytes = required_vacuum_disk_bytes(db_file_size);
+        let mut available_disk_bytes: Option<u64> = None;
+        let mut mode = "none";
+        if auto_vacuum == 2 && freelist > 0 {
+            conn.execute_batch("PRAGMA incremental_vacuum(4096);")?;
+            mode = "incremental";
+        } else if auto_vacuum == 0
+            && allow_full_vacuum
+            && freelist > 4096
+            && freelist.saturating_mul(5) >= page_count
+        {
+            let needs_disk_check = self.db_path.is_some() || available_override.is_some();
+            if needs_disk_check {
+                available_disk_bytes = match available_override {
+                    Some(v) => v,
+                    None => self.db_path.as_deref().and_then(|path| {
+                        let db_avail = available_disk_bytes_for(path)?;
+                        let tmp_avail = available_disk_bytes_for(&std::env::temp_dir())?;
+                        Some(db_avail.min(tmp_avail))
+                    }),
+                };
+            }
+            if needs_disk_check && available_disk_bytes.is_none_or(|avail| avail < required_disk_bytes) {
+                tracing::warn!(
+                    db_file_size,
+                    available_disk_bytes = ?available_disk_bytes,
+                    required_disk_bytes,
+                    "Skipping full SQLite VACUUM due to insufficient free disk space"
+                );
+                mode = "skipped_low_disk";
+            } else {
+                conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
+                mode = "full_vacuum";
+            }
+        }
+        if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            tracing::warn!(%error, "SQLite WAL truncate checkpoint failed");
+        }
+        Ok(json!({
+            "mode": mode,
+            "auto_vacuum_before": auto_vacuum,
+            "page_count_before": page_count,
+            "freelist_before": freelist,
+            "db_file_size": db_file_size,
+            "available_disk_bytes": available_disk_bytes,
+            "required_disk_bytes": required_disk_bytes,
+        }))
     }
     pub fn put_if_absent(
         &self,
@@ -1937,6 +3241,678 @@ fn credential_changes(
     ))
 }
 
+fn encode_chat_event_payload(raw: &str) -> rusqlite::types::Value {
+    if raw.len() < CHAT_EVENT_ZSTD_MIN_BYTES {
+        return rusqlite::types::Value::Text(raw.to_owned());
+    }
+    let compressed = ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(3).ok();
+        }
+        let result = slot
+            .as_mut()
+            .and_then(|compressor| compressor.compress(raw.as_bytes()).ok());
+        if result.is_none() || raw.len() > ZSTD_CONTEXT_RESET_BYTES {
+            *slot = None;
+        }
+        result
+    });
+    if let Some(mut compressed) = compressed
+        && compressed.len() < raw.len()
+    {
+        if compressed.capacity() > compressed.len().saturating_mul(2) {
+            compressed.shrink_to_fit();
+        }
+        return rusqlite::types::Value::Blob(compressed);
+    }
+    rusqlite::types::Value::Text(raw.to_owned())
+}
+
+fn zstd_decompress_bounded(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    ZSTD_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(zstd::bulk::Decompressor::new()?);
+        }
+        let decompressor = slot.as_mut().expect("decompressor initialized");
+        let result = match zstd::zstd_safe::get_frame_content_size(bytes) {
+            Ok(Some(exact)) => {
+                if exact > MAX_CHAT_EVENT_DECOMPRESSED_BYTES as u64 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("decompressed chat event size {exact} exceeds limit {MAX_CHAT_EVENT_DECOMPRESSED_BYTES}"),
+                    ))
+                } else {
+                    let mut out = Vec::with_capacity(exact as usize);
+                    decompressor.decompress_to_buffer(bytes, &mut out)?;
+                    Ok(out)
+                }
+            }
+            Ok(None) => {
+                let mut cap = bytes
+                    .len()
+                    .saturating_mul(4)
+                    .clamp(1024, MAX_CHAT_EVENT_DECOMPRESSED_BYTES);
+                loop {
+                    let mut out = Vec::with_capacity(cap);
+                    match decompressor.decompress_to_buffer(bytes, &mut out) {
+                        Ok(_) => break Ok(out),
+                        Err(err)
+                            if err.to_string().contains("Destination buffer is too small")
+                                && cap < MAX_CHAT_EVENT_DECOMPRESSED_BYTES =>
+                        {
+                            cap = cap.saturating_mul(2).min(MAX_CHAT_EVENT_DECOMPRESSED_BYTES);
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+            }
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid zstd frame header",
+            )),
+        };
+        let reset = match &result {
+            Ok(out) => out.len() > ZSTD_CONTEXT_RESET_BYTES,
+            Err(_) => true,
+        };
+        if reset {
+            *slot = None;
+        }
+        result
+    })
+}
+
+pub(crate) fn decode_chat_event_raw(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+    match val {
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+            }),
+        rusqlite::types::ValueRef::Blob(bytes) => {
+            if bytes.starts_with(&ZSTD_MAGIC) {
+                let decompressed = zstd_decompress_bounded(bytes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+                })?;
+                String::from_utf8(decompressed).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+                })
+            } else {
+                String::from_utf8(bytes.to_vec()).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+                })
+            }
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "payload".into(),
+            other.data_type(),
+        )),
+    }
+}
+
+fn decode_chat_event_value(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<Value> {
+    decode(decode_chat_event_raw(val)?)
+}
+
+fn decode_chat_event_meta(val: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<CompactEventMeta> {
+    let raw = decode_chat_event_raw(val)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+struct ChatThreadDocumentView<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    watermark: u64,
+}
+
+impl serde::Serialize for ChatThreadDocumentView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let has_watermark = self.map.contains_key("event_watermark");
+        let has_pending = self.map.contains_key("_pending_events");
+        let len = self.map.len() - usize::from(has_pending) + usize::from(!has_watermark);
+        let mut out = serializer.serialize_map(Some(len))?;
+        for (k, v) in self.map {
+            if k == "_pending_events" {
+                continue;
+            }
+            if k == "event_watermark" {
+                out.serialize_entry(k, &self.watermark)?;
+            } else {
+                out.serialize_entry(k, v)?;
+            }
+        }
+        if !has_watermark {
+            out.serialize_entry("event_watermark", &self.watermark)?;
+        }
+        out.end()
+    }
+}
+
+#[derive(Default)]
+struct OptStr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(OptStr(None)) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct IsBoolTrue(bool);
+
+impl<'de> serde::Deserialize<'de> for IsBoolTrue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsBoolTrue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(IsBoolTrue(v)) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(IsBoolTrue(false)) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsBoolTrue(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsBoolTrue(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct HasNonNull(bool);
+
+impl<'de> serde::Deserialize<'de> for HasNonNull {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(HasNonNull(Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some()))
+    }
+}
+
+#[derive(Default)]
+struct HasNonEmptyArray(bool);
+
+impl<'de> serde::Deserialize<'de> for HasNonEmptyArray {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = HasNonEmptyArray;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut non_empty = false;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(HasNonEmptyArray(non_empty))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(HasNonEmptyArray(false)) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(HasNonEmptyArray(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OptAgentIds(Vec<String>);
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct AgentIdItem {
+    agent_id: OptStr,
+    id: OptStr,
+}
+
+impl<'de> serde::Deserialize<'de> for OptAgentIds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptAgentIds;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut ids = Vec::new();
+                while let Some(item) = seq.next_element::<OptObj<AgentIdItem>>()? {
+                    if let Some(agent) = item.0
+                        && let Some(id) = agent
+                            .agent_id
+                            .0
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| agent.id.0.as_deref().filter(|s| !s.is_empty()))
+                    {
+                        ids.push(id.to_owned());
+                    }
+                }
+                Ok(OptAgentIds(ids))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(OptAgentIds(Vec::new())) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptAgentIds(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptObj<T>(Option<T>);
+
+impl<T> Default for OptObj<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for OptObj<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = OptObj<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(|v| OptObj(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(OptObj(None)) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptObj(None))
+            }
+        }
+        deserializer.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct CompactAgentEvent {
+    #[serde(rename = "type")]
+    kind: OptStr,
+    agent_id: OptStr,
+    id: OptStr,
+    item_id: OptStr,
+    event: OptObj<Box<CompactAgentEvent>>,
+}
+
+impl CompactAgentEvent {
+    fn unwrap_origin(&self) -> (String, Option<&CompactAgentEvent>) {
+        let mut origin = String::new();
+        let mut cur: Option<&CompactAgentEvent> = Some(self);
+        while let Some(node) = cur
+            && node.kind.0.as_deref() == Some("origin")
+        {
+            if origin.is_empty()
+                && let Some(agent_id) = node.agent_id.0.as_deref()
+                && !agent_id.is_empty()
+            {
+                origin = agent_id.to_owned();
+            }
+            cur = node.event.0.as_deref();
+        }
+        (origin, cur)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct CompactPayload {
+    tool_call_id: OptStr,
+    call_id: OptStr,
+    output: HasNonNull,
+    result: HasNonNull,
+    summary: HasNonNull,
+    message_id: OptStr,
+    item_id: OptStr,
+    partial: IsBoolTrue,
+    resources: HasNonEmptyArray,
+    event: OptObj<CompactAgentEvent>,
+    patch: IsBoolTrue,
+    delta: IsBoolTrue,
+    agents: OptAgentIds,
+    nodes: OptAgentIds,
+}
+
+impl CompactPayload {
+    fn tool_id(&self) -> Option<&str> {
+        self.tool_call_id
+            .0
+            .as_deref()
+            .or(self.call_id.0.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn has_tool_snapshot(&self) -> bool {
+        self.output.0 || self.result.0 || self.summary.0
+    }
+
+    fn agent_ids(&self) -> &[String] {
+        if !self.agents.0.is_empty() {
+            &self.agents.0
+        } else {
+            &self.nodes.0
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct CompactEventMeta {
+    payload: OptObj<CompactPayload>,
+}
+
+#[derive(Default)]
+struct TurnCompactionPlan {
+    completed_tools: HashSet<String>,
+    last_tool_snapshot_by_tool: HashMap<String, i64>,
+    completed_message_ids: HashSet<String>,
+    has_any_message_completed: bool,
+    last_final_reasoning_by_item: HashMap<String, i64>,
+    last_final_reasoning_seq: Option<i64>,
+    completed_native_items: HashSet<(String, String)>,
+    last_updated_native: HashMap<(String, String), i64>,
+    last_agent_updated_seq: Option<i64>,
+    last_full_agent_updated_seq: Option<i64>,
+    last_agent_updated_by_id: HashMap<String, i64>,
+}
+
+impl TurnCompactionPlan {
+    fn observe_pass1(&mut self, seq: i64, event_type: &str, meta: &CompactEventMeta) {
+        let Some(p) = meta.payload.0.as_ref() else {
+            return;
+        };
+        match event_type {
+            "core.tool.completed" => {
+                if let Some(id) = p.tool_id() {
+                    self.completed_tools.insert(id.to_owned());
+                    if p.has_tool_snapshot() {
+                        self.last_tool_snapshot_by_tool
+                            .entry(id.to_owned())
+                            .and_modify(|prev| *prev = (*prev).max(seq))
+                            .or_insert(seq);
+                    }
+                }
+            }
+            "core.tool.progress" => {
+                if p.has_tool_snapshot()
+                    && let Some(id) = p.tool_id()
+                {
+                    self.last_tool_snapshot_by_tool
+                        .entry(id.to_owned())
+                        .and_modify(|prev| *prev = (*prev).max(seq))
+                        .or_insert(seq);
+                }
+            }
+            "core.message.completed" => {
+                self.has_any_message_completed = true;
+                if let Some(id) = p.message_id.0.as_deref().filter(|s| !s.is_empty()) {
+                    self.completed_message_ids.insert(id.to_owned());
+                }
+                if let Some(id) = p.item_id.0.as_deref().filter(|s| !s.is_empty()) {
+                    self.completed_message_ids.insert(id.to_owned());
+                }
+            }
+            "core.reasoning.summary" if !p.partial.0 => {
+                self.last_final_reasoning_seq =
+                    Some(self.last_final_reasoning_seq.map_or(seq, |prev| prev.max(seq)));
+                if let Some(id) = p.item_id.0.as_deref().filter(|s| !s.is_empty()) {
+                    self.last_final_reasoning_by_item
+                        .entry(id.to_owned())
+                        .and_modify(|prev| *prev = (*prev).max(seq))
+                        .or_insert(seq);
+                }
+            }
+            "core.agent.event" => {
+                if let Some(ev) = p.event.0.as_ref() {
+                    let (origin, inner) = ev.unwrap_origin();
+                    if let Some(inner) = inner {
+                        match inner.kind.0.as_deref() {
+                            Some("item_completed") => {
+                                if let Some(id) = inner.id.0.as_deref().filter(|s| !s.is_empty()) {
+                                    self.completed_native_items.insert((origin, id.to_owned()));
+                                }
+                            }
+                            Some("item_updated") => {
+                                if let Some(id) = inner.id.0.as_deref().filter(|s| !s.is_empty()) {
+                                    self.last_updated_native
+                                        .entry((origin, id.to_owned()))
+                                        .and_modify(|prev| *prev = (*prev).max(seq))
+                                        .or_insert(seq);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "core.agent.updated" => {
+                self.last_agent_updated_seq =
+                    Some(self.last_agent_updated_seq.map_or(seq, |prev| prev.max(seq)));
+                let is_patch = p.patch.0 || p.delta.0;
+                if !is_patch {
+                    self.last_full_agent_updated_seq = Some(
+                        self.last_full_agent_updated_seq
+                            .map_or(seq, |prev| prev.max(seq)),
+                    );
+                }
+                for id in p.agent_ids() {
+                    self.last_agent_updated_by_id
+                        .entry(id.clone())
+                        .and_modify(|prev| *prev = (*prev).max(seq))
+                        .or_insert(seq);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_superseded(&self, seq: i64, event_type: &str, meta: &CompactEventMeta) -> bool {
+        let Some(p) = meta.payload.0.as_ref() else {
+            return match event_type {
+                "core.message.delta" => self.has_any_message_completed,
+                _ => false,
+            };
+        };
+        match event_type {
+            "core.message.delta" => {
+                let msg_id = p
+                    .message_id
+                    .0
+                    .as_deref()
+                    .or(p.item_id.0.as_deref())
+                    .unwrap_or("");
+                if msg_id.is_empty() {
+                    self.has_any_message_completed
+                } else {
+                    self.completed_message_ids.contains(msg_id)
+                }
+            }
+            "core.tool.progress" => {
+                if p.resources.0 {
+                    false
+                } else {
+                    let tool_id = p.tool_id().unwrap_or("");
+                    !tool_id.is_empty()
+                        && self
+                            .last_tool_snapshot_by_tool
+                            .get(tool_id)
+                            .is_some_and(|snap_seq| seq < *snap_seq)
+                }
+            }
+            "core.reasoning.summary" if p.partial.0 => {
+                let item_id = p.item_id.0.as_deref().unwrap_or("");
+                if item_id.is_empty() {
+                    self.last_final_reasoning_seq
+                        .is_some_and(|final_seq| seq < final_seq)
+                } else {
+                    self.last_final_reasoning_by_item
+                        .get(item_id)
+                        .is_some_and(|final_seq| seq < *final_seq)
+                }
+            }
+            "core.agent.event" => {
+                if p.resources.0 {
+                    false
+                } else if let Some(ev) = p.event.0.as_ref() {
+                    let (origin, inner) = ev.unwrap_origin();
+                    let Some(inner) = inner else {
+                        return false;
+                    };
+                    match inner.kind.0.as_deref() {
+                        Some("delta") => {
+                            let item_id = inner.item_id.0.as_deref().unwrap_or("");
+                            if !item_id.is_empty() {
+                                self.completed_native_items
+                                    .contains(&(origin.clone(), item_id.to_owned()))
+                                    || (origin.is_empty() && self.completed_tools.contains(item_id))
+                            } else {
+                                origin.is_empty()
+                                    && (self.has_any_message_completed
+                                        || self
+                                            .last_final_reasoning_seq
+                                            .is_some_and(|final_seq| seq < final_seq))
+                            }
+                        }
+                        Some("item_updated") => {
+                            let id = inner.id.0.as_deref().unwrap_or("");
+                            if id.is_empty() {
+                                false
+                            } else {
+                                let key = (origin, id.to_owned());
+                                self.completed_native_items.contains(&key)
+                                    || self.last_updated_native.get(&key) != Some(&seq)
+                            }
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            "core.agent.updated" => {
+                if p.resources.0 {
+                    false
+                } else if self
+                    .last_full_agent_updated_seq
+                    .is_some_and(|last| seq < last)
+                {
+                    true
+                } else if !(p.patch.0 || p.delta.0) {
+                    false
+                } else {
+                    let ids = p.agent_ids();
+                    if ids.is_empty() {
+                        self.last_agent_updated_seq.is_some_and(|last| seq < last)
+                    } else {
+                        ids.iter().all(|id| {
+                            self.last_agent_updated_by_id
+                                .get(id)
+                                .is_some_and(|last| seq < *last)
+                        })
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn required_vacuum_disk_bytes(db_file_size: u64) -> u64 {
+    ((db_file_size as u128).saturating_mul(22).div_ceil(10)).min(u64::MAX as u128) as u64
+}
+
+#[cfg(unix)]
+fn available_disk_bytes_for(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    };
+    let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Some((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes_for(_path: &Path) -> Option<u64> {
+    None
+}
+
 fn decode(raw: String) -> rusqlite::Result<Value> {
     serde_json::from_str(&raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
@@ -1950,6 +3926,15 @@ fn get_locked(conn: &Connection, collection: &str, id: &str) -> rusqlite::Result
     )
     .optional()
 }
+fn put_raw_locked(
+    conn: &Connection,
+    collection: &str,
+    id: &str,
+    serialized: &str,
+) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO documents(collection,id,value) VALUES (?1,?2,?3) ON CONFLICT(collection,id) DO UPDATE SET value=excluded.value", params![collection,id,serialized])?;
+    Ok(())
+}
 fn put_locked(
     conn: &Connection,
     collection: &str,
@@ -1957,8 +3942,7 @@ fn put_locked(
     value: &Value,
 ) -> rusqlite::Result<()> {
     let value=seal_src_artifact(collection,value)?;
-    conn.execute("INSERT INTO documents(collection,id,value) VALUES (?1,?2,?3) ON CONFLICT(collection,id) DO UPDATE SET value=excluded.value", params![collection,id,value.to_string()])?;
-    Ok(())
+    put_raw_locked(conn, collection, id, &value.to_string())
 }
 
 #[cfg(test)]
@@ -2381,6 +4365,366 @@ mod tests {
         ).unwrap();
         assert_eq!(absent["actor_id"], json!("system"));
     }
+
+    #[test]
+    fn chat_event_zstd_roundtrip_and_turn_compaction_zero_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("muteki.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let tid = "thread-zstd-compact";
+        let large_text = "A".repeat(700);
+        let thread_doc = json!({
+            "thread": {"id": tid, "title": "t", "created_at": 1.0, "updated_at": 1.0},
+            "_pending_events": [
+                {"event_id": "e1", "stream_seq": 1, "event_type": "core.turn.started", "payload": {"thread_id": tid, "turn_id": "turn-1"}},
+                {"event_id": "e2", "stream_seq": 2, "event_type": "core.agent.event", "payload": {"thread_id": tid, "turn_id": "turn-1", "event": {"type": "delta", "item_id": "item-1", "text": large_text}}},
+                {"event_id": "e3", "stream_seq": 3, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-1", "text": "p1"}},
+                {"event_id": "e4", "stream_seq": 4, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-1", "text": "p2"}},
+                {"event_id": "e5", "stream_seq": 5, "event_type": "core.message.delta", "payload": {"thread_id": tid, "turn_id": "turn-1", "message_id": "msg-1", "text": "hi"}},
+                {"event_id": "e6", "stream_seq": 6, "event_type": "core.agent.event", "payload": {"thread_id": tid, "turn_id": "turn-1", "event": {"type": "item_completed", "id": "item-1", "text": "done"}}},
+                {"event_id": "e7", "stream_seq": 7, "event_type": "core.tool.completed", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-1", "output": "ok"}},
+                {"event_id": "e8", "stream_seq": 8, "event_type": "core.message.completed", "payload": {"thread_id": tid, "turn_id": "turn-1", "message_id": "msg-1", "text": "hi"}},
+                {"event_id": "e9", "stream_seq": 9, "event_type": "core.turn.completed", "payload": {"thread_id": tid, "turn_id": "turn-1"}}
+            ]
+        });
+        store
+            .chat_commit_with_documents(tid, &thread_doc, None, None, &[], &[])
+            .unwrap()
+            .unwrap();
+
+        let magic_count: i64 = {
+            let conn = store.connection.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE thread_id=?1 AND substr(CAST(payload AS BLOB),1,4)=X'28B52FFD'",
+                params![tid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(magic_count, 1);
+
+        let before = store.chat_events(tid, None, 0, i64::MAX as u64, 50).unwrap();
+        assert_eq!(before.len(), 9);
+        assert_eq!(before[1]["payload"]["event"]["text"], large_text);
+
+        let removed = store.compact_turn_events(tid, "turn-1").unwrap();
+        assert_eq!(removed, 4);
+
+        let after = store.chat_events(tid, None, 0, i64::MAX as u64, 50).unwrap();
+        let types: Vec<&str> = after.iter().filter_map(|v| v["event_type"].as_str()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "core.turn.started",
+                "core.agent.event",
+                "core.tool.completed",
+                "core.message.completed",
+                "core.turn.completed"
+            ]
+        );
+
+        let ops = store.operations_metrics("epoch-1").unwrap();
+        assert_eq!(ops["stream_gap_count"], 0);
+
+        store.put("agent_runtime_sessions", tid, &json!({"thread_id": tid})).unwrap();
+        store.put("chat_computer_dirs", tid, &json!({"dir": "/tmp/c"})).unwrap();
+        store.put("capability_bindings", tid, &json!({"thread_id": tid})).unwrap();
+        store.put("control_terminals", "term-1", &json!({"thread_id": tid})).unwrap();
+        store.put("control_watches", "watch-1", &json!({"watcher": tid})).unwrap();
+        assert!(store.purge_conversation(tid).unwrap());
+        assert!(store.get("agent_runtime_sessions", tid).unwrap().is_none());
+        assert!(store.get("chat_computer_dirs", tid).unwrap().is_none());
+        assert!(store.get("capability_bindings", tid).unwrap().is_none());
+        assert!(store.get("control_terminals", "term-1").unwrap().is_none());
+        assert!(store.get("control_watches", "watch-1").unwrap().is_none());
+        assert!(store.chat_events(tid, None, 0, i64::MAX as u64, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn turn_compaction_preserves_reasoning_partials_after_replacement_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("muteki.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let tid = "thread-reasoning-replace";
+        let thread_doc = json!({
+            "thread": {"id": tid, "title": "t", "created_at": 1.0, "updated_at": 1.0},
+            "_pending_events": [
+                {"event_id": "e1", "stream_seq": 1, "event_type": "core.turn.started", "payload": {"thread_id": tid, "turn_id": "turn-1"}},
+                {"event_id": "e2", "stream_seq": 2, "event_type": "core.reasoning.summary", "payload": {"thread_id": tid, "turn_id": "turn-1", "item_id": "r-1", "partial": true, "text": "old"}},
+                {"event_id": "e3", "stream_seq": 3, "event_type": "core.reasoning.summary", "payload": {"thread_id": tid, "turn_id": "turn-1", "item_id": "r-1", "partial": false, "text": "revised"}},
+                {"event_id": "e4", "stream_seq": 4, "event_type": "core.reasoning.summary", "payload": {"thread_id": tid, "turn_id": "turn-1", "item_id": "r-1", "partial": true, "text": " suffix"}},
+                {"event_id": "e5", "stream_seq": 5, "event_type": "core.turn.completed", "payload": {"thread_id": tid, "turn_id": "turn-1"}}
+            ]
+        });
+        store
+            .chat_commit_with_documents(tid, &thread_doc, None, None, &[], &[])
+            .unwrap()
+            .unwrap();
+
+        let removed = store.compact_turn_events(tid, "turn-1").unwrap();
+        assert_eq!(removed, 1);
+
+        let after = store.chat_events(tid, None, 0, i64::MAX as u64, 50).unwrap();
+        let reasoning_texts: Vec<&str> = after
+            .iter()
+            .filter(|v| v["event_type"] == "core.reasoning.summary")
+            .filter_map(|v| v["payload"]["text"].as_str())
+            .collect();
+        assert_eq!(reasoning_texts, vec!["revised", " suffix"]);
+    }
+
+    #[test]
+    fn turn_compaction_preserves_uncovered_tool_progress_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("muteki.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let tid = "thread-tool-chunks-interrupted";
+        let thread_doc = json!({
+            "thread": {"id": tid, "title": "t", "created_at": 1.0, "updated_at": 1.0},
+            "_pending_events": [
+                {"event_id": "e1", "stream_seq": 1, "event_type": "core.turn.started", "payload": {"thread_id": tid, "turn_id": "turn-1"}},
+                {"event_id": "e2", "stream_seq": 2, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-inc", "chunk": "A"}},
+                {"event_id": "e3", "stream_seq": 3, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-inc", "chunk": "B"}},
+                {"event_id": "e4", "stream_seq": 4, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-inc", "chunk": "C"}},
+                {"event_id": "e5", "stream_seq": 5, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-snap", "chunk": "old"}},
+                {"event_id": "e6", "stream_seq": 6, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-snap", "output": "revised"}},
+                {"event_id": "e7", "stream_seq": 7, "event_type": "core.tool.progress", "payload": {"thread_id": tid, "turn_id": "turn-1", "tool_call_id": "call-snap", "chunk": " tail"}},
+                {"event_id": "e8", "stream_seq": 8, "event_type": "core.turn.interrupted", "payload": {"thread_id": tid, "turn_id": "turn-1"}}
+            ]
+        });
+        store
+            .chat_commit_with_documents(tid, &thread_doc, None, None, &[], &[])
+            .unwrap()
+            .unwrap();
+
+        let removed = store.compact_turn_events(tid, "turn-1").unwrap();
+        assert_eq!(removed, 1);
+
+        let after = store.chat_events(tid, None, 0, i64::MAX as u64, 50).unwrap();
+        let inc_chunks: Vec<&str> = after
+            .iter()
+            .filter(|v| v["payload"]["tool_call_id"] == "call-inc")
+            .filter_map(|v| v["payload"]["chunk"].as_str())
+            .collect();
+        assert_eq!(inc_chunks, vec!["A", "B", "C"]);
+
+        let snap_events: Vec<(Option<&str>, Option<&str>)> = after
+            .iter()
+            .filter(|v| v["payload"]["tool_call_id"] == "call-snap")
+            .map(|v| (v["payload"]["output"].as_str(), v["payload"]["chunk"].as_str()))
+            .collect();
+        assert_eq!(snap_events, vec![(Some("revised"), None), (None, Some(" tail"))]);
+    }
+
+    #[test]
+    fn streaming_compaction_handles_multipage_agent_updates_and_preserves_zero_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("muteki.sqlite")).unwrap();
+        let tid = "thread-multipage-compact";
+        let mut events = Vec::new();
+        let mut sseq = 1u64;
+        events.push(json!({"event_id": format!("e-{sseq}"), "stream_seq": sseq, "event_type": "core.turn.started", "payload": {"thread_id": tid, "turn_id": "turn-1"}}));
+        sseq += 1;
+        for i in 0..300 {
+            events.push(json!({
+                "event_id": format!("e-{sseq}"),
+                "stream_seq": sseq,
+                "event_type": "core.agent.updated",
+                "payload": {"thread_id": tid, "turn_id": "turn-1", "patch": true, "agents": [{"agent_id": "agent-a", "activity": format!("step-a-{i}")}]}
+            }));
+            sseq += 1;
+            events.push(json!({
+                "event_id": format!("e-{sseq}"),
+                "stream_seq": sseq,
+                "event_type": "core.agent.updated",
+                "payload": {"thread_id": tid, "turn_id": "turn-1", "patch": true, "agents": [{"agent_id": "agent-b", "activity": format!("step-b-{i}")}]}
+            }));
+            sseq += 1;
+            events.push(json!({
+                "event_id": format!("e-{sseq}"),
+                "stream_seq": sseq,
+                "event_type": "core.message.delta",
+                "payload": {"thread_id": tid, "turn_id": "turn-1", "message_id": "msg-1", "text": "tok "}
+            }));
+            sseq += 1;
+        }
+        events.push(json!({"event_id": format!("e-{sseq}"), "stream_seq": sseq, "event_type": "core.message.completed", "payload": {"thread_id": tid, "turn_id": "turn-1", "message_id": "msg-1", "text": "done"}}));
+        sseq += 1;
+        events.push(json!({"event_id": format!("e-{sseq}"), "stream_seq": sseq, "event_type": "core.turn.completed", "payload": {"thread_id": tid, "turn_id": "turn-1"}}));
+
+        let doc = json!({
+            "thread": {"thread_id": tid, "title": "t"},
+            "event_watermark": 0,
+            "_pending_events": events,
+        });
+        let (committed, watermark) = store.chat_commit(tid, &doc).unwrap();
+        assert_eq!(committed.len(), 903);
+        let saved = store.get("conversation_threads", tid).unwrap().unwrap();
+        assert!(saved.get("_pending_events").is_none());
+        assert_eq!(saved["event_watermark"], watermark);
+
+        let changes = store.compact_turn_events(tid, "turn-1").unwrap();
+        assert_eq!(changes, 898);
+
+        let after = store.chat_events(tid, None, 0, i64::MAX as u64, 100).unwrap();
+        assert_eq!(after.len(), 5);
+        assert_eq!(after[0]["event_type"], "core.turn.started");
+        assert_eq!(after[1]["event_type"], "core.agent.updated");
+        assert_eq!(after[1]["payload"]["agents"][0]["agent_id"], "agent-a");
+        assert_eq!(after[1]["payload"]["agents"][0]["activity"], "step-a-299");
+        assert_eq!(after[2]["event_type"], "core.agent.updated");
+        assert_eq!(after[2]["payload"]["agents"][0]["agent_id"], "agent-b");
+        assert_eq!(after[2]["payload"]["agents"][0]["activity"], "step-b-299");
+        assert_eq!(after[3]["event_type"], "core.message.completed");
+        assert_eq!(after[4]["event_type"], "core.turn.completed");
+
+        let ops = store.operations_metrics("epoch-1").unwrap();
+        assert_eq!(ops["stream_gap_count"], 0);
+    }
+
+    #[test]
+    fn zstd_thread_local_decodes_both_bulk_and_legacy_stream_frames() {
+        let large = "B".repeat(256 * 1024);
+        let bulk_val = encode_chat_event_payload(&large);
+        let rusqlite::types::Value::Blob(bulk_blob) = bulk_val else {
+            panic!("expected zstd blob");
+        };
+        assert_eq!(
+            decode_chat_event_raw(rusqlite::types::ValueRef::Blob(&bulk_blob)).unwrap(),
+            large
+        );
+        let legacy_blob = zstd::encode_all(large.as_bytes(), 3).unwrap();
+        assert_eq!(
+            decode_chat_event_raw(rusqlite::types::ValueRef::Blob(&legacy_blob)).unwrap(),
+            large
+        );
+    }
+
+    #[test]
+    fn seal_src_artifact_borrows_without_cloning_when_not_needed() {
+        let normal = json!({"thread": {"id": "t1"}, "messages": [{"text": "hello"}]});
+        let out = seal_src_artifact("conversation_threads", &normal).unwrap();
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(out.as_ref(), &normal));
+
+        let already_sealed = json!({"data": "aGVsbG8=", "sha256": "abc"});
+        let out2 = seal_src_artifact("src_artifacts", &already_sealed).unwrap();
+        assert!(matches!(out2, Cow::Borrowed(_)));
+
+        let unsealed = json!({"data": "aGVsbG8="});
+        let out3 = seal_src_artifact("src_artifacts", &unsealed).unwrap();
+        assert!(matches!(out3, Cow::Owned(_)));
+        assert!(out3["sha256"].is_string());
+        assert_eq!(out3["integrity_version"], 1);
+    }
+
+    #[test]
+    fn slim_conversation_summary_cache_strips_bloat_and_preserves_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("summary.sqlite")).unwrap();
+        let huge = "X".repeat(8192);
+        let doc = json!({
+            "thread": {
+                "thread_id": "t-parent",
+                "title": "Parent",
+                "state": {
+                    "status": "running",
+                    "lineage": {"parent_thread_id": "t-root", "root_thread_id": "t-root"},
+                    "agents": {
+                        "revision": 2,
+                        "agents": [
+                            {"agent_id": "native-1", "status": "running", "origin": "provider_native", "activity": huge, "request": huge, "result": huge}
+                        ]
+                    },
+                    "subagents": [
+                        {"agent_id": "child-1", "thread_id": "child-1", "title": "Worker", "status": "running", "origin": "app_owned", "request": huge, "result": huge}
+                    ],
+                    "subagent_report": {
+                        "state": "expected",
+                        "last_report": {"id": "rep-0", "text": huge},
+                        "pending_delivery": {"id": "rep-1", "text": huge},
+                        "pending_reports": [{"id": "rep-2", "text": huge}]
+                    }
+                }
+            },
+            "runtime_epoch": "ep-1",
+            "runtime": {"adapter_id": "codex", "instance_id": "i1", "model": "m1"},
+            "messages": [{"text": "last msg"}]
+        });
+        store.put("conversation_threads", "t-parent", &doc).unwrap();
+
+        assert_eq!(store.conversation_thread_ids_by_parent("t-root").unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_by_root("t-root").unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_with_native_agents().unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_with_pending_subagent_reports().unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_for_subagent_recovery().unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_referencing_child("child-1").unwrap(), vec!["t-parent"]);
+        assert_eq!(store.conversation_thread_ids_referencing_child("native-1").unwrap(), vec!["t-parent"]);
+        assert_eq!(
+            store.conversation_lineage_edges().unwrap(),
+            vec![("t-parent".into(), "t-root".into(), vec!["child-1".into()])]
+        );
+        assert_eq!(
+            store.active_turn_threads("ep-1").unwrap(),
+            vec![("t-parent".into(), "Parent".into())]
+        );
+
+        let summaries = store.conversation_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let serialized = summaries[0].to_string();
+        assert!(serialized.len() < 2048, "summary should strip multi-KB bloat, got {} bytes", serialized.len());
+        assert!(summaries[0]["thread"]["state"]["subagent_report"].get("last_report").is_none());
+        assert_eq!(summaries[0]["thread"]["state"]["subagent_report"]["pending_delivery"]["id"], "rep-1");
+        assert!(summaries[0]["thread"]["state"]["subagent_report"]["pending_delivery"].get("text").is_none());
+        assert_eq!(summaries[0]["thread"]["state"]["agents"]["agents"][0]["agent_id"], "native-1");
+        assert!(summaries[0]["thread"]["state"]["agents"]["agents"][0].get("activity").is_none());
+    }
+
+    #[test]
+    fn reclaim_sqlite_space_skips_full_vacuum_when_disk_space_below_2_2x() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_vacuum.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE t(x BLOB);").unwrap();
+            let blob = vec![0x42u8; 32 * 1024];
+            let tx = conn.unchecked_transaction().unwrap();
+            for _ in 0..700 {
+                tx.execute("INSERT INTO t(x) VALUES(?1)", [&blob]).unwrap();
+            }
+            tx.commit().unwrap();
+            conn.execute("DELETE FROM t", []).unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let skipped = store
+            .reclaim_sqlite_space_with_available(true, Some(Some(1024)))
+            .unwrap();
+        assert_eq!(skipped["mode"], "skipped_low_disk");
+        let required = skipped["required_disk_bytes"].as_u64().unwrap();
+        assert!(required > skipped["db_file_size"].as_u64().unwrap() * 2);
+
+        let ran = store
+            .reclaim_sqlite_space_with_available(true, Some(Some(required)))
+            .unwrap();
+        assert_eq!(ran["mode"], "full_vacuum");
+    }
+
+    #[test]
+    fn src_effect_receipts_queries_filter_in_sqlite() {
+        let store = Store::open(":memory:").unwrap();
+        store.put("src_domain_effect_receipts", "e1", &json!({"command_id": "cmd-1", "state": "completed", "created_at": "2026-01-01T00:00:01Z"})).unwrap();
+        store.put("src_domain_effect_receipts", "e2", &json!({"command_id": "cmd-2", "state": "failed", "created_at": "2026-01-01T00:00:03Z"})).unwrap();
+        store.put("src_domain_effect_receipts", "e3", &json!({"command_id": "cmd-1", "state": "failed", "created_at": "2026-01-01T00:00:02Z"})).unwrap();
+
+        let for_cmd1 = store.src_effect_receipts_for_command("cmd-1").unwrap();
+        assert_eq!(for_cmd1.len(), 2);
+        let failed = store.src_effect_receipts_filtered(&["failed"], 10).unwrap();
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0]["created_at"], "2026-01-01T00:00:03Z");
+        let limited = store.src_effect_receipts_filtered(&[], 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0]["created_at"], "2026-01-01T00:00:03Z");
+    }
 }
 
 fn enrich_competition_event(conn:&Connection,event:&mut Value)->rusqlite::Result<()>{
@@ -2411,11 +4755,14 @@ fn document_transaction(conn:&mut Connection,behavior:rusqlite::TransactionBehav
 struct DocumentRollback<'a>{store:&'a Store,name:String,outer:bool,armed:bool}
 impl Drop for DocumentRollback<'_>{fn drop(&mut self){if self.armed{if let Ok(mut batches)=self.store.post_commit.lock(){batches.pop();}if let Ok(conn)=self.store.connection.lock(){let sql=if self.outer{"ROLLBACK".into()}else{format!("ROLLBACK TO {}; RELEASE {}",self.name,self.name)};let _=conn.execute_batch(&sql);}}}}
 
-fn seal_src_artifact(collection:&str,value:&Value)->rusqlite::Result<Value>{
-    let mut value=value.clone();
+pub fn seal_src_artifact<'a>(collection:&str,value:&'a Value)->rusqlite::Result<Cow<'a, Value>>{
     if collection=="src_artifacts"&&value["sha256"].is_null(){
         use base64::Engine;use sha2::{Digest,Sha256};
-        let raw=base64::engine::general_purpose::STANDARD.decode(value["data"].as_str().ok_or(rusqlite::Error::InvalidQuery)?).map_err(|_|rusqlite::Error::InvalidQuery)?;
-        value["sha256"]=json!(format!("{:x}",Sha256::digest(&raw)));value["integrity_version"]=json!(1);
-    }Ok(value)
+        let mut owned=value.clone();
+        let raw=base64::engine::general_purpose::STANDARD.decode(owned["data"].as_str().ok_or(rusqlite::Error::InvalidQuery)?).map_err(|_|rusqlite::Error::InvalidQuery)?;
+        owned["sha256"]=json!(format!("{:x}",Sha256::digest(&raw)));owned["integrity_version"]=json!(1);
+        Ok(Cow::Owned(owned))
+    } else {
+        Ok(Cow::Borrowed(value))
+    }
 }

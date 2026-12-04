@@ -774,7 +774,7 @@ fn apply() -> Result<Value, UpdateError> {
         update_runner::patch(
             &file,
             json!({"phase": "waiting-for-owner", "ownerPid": std::process::id(),
-                "backendPort": backend::backend_port(), "uiOrigin": backend::ui_origin()?}),
+                "backendPort": 0, "uiOrigin": backend::ui_origin()?}),
         )?;
         let log = std::fs::OpenOptions::new()
             .create(true)

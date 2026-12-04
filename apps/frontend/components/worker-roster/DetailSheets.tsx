@@ -201,7 +201,7 @@ function SeatBinding({
         </div>
         {discovery ? (
           <p className={cn("flex items-start gap-1.5 text-cx-xs", discovery.ok ? "text-cx-success" : "text-cx-danger")}>
-            <Icon name={discovery.ok ? "check" : "alert"} size={13} className="mt-0.5 shrink-0" />{discovery.detail}
+            <Icon name={discovery.ok ? "check" : "alert"} size={14} className="mt-0.5 shrink-0" />{discovery.detail}
           </p>
         ) : null}
       </Group>

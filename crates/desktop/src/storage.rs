@@ -6,7 +6,6 @@ use std::{
         unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
 fn private_dir(path: &Path) -> Result<(), String> {
@@ -53,7 +52,7 @@ pub fn installed_root() -> Result<PathBuf, String> {
 
 /// Runs before starting the service. An unfinished import is retried, never
 /// mistaken for a successful first launch. No existing Rust database is merged.
-pub fn prepare_legacy(state: &Path, server: &Path) -> Result<(), String> {
+pub fn prepare_legacy(state: &Path) -> Result<(), String> {
     let home = std::env::var_os("HOME").ok_or("HOME is unavailable")?;
     let app = PathBuf::from(home).join("Library/Application Support/Muteki");
     let source = app.join("environments/stable");
@@ -122,27 +121,9 @@ pub fn prepare_legacy(state: &Path, server: &Path) -> Result<(), String> {
         record["snapshot_complete"] = serde_json::json!(true);
         write_record(&journal, &record)?;
     }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(state.join("desktop-migration.log"))
-        .map_err(|e| e.to_string())?;
-    let status = crate::shell_env::command(server)
-        .arg("--state-dir")
-        .arg(state)
-        .arg("--import-from")
-        .arg(&backup)
-        .arg("--import-only")
-        .current_dir(state)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
+    if let Err(error) = muteki_server::engine::run_import(state, &backup) {
         return Err(format!(
-            "Legacy migration failed ({status}); original and backup are preserved. See desktop-migration.log in {}",
+            "Legacy migration failed ({error}); original and backup are preserved. See desktop-migration.log in {}",
             state.display()
         ));
     }
@@ -163,35 +144,6 @@ fn write_record(path: &Path, record: &serde_json::Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     fs::rename(&temp, path).map_err(|e| e.to_string())
-}
-
-/// Next's standalone server writes route/image caches relative to server.js.
-/// Run a per-package copy outside the signed, read-only application bundle.
-pub fn frontend_cache(resources: &Path) -> Result<PathBuf, String> {
-    let id = fs::read_to_string(resources.join("frontend-build-id"))
-        .map_err(|e| format!("Missing frontend build identity: {e}"))?;
-    uuid::Uuid::parse_str(&id).map_err(|e| format!("Invalid frontend build identity: {e}"))?;
-    let home = std::env::var_os("HOME").ok_or("HOME is unavailable")?;
-    let root = PathBuf::from(home).join("Library/Caches/Muteki/frontend");
-    private_dir(&root)?;
-    let _lock = lock(&root.join("prepare.lock"))?;
-    let target = root.join(id.trim());
-    if !target.exists() {
-        let pending = root.join(format!("{}.pending", id.trim()));
-        if pending.exists() {
-            fs::remove_dir_all(&pending).map_err(|e| e.to_string())?;
-        }
-        let status = crate::shell_env::command("/usr/bin/ditto")
-            .arg(resources.join("frontend"))
-            .arg(&pending)
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("Cannot prepare frontend cache: {status}"));
-        }
-        fs::rename(&pending, &target).map_err(|e| e.to_string())?;
-    }
-    Ok(target)
 }
 
 fn tree_digest(root: &Path) -> Result<String, String> {
@@ -246,40 +198,4 @@ fn tree_digest(root: &Path) -> Result<String, String> {
     let mut hash = Sha256::new();
     visit(root, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
-}
-
-/// Keep both origins stable across launches: WebKit storage, drafts and local
-/// connection credentials are scoped to these origins.
-pub fn service_ports(state: &Path) -> Result<(u16, u16), String> {
-    let directory = state.join("desktop");
-    private_dir(&directory)?;
-    let path = directory.join("service-ports.json");
-    if path.exists() {
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        let port = |name: &str| {
-            value[name]
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0)
-                .ok_or_else(|| format!("Invalid saved {name} service port"))
-        };
-        let ports = (port("backend")?, port("frontend")?);
-        if value["version"] != 1 || ports.0 == ports.1 {
-            return Err("Invalid saved desktop service ports".into());
-        }
-        return Ok(ports);
-    }
-    let backend = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
-    let frontend = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
-    let ports = (
-        backend.local_addr().map_err(|e| e.to_string())?.port(),
-        frontend.local_addr().map_err(|e| e.to_string())?.port(),
-    );
-    write_record(
-        &path,
-        &serde_json::json!({"version":1,"backend":ports.0,"frontend":ports.1}),
-    )?;
-    Ok(ports)
 }

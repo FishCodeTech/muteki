@@ -16,13 +16,15 @@ use agent::{
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Receives each `core.*` event in order; it stages the event on the document.
 pub type Sink<'a> = dyn FnMut(&mut Value, &str, Value) + 'a;
 
 const TOOL_OUTPUT_SUMMARY_CHARS: usize = 2000;
+const COMMAND_OUTPUT_BUFFER_MAX_BYTES: usize = 256 * 1024;
+const AGENT_ACTIVITY_THROTTLE: Duration = Duration::from_millis(250);
 const EXPIRED_AT_TURN_END: &str = "回合已结束，待审请求已过期";
 const EXPIRED_AT_SESSION_CLOSE: &str = "Runtime 会话已关闭，待审请求已过期";
 
@@ -134,6 +136,7 @@ pub struct Translator {
     idle_items: Vec<String>,
     /// Wall-clock start of the foreground turn, for the model/tool time split.
     turn_started: Option<Instant>,
+    agent_activity: HashMap<String, (String, String, Instant)>,
 }
 
 /// How a streamed text moved from what was already shown.
@@ -356,6 +359,13 @@ pub(crate) fn usage_json(usage: &TokenUsage) -> Value {
         "duration_ms": usage.duration_ms,
         "token_coverage": if usage.input_tokens.is_some() || usage.output_tokens.is_some() { "reported" } else { "unknown" },
     })
+}
+
+pub(crate) fn clear_background_tasks(doc: &mut Value) {
+    state(doc)["background_tasks"] = json!(0);
+    state(doc)["background_task_list"] = json!([]);
+    doc["native_session"]["background_tasks"] = json!(0);
+    doc["native_session"]["background_task_list"] = json!([]);
 }
 
 fn state(doc: &mut Value) -> &mut Value {
@@ -624,7 +634,30 @@ impl Translator {
             trailing_turn_end: None,
             idle_items: Vec::new(),
             turn_started: None,
+            agent_activity: HashMap::new(),
         }
+    }
+
+    fn cap_text_tail_bytes(text: &mut String, max_bytes: usize) {
+        if text.len() <= max_bytes {
+            return;
+        }
+        let mut cut = text.len() - max_bytes;
+        while cut < text.len() && !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text.drain(..cut);
+    }
+
+    fn prune_terminal_agent(&mut self, agent_id: &str) {
+        let stripped = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        self.agent_activity.remove(stripped);
+        self.items.retain(|_, item| {
+            item.parent
+                .as_deref()
+                .map(|p| p.strip_prefix("agent:").unwrap_or(p))
+                != Some(stripped)
+        });
     }
 
     pub fn identity(&self) -> &Identity {
@@ -672,6 +705,12 @@ impl Translator {
         match event {
             AgentEvent::ProcessStarted {pid} => {doc["native_session"]["process_group"]=json!(pid);}
             AgentEvent::NativeAgentUpdate { mut patch } => {
+                let terminal_agent = matches!(
+                    patch["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled" | "canceled" | "interrupted" | "declined")
+                )
+                .then(|| patch["agent_id"].as_str().map(str::to_owned))
+                .flatten();
                 patch["turn_id"] = json!(self.turn(doc));
                 patch["origin"] = json!("provider_native");
                 patch["is_agent"] = json!(true);
@@ -679,6 +718,9 @@ impl Translator {
                 match crate::chat_core::inject_agents(doc, &payload, &now()) {
                     Ok(events) => for (kind, body) in events { self.send(doc, emit, kind, body); },
                     Err((code, message)) => self.runtime_error(doc, emit, code, message),
+                }
+                if let Some(agent_id) = terminal_agent {
+                    self.prune_terminal_agent(&agent_id);
                 }
             }
             AgentEvent::RuntimeOperationResult{..}=>{},
@@ -734,11 +776,11 @@ impl Translator {
                 self.routed_agent = previous_agent;
             }
             AgentEvent::BackgroundTasksChanged { count } => {
-                state(doc)["background_tasks"] = json!(count);
-                doc["native_session"]["background_tasks"] = json!(count);
                 if count == 0 {
-                    state(doc)["background_task_list"] = json!([]);
-                    doc["native_session"]["background_task_list"] = json!([]);
+                    clear_background_tasks(doc);
+                } else {
+                    state(doc)["background_tasks"] = json!(count);
+                    doc["native_session"]["background_tasks"] = json!(count);
                 }
                 self.send(doc, emit, "core.session.background.updated", json!({"count":count}));
             }
@@ -1063,6 +1105,46 @@ impl Translator {
         }
         let wall_ms = self.turn_started.take().map(|start| start.elapsed().as_millis() as u64);
         self.send(doc, emit, "core.turn.timing", json!({"turn_id":turn,"tool_ms":tool_ms,"wall_ms":wall_ms}));
+        let background_running =
+            doc["native_session"]["background_tasks"].as_u64().unwrap_or(0) > 0
+                && status == "completed";
+        let active_agents: HashSet<String> = doc["thread"]["state"]["agents"]["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                matches!(
+                    row["status"].as_str(),
+                    Some("running" | "pending" | "waiting")
+                )
+            })
+            .filter_map(|row| row["agent_id"].as_str().map(str::to_owned))
+            .collect();
+        let idle_set: HashSet<String> = self.idle_items.iter().cloned().collect();
+        self.items.retain(|id, item| {
+            if idle_set.contains(id) {
+                return true;
+            }
+            if !item.open {
+                return false;
+            }
+            match item.parent.as_deref() {
+                None => background_running && item.role == Role::Tool && item.turn == turn,
+                Some(parent) => {
+                    let parent_id = parent.strip_prefix("agent:").unwrap_or(parent);
+                    active_agents.contains(parent_id)
+                }
+            }
+        });
+        self.idle_items.retain(|id| self.items.contains_key(id));
+        self.agent_activity
+            .retain(|agent_id, _| active_agents.contains(agent_id));
+        self.automatic.clear();
+        if self.items.is_empty() && active_agents.is_empty() && !background_running {
+            self.native_origins.clear();
+        } else {
+            self.native_origins.retain(|_, origin_turn| origin_turn != &turn);
+        }
         effects.outcomes.push(Outcome::TurnEnded { turn_id: turn, status, usage, error });
     }
 
@@ -1211,7 +1293,11 @@ impl Translator {
     }
 
     fn item(&mut self, doc: &mut Value, emit: &mut Sink, item: ThreadItem, completed: bool) {
+        let mut terminal_subagent = None;
         if let ItemContent::Subagent { agent_type, description, status, summary, model, effort } = &item.content {
+            if completed || *status != ItemStatus::InProgress {
+                terminal_subagent = Some(item.id.clone());
+            }
             let patch = json!({
                 "agent_id": item.id, "call_id": item.id, "parent_id": item.parent_item_id,
                 "origin": "provider_native", "is_agent": true, "title": agent_type,
@@ -1238,6 +1324,9 @@ impl Translator {
                     self.tool(doc, emit, &item.id, item.parent_item_id.clone(), view, completed);
                 }
             }
+        }
+        if let Some(subagent_id) = terminal_subagent {
+            self.prune_terminal_agent(&subagent_id);
         }
     }
 
@@ -1267,8 +1356,9 @@ impl Translator {
                     return;
                 }
                 item.text.push_str(&text);
-                let (parent, name, output, turn) = (item.parent.clone(), item.name.clone(), item.text.clone(), item.turn.clone());
-                Self::upsert_tool(doc, &turn, &item_id, &name, "running", &output);
+                Self::cap_text_tail_bytes(&mut item.text, COMMAND_OUTPUT_BUFFER_MAX_BYTES);
+                let (parent, name, turn) = (item.parent.clone(), item.name.clone(), item.turn.clone());
+                Self::upsert_tool(doc, &turn, &item_id, &name, "running", &item.text);
                 let mut payload = json!({"turn_id":turn,"tool_call_id":item_id,"call_id":item_id,"name":name,"tool":name,"chunk":text,"status":"running"});
                 if let Some(parent) = parent {
                     payload["agent_id"] = json!(parent);
@@ -1293,12 +1383,74 @@ impl Translator {
     ) {
         if parent.is_some() || self.routed_agent.is_some() {
             if role == Role::Reasoning { return; }
-            let agent=self.routed_agent.clone().or(parent).unwrap();
-            let id=agent.strip_prefix("agent:").unwrap_or(&agent);
-            let previous=doc["thread"]["state"]["agents"]["agents"].as_array().into_iter().flatten().find(|row|row["agent_id"]==id).cloned().unwrap_or(Value::Null);
-            let activity=if is_delta{format!("{}{}",previous["activity"].as_str().unwrap_or(""),text)}else{text.to_owned()};
-            let patch=json!({"agent_id":id,"turn_id":self.item_turn(doc,item_id,Some(&agent)),"activity":activity,"message_id":item_id});
-            if let Ok(events)=crate::chat_core::inject_agents(doc,&json!({"source":"runtime","adapter_id":self.identity.adapter_id,"patch":true,"agents":[patch]}),&now()){for(kind,payload)in events{self.send(doc,emit,kind,payload);}}
+            let agent = self.routed_agent.clone().or(parent).unwrap();
+            let id = agent.strip_prefix("agent:").unwrap_or(&agent);
+            let previous = doc["thread"]["state"]["agents"]["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["agent_id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null);
+            let prev_doc_activity = previous["activity"].as_str().unwrap_or("");
+            let prev_doc_msg_id = previous["message_id"].as_str().unwrap_or("");
+            let now_inst = Instant::now();
+            let (activity, should_emit) = if let Some((cached_item, cached_text, last_emit)) =
+                self.agent_activity.get_mut(id)
+            {
+                let item_changed = cached_item != item_id;
+                if item_changed {
+                    *cached_item = item_id.to_owned();
+                    cached_text.clear();
+                }
+                if is_delta {
+                    cached_text.push_str(text);
+                } else {
+                    *cached_text = text.to_owned();
+                }
+                let bounded = crate::chat_core::truncate_tail_utf8(
+                    cached_text,
+                    crate::chat_core::AGENT_ACTIVITY_MAX_CHARS,
+                    crate::chat_core::AGENT_ACTIVITY_MAX_BYTES,
+                );
+                *cached_text = bounded.clone();
+                let emit_now = completed
+                    || item_changed
+                    || last_emit.elapsed() >= AGENT_ACTIVITY_THROTTLE;
+                if emit_now {
+                    *last_emit = now_inst;
+                }
+                (bounded, emit_now)
+            } else {
+                let raw = if is_delta {
+                    format!("{prev_doc_activity}{text}")
+                } else {
+                    text.to_owned()
+                };
+                let bounded = crate::chat_core::truncate_tail_utf8(
+                    &raw,
+                    crate::chat_core::AGENT_ACTIVITY_MAX_CHARS,
+                    crate::chat_core::AGENT_ACTIVITY_MAX_BYTES,
+                );
+                self.agent_activity.insert(
+                    id.to_owned(),
+                    (item_id.to_owned(), bounded.clone(), now_inst),
+                );
+                (bounded, true)
+            };
+            if !should_emit || (activity == prev_doc_activity && prev_doc_msg_id == item_id) {
+                return;
+            }
+            let patch = json!({"agent_id":id,"turn_id":self.item_turn(doc,item_id,Some(&agent)),"activity":activity,"message_id":item_id});
+            if let Ok(events) = crate::chat_core::inject_agents(
+                doc,
+                &json!({"source":"runtime","adapter_id":self.identity.adapter_id,"patch":true,"agents":[patch]}),
+                &now(),
+            ) {
+                for (kind, payload) in events {
+                    self.send(doc, emit, kind, payload);
+                }
+            }
             return;
         }
         self.note_item(doc, item_id, parent.as_deref());
@@ -1337,27 +1489,35 @@ impl Translator {
             entry.open = false;
             entry.ended = Some(Instant::now());
         }
-        let full = entry.text.clone();
         let elapsed = entry.started.elapsed().as_millis() as u64;
         let turn = entry.turn.clone();
         let stable_message_id = entry.message_id.clone();
         match role {
             Role::Assistant => {
                 let message_id = stable_message_id.unwrap_or_else(|| Self::message_id(&turn, item_id));
-                if !full.is_empty() {
-                    Self::upsert_message(doc, &turn, &message_id, item_id, &full, if completed { "completed" } else { "streaming" });
+                if !entry.text.is_empty() {
+                    Self::upsert_message(doc, &turn, &message_id, item_id, &entry.text, if completed { "completed" } else { "streaming" });
                 }
+                let completed_text = if completed && !entry.text.trim().is_empty() {
+                    Some(std::mem::take(&mut entry.text))
+                } else {
+                    if completed {
+                        entry.text = String::new();
+                    }
+                    None
+                };
                 match change {
                     Some(Growth::Append(chunk)) => self.send(doc, emit, "core.message.delta", json!({"turn_id":turn,"role":"assistant","text":chunk,"message_id":message_id,"item_id":item_id})),
                     Some(Growth::Replace(full)) => self.send(doc, emit, "core.message.delta", json!({"turn_id":turn,"role":"assistant","text":full,"message_id":message_id,"item_id":item_id,"replace":true})),
                     None => {}
                 }
-                if completed && !full.trim().is_empty() {
+                if let Some(full) = completed_text {
                     self.send(doc, emit, "core.message.completed", json!({"turn_id":turn,"role":"assistant","text":full,"message_id":message_id,"item_id":item_id}));
                 }
             }
             Role::Reasoning => {
                 if completed {
+                    let full = std::mem::take(&mut entry.text);
                     if !full.is_empty() {
                         self.send(doc, emit, "core.reasoning.summary", json!({"turn_id":turn,"text":full,"reasoning_summary":full,"channel":"thinking","partial":false,"item_id":item_id,"duration_ms":elapsed}));
                     }
@@ -1480,13 +1640,28 @@ impl Translator {
         if let Some(model) = &view.model {
             base["model"] = json!(model);
         }
-        let previous = item.text.clone();
-        if let Some(output) = &view.output {
-            if !(output.len() < previous.len() && previous.starts_with(output.as_str())) {
-                item.text = output.clone();
+        let delta_change = if terminal {
+            if let Some(output) = &view.output {
+                if !(output.len() < item.text.len() && item.text.starts_with(output.as_str())) {
+                    item.text = output.clone();
+                }
             }
-        }
-        let output = item.text.clone();
+            None
+        } else {
+            let change = match &view.output {
+                Some(output)
+                    if !(output.len() < item.text.len() && item.text.starts_with(output.as_str())) =>
+                {
+                    let c = growth(&item.text, output);
+                    if c.is_some() {
+                        item.text = output.clone();
+                    }
+                    c
+                }
+                _ => None,
+            };
+            change
+        };
         let duration = item.started.elapsed().as_millis() as u64;
         if terminal {
             item.open = false;
@@ -1497,13 +1672,15 @@ impl Translator {
             (true, ItemStatus::InProgress) => "completed",
             (true, status) => tool_status(status),
         };
-        Self::upsert_tool(doc, &turn, id, &view.name, status, &output);
+        Self::upsert_tool(doc, &turn, id, &view.name, status, &item.text);
+        let text_non_empty = !item.text.is_empty();
+        let terminal_output = terminal.then(|| std::mem::take(&mut item.text));
         if fresh {
             let mut payload = base.clone();
             payload["status"] = json!("running");
             self.send(doc, emit, "core.tool.started", payload);
         }
-        if terminal {
+        if let Some(output) = terminal_output {
             let mut payload = base;
             payload["status"] = json!(status);
             payload["output"] = json!(output);
@@ -1517,8 +1694,8 @@ impl Translator {
             if status == "completed" {
                 self.track_schedule(doc, emit, &turn, &view.name, &input, &output);
             }
-        } else if !fresh || !output.is_empty() {
-            match growth(&previous, &output) {
+        } else if !fresh || text_non_empty {
+            match delta_change {
                 Some(Growth::Append(chunk)) => {
                     let mut payload = base;
                     payload["status"] = json!("running");
@@ -1806,7 +1983,7 @@ mod tests {
     }
 
     fn exec_request(id: &str) -> ApprovalRequest {
-        ApprovalRequest {native_execution: None, tool_call_id: None,
+        ApprovalRequest {native_execution: None, tool_call_id: None, 
             id: id.into(),
             turn_id: None,
             parent_item_id: None,
@@ -2209,5 +2386,116 @@ mod tests {
         assert_eq!(h.kinds()[0], "core.session.started");
         assert_eq!(h.kinds().last().copied(), Some("core.session.closed"));
         assert!(matches!(h.effects.outcomes.last(), Some(Outcome::SessionClosed { resume_available: true, .. })));
+    }
+
+    #[test]
+    fn subagent_activity_is_bounded_throttled_and_command_output_is_capped() {
+        let mut h = Harness::new("supervised");
+        h.apply(AgentEvent::TurnStarted { turn_id: "native-1".into() });
+        h.apply(AgentEvent::ItemStarted(item(
+            "sub-1",
+            ItemContent::Subagent {
+                agent_type: "research".into(),
+                description: "task".into(),
+                status: ItemStatus::InProgress,
+                summary: None,
+                model: None,
+                effort: None,
+            },
+        )));
+        h.events.clear();
+
+        for i in 0..50 {
+            h.apply(AgentEvent::Origin {
+                turn_id: "native-1".into(),
+                agent_id: Some("sub-1".into()),
+                event: Box::new(AgentEvent::Delta {
+                    item_id: "msg-1".into(),
+                    kind: DeltaKind::AssistantText,
+                    text: format!("中文段{i:02}-{}", "a".repeat(120)),
+                }),
+            });
+        }
+        let delta_updates = h
+            .events
+            .iter()
+            .filter(|(k, _)| k == "core.agent.updated")
+            .count();
+        assert_eq!(delta_updates, 1, "rapid deltas within throttle window should emit once");
+
+        let huge_final = format!("{}-TAIL_MARKER", "汉".repeat(2000));
+        h.apply(AgentEvent::Origin {
+            turn_id: "native-1".into(),
+            agent_id: Some("sub-1".into()),
+            event: Box::new(AgentEvent::ItemCompleted(ThreadItem {
+                id: "msg-1".into(),
+                parent_item_id: Some("sub-1".into()),
+                content: ItemContent::AssistantMessage { text: huge_final },
+            })),
+        });
+        let stored_activity = h.doc["thread"]["state"]["agents"]["agents"][0]["activity"]
+            .as_str()
+            .unwrap();
+        assert!(stored_activity.ends_with("-TAIL_MARKER"));
+        assert!(stored_activity.len() <= crate::chat_core::AGENT_ACTIVITY_MAX_BYTES);
+        assert!(stored_activity.chars().count() <= crate::chat_core::AGENT_ACTIVITY_MAX_CHARS);
+
+        let chunk = "Z".repeat(64 * 1024);
+        for _ in 0..8 {
+            h.apply(AgentEvent::Delta {
+                item_id: "cmd-1".into(),
+                kind: DeltaKind::CommandOutput,
+                text: chunk.clone(),
+            });
+        }
+        assert!(
+            h.translator.items["cmd-1"].text.len() <= COMMAND_OUTPUT_BUFFER_MAX_BYTES,
+            "cmd-1 buffer exceeded cap: {}",
+            h.translator.items["cmd-1"].text.len()
+        );
+    }
+
+    #[test]
+    fn end_turn_and_terminal_subagent_clean_up_translator_items() {
+        let mut h = Harness::new("supervised");
+        h.apply(AgentEvent::TurnStarted { turn_id: "native-t1".into() });
+        h.apply(AgentEvent::ItemStarted(item(
+            "sub-1",
+            ItemContent::Subagent {
+                agent_type: "research".into(),
+                description: "task".into(),
+                status: ItemStatus::InProgress,
+                summary: None,
+                model: None,
+                effort: None,
+            },
+        )));
+        h.apply(AgentEvent::ItemStarted(ThreadItem {
+            id: "sub-tool-orphan".into(),
+            parent_item_id: Some("sub-1".into()),
+            content: command(ItemStatus::InProgress, "", None),
+        }));
+        assert!(h.translator.items.contains_key("sub-tool-orphan"));
+
+        h.apply(AgentEvent::NativeAgentUpdate {
+            patch: json!({"agent_id": "sub-1", "status": "completed"}),
+        });
+        assert!(!h.translator.items.contains_key("sub-tool-orphan"));
+
+        h.apply(AgentEvent::ItemStarted(ThreadItem {
+            id: "stale-orphan".into(),
+            parent_item_id: Some("gone-agent".into()),
+            content: command(ItemStatus::InProgress, "", None),
+        }));
+        h.apply(AgentEvent::TurnCompleted {
+            turn_id: "native-t1".into(),
+            status: TurnStatus::Completed,
+            usage: None,
+        });
+        assert!(
+            h.translator.items.is_empty(),
+            "end_turn should prune closed and orphan items: {:?}",
+            h.translator.items.keys().collect::<Vec<_>>()
+        );
     }
 }

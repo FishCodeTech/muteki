@@ -1156,21 +1156,19 @@ fn full_text(s: &AppState, id: &str, input: &Value) -> Api<Value> {
                 kinds
             };
             let mut rows = Vec::new();
-            for record in records(s, id, "")? {
-                let kind = record["kind"].as_str().unwrap_or("");
-                if !allowed.contains(kind) {
-                    continue;
-                }
-                if let Some(item) = full_text_item(
-                    s,
-                    id,
-                    id,
-                    kind,
-                    record["record_id"].as_str().unwrap_or(""),
-                    &record["payload"],
-                    needle,
-                )? {
-                    rows.push(item);
+            for kind in &allowed {
+                for record in records(s, id, kind)? {
+                    if let Some(item) = full_text_item(
+                        s,
+                        id,
+                        id,
+                        kind,
+                        record["record_id"].as_str().unwrap_or(""),
+                        &record["payload"],
+                        needle,
+                    )? {
+                        rows.push(item);
+                    }
                 }
             }
             if allowed.contains("asset_observation") {

@@ -24,16 +24,56 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
+const MAX_LIVE_STREAMS: usize = 128;
+const IDLE_STREAM_TTL_SECS: u64 = 1800;
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct SseState{response:reqwest::Response,buffer:Vec<u8>}
 enum Protocol{
     Ws{send:Mutex<futures_util::stream::SplitSink<Ws,Message>>,receive:Mutex<futures_util::stream::SplitStream<Ws>>},
     Sse(Mutex<SseState>),
 }
-struct Connection{protocol:Protocol,cancel:tokio::sync::watch::Sender<bool>}
+struct Connection{protocol:Protocol,cancel:tokio::sync::watch::Sender<bool>,last_active:std::sync::atomic::AtomicU64}
 impl Connection{
-    fn websocket(stream:Ws)->Self{let(send,receive)=stream.split();Self{protocol:Protocol::Ws{send:Mutex::new(send),receive:Mutex::new(receive)},cancel:tokio::sync::watch::channel(false).0}}
-    fn sse(response:reqwest::Response)->Self{Self{protocol:Protocol::Sse(Mutex::new(SseState{response,buffer:Vec::new()})),cancel:tokio::sync::watch::channel(false).0}}
+    fn websocket(stream:Ws)->Self{let(send,receive)=stream.split();Self{protocol:Protocol::Ws{send:Mutex::new(send),receive:Mutex::new(receive)},cancel:tokio::sync::watch::channel(false).0,last_active:std::sync::atomic::AtomicU64::new(now_epoch_secs())}}
+    fn sse(response:reqwest::Response)->Self{Self{protocol:Protocol::Sse(Mutex::new(SseState{response,buffer:Vec::new()})),cancel:tokio::sync::watch::channel(false).0,last_active:std::sync::atomic::AtomicU64::new(now_epoch_secs())}}
+    fn touch(&self){self.last_active.store(now_epoch_secs(),std::sync::atomic::Ordering::Relaxed);}
+}
+
+fn prune_live_locked(connections: &mut HashMap<String, Arc<Connection>>) {
+    let now_s = now_epoch_secs();
+    connections.retain(|_, conn| {
+        if *conn.cancel.borrow() {
+            return false;
+        }
+        let idle = now_s.saturating_sub(conn.last_active.load(std::sync::atomic::Ordering::Relaxed));
+        if idle > IDLE_STREAM_TTL_SECS && Arc::strong_count(conn) == 1 {
+            conn.cancel.send_replace(true);
+            return false;
+        }
+        true
+    });
+    while connections.len() >= MAX_LIVE_STREAMS {
+        let oldest = connections
+            .iter()
+            .min_by_key(|(_, conn)| {
+                (
+                    Arc::strong_count(conn) > 1,
+                    conn.last_active.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else { break; };
+        if let Some(evicted) = connections.remove(&key) {
+            evicted.cancel.send_replace(true);
+        }
+    }
 }
 fn live_key(task:&str,stream:&str)->String{json!([task,stream]).to_string()}
 struct OpeningEntry { task:String, token:String, cancel:tokio::sync::watch::Sender<bool> }
@@ -554,6 +594,7 @@ pub(super) async fn connect(
         "next_seq":0,"request_ref":request_ref,"response_ref":response_ref,"replay_of":body["replay_of"],
         "last_event_id":last_event_id,"subprotocol":response_view["headers"].as_array().into_iter().flatten().find(|row|row[0].as_str().is_some_and(|value|value.eq_ignore_ascii_case("sec-websocket-protocol"))).map(|row|row[1].clone()),"content_encoding":response_view["headers"].as_array().into_iter().flatten().find(|row|row[0].as_str().is_some_and(|value|value.eq_ignore_ascii_case("content-encoding"))).map(|row|row[1].clone()),"gaps":[],"frames":[]});
     let mut connections=live().lock().await;
+    prune_live_locked(&mut connections);
     s.store.document_scope(||->Api<()>{
     current_authority(&s,id,&intent)?;
     let pending=intent_row(&s,id,stream_id)?.ok_or_else(||Error::conflict("stream intent disappeared"))?;
@@ -619,7 +660,15 @@ fn append_frame(s:&AppState,id:&str,stream_id:&str,template:&Value)->Api<Value>{
         let row=rec(s,id,"protocol_stream",stream_id)?;let mut stream=row["payload"].clone();let seq=stream["next_seq"].as_u64().unwrap_or(0)+1;
         let mut value=template.clone();value["stream_id"]=json!(stream_id);value["root_stream_id"]=stream["root_stream_id"].clone();value["connection_index"]=stream["connection_index"].clone();value["seq"]=json!(seq);
         stream["next_seq"]=json!(seq);if value["has_id"]==true{stream["last_event_id"]=value["id"].clone();}
-        if !stream["frames"].is_array(){stream["frames"]=json!([]);}stream["frames"].as_array_mut().unwrap().push(value.clone());
+        if !stream["frames"].is_array(){stream["frames"]=json!([]);}
+        {
+            let frames = stream["frames"].as_array_mut().unwrap();
+            if frames.len() >= 32 {
+                let drop_n = frames.len() - 31;
+                frames.drain(..drop_n);
+            }
+            frames.push(value.clone());
+        }
         let key=format!("{stream_id}:{seq}");
         match atomic_records(s,id,&[("protocol_stream_event",&key,value.clone(),Some(0)),("protocol_stream",stream_id,stream,row["revision"].as_u64())]){
             Ok(true)=>return Ok(value),Ok(false)=>continue,Err(error)if error.status==StatusCode::CONFLICT=>continue,Err(error)=>return Err(error)
@@ -673,6 +722,7 @@ pub(super) async fn send_ws(s: Arc<AppState>, id: &str, body: &Value) -> Api<Val
         live().lock().await.get(&live_key(id,stream_id)).cloned().ok_or_else(|| {
             Error::conflict("WebSocket connection did not survive process restart")
         })?;
+    holder.touch();
     let binary = body["payload_b64"].is_string();
     let bytes = if binary {
         base64::engine::general_purpose::STANDARD
@@ -710,6 +760,7 @@ pub(super) async fn receive_ws(s: Arc<AppState>, id: &str, body: &Value) -> Api<
         .get(&live_key(id,stream_id))
         .cloned()
         .ok_or_else(|| Error::conflict("WebSocket connection is not open"))?;
+    holder.touch();
     let Protocol::Ws{receive,..}=&holder.protocol else{return Err(Error::conflict("stream protocol changed"));};
     let mut cancel=holder.cancel.subscribe();if *cancel.borrow(){return cancelled(&s,id,stream_id);}let mut ws=receive.lock().await;if *cancel.borrow(){return cancelled(&s,id,stream_id);}
 
@@ -781,11 +832,15 @@ pub(super) async fn read_sse(s: Arc<AppState>, id: &str, body: &Value) -> Api<Va
         .get(&live_key(id,stream_id))
         .cloned()
         .ok_or_else(|| Error::conflict("SSE connection did not survive process restart"))?;
+    holder.touch();
     let Protocol::Sse(connection)=&holder.protocol else{return Err(Error::conflict("stream protocol changed"));};
     let mut cancel=holder.cancel.subscribe();if *cancel.borrow(){return cancelled(&s,id,stream_id);}let mut connection=connection.lock().await;if *cancel.borrow(){return cancelled(&s,id,stream_id);}
     let SseState{response,buffer}=&mut *connection;
     let raw = loop {
         if let Some(frame) = sse_frame(buffer) {
+            if buffer.is_empty() && buffer.capacity() > 64 * 1024 {
+                buffer.shrink_to(4096);
+            }
             break frame;
         }
         let chunk_result=tokio::select!{chunk=response.chunk()=>chunk,_=cancel.changed()=>return cancelled(&s,id,stream_id)};
@@ -930,6 +985,7 @@ pub(super) async fn quiesce(s: Arc<AppState>, id: &str, reason: &str) -> Api<()>
     for entry in openings().lock().unwrap_or_else(|error|error.into_inner()).values().filter(|entry|entry.task==id){entry.cancel.send_replace(true);}
     {
         let mut connections=live().lock().await;
+    prune_live_locked(&mut connections);
         let keys=connections.keys().filter(|key|serde_json::from_str::<Value>(key).is_ok_and(|parts|parts[0]==id)).cloned().collect::<Vec<_>>();
         for key in keys{if let Some(holder)=connections.remove(&key){holder.cancel.send_replace(true);}}
     }

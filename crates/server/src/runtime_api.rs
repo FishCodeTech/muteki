@@ -180,7 +180,7 @@ pub async fn auth_view(engine: &EngineDescriptor, fresh: bool) -> Value {
             "detail":"此服务未提供宿主登录发现；请选择已登记凭据","login_command":"","account_id":""}),
         host_login::PRESENT => json!({"status":"ok","detail":"检测到宿主登录态","login_command":"","account_id":""}),
         host_login::ABSENT => json!({"status":"missing","detail":"未检测到宿主登录态","login_command":command,"note":note,"account_id":""}),
-        _ => json!({"status":"unknown","detail":"认证状态检测失败","login_command":command,"note":note,"account_id":""}),
+        _ => json!({"status":"unknown","detail":"无法确认宿主登录态（探测超时或未就绪）","login_command":command,"note":note,"account_id":""}),
     }
 }
 

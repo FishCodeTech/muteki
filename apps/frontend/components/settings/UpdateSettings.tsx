@@ -5,7 +5,7 @@ import { Alert, Button, Card, CardBody, CardFooter, CardHeader, CardTitle, Chip,
 import { Icon } from "@muteki/ui";
 import { PlatformUpdate } from "@/components/PlatformUpdate";
 import styles from "@/components/PlatformUpdate.module.css";
-import { desktopChatBridge, type DesktopUpdateStatus } from "@/lib/desktopChatBridge";
+import { desktopChatBridge, isAndroidClient, type DesktopUpdateStatus } from "@/lib/desktopChatBridge";
 import { useLang } from "@/lib/i18n";
 import { useNativeDesktopState } from "@/lib/nativeDesktop";
 import { useSettingsHost } from "./SettingsHost";
@@ -13,7 +13,7 @@ import { useSettingsHost } from "./SettingsHost";
 const ACTIVE = new Set(["checking", "downloading", "validating", "installing"]);
 const RELEASES = "https://github.com/FishCodeTech/muteki/releases/latest";
 
-function DesktopUpdateSettings() {
+function DesktopUpdateSettings({ android }: { android: boolean }) {
   const { lang } = useLang();
   const t = (zh: string, en: string) => lang === "en" ? en : zh;
   const bridge = desktopChatBridge();
@@ -56,7 +56,7 @@ function DesktopUpdateSettings() {
     <div className={styles.main}>
       <Card className={styles.card}>
         <CardHeader className={styles.heading}>
-          <div><Icon name="cpu" size={17} /><CardTitle>{t("客户端版本", "Desktop version")}</CardTitle></div>
+          <div><Icon name="cpu" size={16} /><CardTitle>{t("客户端版本", "Desktop version")}</CardTitle></div>
           <Button size="sm" variant="secondary" className={styles.button} onClick={() => void run("check")} disabled={!updates || busy}><Icon name="refresh" size={14} />{action === "check" ? t("检查中…", "Checking…") : t("检查更新", "Check for updates")}</Button>
         </CardHeader>
         <CardBody className={styles.versions} aria-live="polite">
@@ -66,22 +66,23 @@ function DesktopUpdateSettings() {
         <CardFooter className={styles.status} aria-live="polite"><Chip size="xs" variant="soft" tone={failure ? "danger" : available ? "warning" : "neutral"}>{status ? labels[status.state] : t("正在读取", "Loading")}</Chip><span>{status?.message || t("检查客户端及内置服务的完整版本。", "Check the complete desktop app and bundled service.")}</span></CardFooter>
         {busy && status?.state !== "checking" ? <div className={styles.progress}><ProgressBar ariaLabel={t("更新进度", "Update progress")} label={status?.message} value={status?.progress ?? 0} /></div> : null}
       </Card>
-      {failure || !updates ? <Alert tone="danger" title={t("更新未完成", "Update unavailable")} className={styles.notice}>{failure || t("当前客户端未提供更新接口，请从发布页面安装新版客户端。", "This desktop app does not provide the update interface. Install the latest app from the release page.")}</Alert> : null}
+      {failure || (!updates && !android) ? <Alert tone="danger" title={t("更新未完成", "Update unavailable")} className={styles.notice}>{failure || t("当前客户端未提供更新接口，请从发布页面安装新版客户端。", "This desktop app does not provide the update interface. Install the latest app from the release page.")}</Alert> : null}
+      {android && !updates && !failure ? <Alert tone="info" title={t("Android 客户端更新", "Android client updates")} className={styles.notice}>{t("请从发布页面下载并安装新版 APK 以更新 Android 远程客户端。", "Download and install the latest APK from the release page to update the Android remote client.")}</Alert> : null}
       <Card className={styles.card}>
-        <CardHeader className={styles.heading}><div><Icon name="download" size={17} /><CardTitle>{t("客户端更新", "Desktop updates")}</CardTitle></div></CardHeader>
-        <CardBody className={styles.actions}><div className={styles.actionRow}><span className={styles.actionIcon}><Icon name="download" size={18} /></span><div className={styles.actionCopy}><strong>{t("安装稳定版本", "Install stable release")}</strong><p>{status?.installReason || t("下载后验证版本，保存草稿并重启客户端。", "Download and validate the update, save drafts, and restart the app.")}</p></div><Button size="sm" variant="primary" className={`${styles.button} ${styles.primary}`} disabled={busy || !available || !status?.canInstall} onClick={() => void run("install")}>{status?.state === "ready" ? t("安装并重启", "Install and restart") : t("下载并更新", "Download and update")}</Button></div></CardBody>
-        <CardFooter className={styles.retention}><Icon name="lock" size={13} />{t("更新前备份工作台数据，启动验收失败时恢复原版本。", "Workspace data is backed up before updating. Failed startup checks restore the previous app.")}</CardFooter>
+        <CardHeader className={styles.heading}><div><Icon name="download" size={16} /><CardTitle>{t("客户端更新", "Desktop updates")}</CardTitle></div></CardHeader>
+        <CardBody className={styles.actions}><div className={styles.actionRow}><span className={styles.actionIcon}><Icon name="download" size={16} /></span><div className={styles.actionCopy}><strong>{t("安装稳定版本", "Install stable release")}</strong><p>{status?.installReason || t("下载后验证版本，保存草稿并重启客户端。", "Download and validate the update, save drafts, and restart the app.")}</p></div><Button size="sm" variant="primary" className={`${styles.button} ${styles.primary}`} disabled={busy || !available || !status?.canInstall} onClick={() => void run("install")}>{status?.state === "ready" ? t("安装并重启", "Install and restart") : t("下载并更新", "Download and update")}</Button></div></CardBody>
+        <CardFooter className={styles.retention}><Icon name="lock" size={14} />{t("更新前备份工作台数据，启动验收失败时恢复原版本。", "Workspace data is backed up before updating. Failed startup checks restore the previous app.")}</CardFooter>
       </Card>
     </div>
     <aside className={styles.aside} aria-label={t("发布信息", "Release information")}><Card className={styles.card}>
-      <CardHeader className={styles.heading}><div><Icon name="layers" size={17} /><CardTitle>{t("发布信息", "Release information")}</CardTitle></div></CardHeader>
-      <CardBody className={styles.metadata}><div><span>{t("安装方式", "Installation")}</span><strong>{t("macOS 客户端", "macOS app")}</strong></div><div><span>{t("更新通道", "Channel")}</span><Chip size="xs" variant="soft">stable</Chip></div></CardBody>
-      <CardFooter className={styles.retention}><Button size="sm" variant="secondary" className={styles.button} onClick={() => void openRelease()}>{t("查看发布说明", "View release notes")}<Icon name="arrowUpRight" size={13} /></Button></CardFooter>
+      <CardHeader className={styles.heading}><div><Icon name="layers" size={16} /><CardTitle>{t("发布信息", "Release information")}</CardTitle></div></CardHeader>
+      <CardBody className={styles.metadata}><div><span>{t("安装方式", "Installation")}</span><strong>{android ? t("Android 远程客户端", "Android remote client") : t("macOS 客户端", "macOS app")}</strong></div><div><span>{t("更新通道", "Channel")}</span><Chip size="xs" variant="soft">stable</Chip></div></CardBody>
+      <CardFooter className={styles.retention}><Button size="sm" variant="secondary" className={styles.button} onClick={() => void openRelease()}>{t("查看发布说明", "View release notes")}<Icon name="arrowUpRight" size={14} /></Button></CardFooter>
     </Card></aside>
   </div></div>;
 }
 
 export function UpdateSettings() {
   const native = useNativeDesktopState();
-  return useSettingsHost().client === "desktop" || native.desktop ? <DesktopUpdateSettings /> : <PlatformUpdate />;
+  return useSettingsHost().client === "desktop" || native.desktop ? <DesktopUpdateSettings android={isAndroidClient(native.state)} /> : <PlatformUpdate />;
 }

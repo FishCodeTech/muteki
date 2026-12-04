@@ -85,7 +85,7 @@ export function TurnContextDialog({
             <Callout tone="warning" title="请求已组装">下列内容已保存为本次请求快照，尚未确认服务端收到。连接失败或请求中断时也会保留此记录。</Callout>
           ) : null}
           {ledger.availability === "metadata_only" ? (
-            <Callout tone="warning" title="仅有元数据">此历史回合没有完整上下文快照，以下信息来自回合元数据。</Callout>
+            <Callout tone="warning" title="仅有元数据">这一轮没有完整上下文快照，以下信息来自轮次元数据。</Callout>
           ) : null}
           <section className="rounded-xl border border-cx-border-subtle">
             <header className="flex items-center gap-1.5 border-b border-cx-border-subtle px-3 py-2">

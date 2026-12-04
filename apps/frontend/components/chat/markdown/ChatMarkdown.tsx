@@ -30,6 +30,7 @@ import { urlAttributes } from "html-url-attributes";
 import { visit } from "unist-util-visit";
 import { VFile } from "vfile";
 import { remarkChatMath } from "@/lib/chatMath";
+import { remarkSpacedImagePaths } from "@/lib/remarkSpacedImagePaths";
 import { closeOpenLink, closeOpenTable, rehypeStreamWords } from "@/lib/rehypeStreamWords";
 import { ChatMath } from "./ChatMath";
 import { ChatVisualization, parseVisualization, splitVisualizationMarkers } from "./ChatVisualization";
@@ -55,6 +56,7 @@ import { ExpandableImage } from "@/components/chat/media/ImageViewer";
 export interface ChatMarkdownProps {
   text: string;
   streaming?: boolean;
+  animateWords?: boolean;
   threadId?: string;
   messageId?: string;
   visualizationSources?: VisualizationSources;
@@ -89,8 +91,8 @@ function inlinePathAt(text: string, sourceStart: number, displayOffset: number):
   }
 }
 
-export const CHAT_REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath, remarkChatMath];
-const CHAT_REMARK_PLUGINS_NO_MATH: PluggableList = [remarkGfm];
+export const CHAT_REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath, remarkChatMath, remarkSpacedImagePaths];
+const CHAT_REMARK_PLUGINS_NO_MATH: PluggableList = [remarkGfm, remarkSpacedImagePaths];
 const EMPTY_PLUGINS: PluggableList = [];
 const SOURCE_PLUGINS: PluggableList = [rehypeMessageSource];
 const STREAM_WORD_PLUGINS: PluggableList = [rehypeMessageSource, rehypeStreamWords];
@@ -227,7 +229,7 @@ function buildComponents(options: {
             >
               {children}
               <span className="cx-md-preview-pill" aria-hidden>
-                <Icon name="globe" size={10} />
+                <Icon name="globe" size={12} />
                 预览
               </span>
             </a>
@@ -236,7 +238,7 @@ function buildComponents(options: {
         return (
           <a {...props} href={target.href} target="_blank" rel="noopener noreferrer" className="cx-md-link" data-link-kind="external">
             {children}
-            <Icon name="arrowUpRight" size={11} className="cx-md-ext" />
+            <Icon name="arrowUpRight" size={12} className="cx-md-ext" />
           </a>
         );
       }
@@ -277,19 +279,19 @@ function buildComponents(options: {
         </div>
       );
     },
-    img({ src, alt }) {
+    img({ src, alt, width, height }) {
       const safeSrc = typeof src === "string" ? (inlineImages && INLINE_IMAGE_SRC.test(src) ? src : safeMarkdownUrlTransform(src)) : "";
       if (!safeSrc) return alt ? <span className="cx-md-img-alt">{alt}</span> : null;
       if (!isRemoteMarkdownImage(safeSrc) && !(inlineImages && INLINE_IMAGE_SRC.test(safeSrc))) {
-        return <ChatImage src={safeSrc} alt={alt || ""} threadId={threadId} className="cx-md-img" />;
+        return <ChatImage src={safeSrc} alt={alt || ""} threadId={threadId} width={width} height={height} className="cx-md-img" />;
       }
-      return <ExpandableImage src={safeSrc} alt={alt || ""} className="cx-md-img" onExpand={onExpandImage} />;
+      return <ExpandableImage src={safeSrc} alt={alt || ""} width={width} height={height} className="cx-md-img" onExpand={onExpandImage} />;
     },
     input({ type, checked, node: _node, ...props }) {
       if (type !== "checkbox") return <input type={type} {...props} />;
       return (
         <span className="cx-md-check" data-checked={checked ? "true" : "false"} role="img" aria-label={checked ? "已完成" : "未完成"}>
-          {checked ? <Icon name="check" size={10} /> : null}
+          {checked ? <Icon name="check" size={12} /> : null}
         </span>
       );
     },
@@ -299,9 +301,9 @@ function buildComponents(options: {
 const inlineImageUrlTransform: UrlTransform = (url, key, node) =>
   key === "src" && node.tagName === "img" && INLINE_IMAGE_SRC.test(url) ? url : safeMarkdownUrlTransform(url);
 
+import { createBoundedTextCache, HAST_CACHE_LIMITS } from "./hastCache";
+
 const REMARK_REHYPE_OPTIONS = { allowDangerousHtml: true } as const;
-const MAX_HAST_CACHE_CHARS = 120_000;
-const MAX_HAST_CACHE_ENTRIES = 400;
 
 function buildMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: boolean) {
   const remarkPlugins = hasMath ? CHAT_REMARK_PLUGINS : CHAT_REMARK_PLUGINS_NO_MATH;
@@ -319,7 +321,7 @@ function buildMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean
 type MarkdownProcessor = ReturnType<typeof buildMarkdownProcessor>;
 
 const processorCache = new Map<string, MarkdownProcessor>();
-const hastCache = new Map<string, HastRoot>();
+const hastCache = createBoundedTextCache<HastRoot>(HAST_CACHE_LIMITS);
 
 function getMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: boolean): MarkdownProcessor {
   const key = `${hasMath ? 1 : 0}:${annotateSourceOffsets ? 1 : 0}:${words ? 1 : 0}`;
@@ -358,29 +360,21 @@ function sanitizeHastTree(tree: HastRoot, urlTransform: UrlTransform): void {
 
 function parseMarkdownToHast(
   text: string,
-  options: { annotateSourceOffsets: boolean; words: boolean; inlineImages: boolean },
+  options: { annotateSourceOffsets: boolean; words: boolean; inlineImages: boolean; cache: boolean },
 ): HastRoot {
   const { annotateSourceOffsets, words, inlineImages } = options;
-  const cacheable = !words && text.length <= MAX_HAST_CACHE_CHARS;
+  const cacheable = options.cache && !words && text.length <= HAST_CACHE_LIMITS.maxEntryChars;
   const cacheKey = cacheable ? `${annotateSourceOffsets ? 1 : 0}:${inlineImages ? 1 : 0}\0${text}` : "";
   if (cacheable) {
     const cached = hastCache.get(cacheKey);
-    if (cached) {
-      hastCache.delete(cacheKey);
-      hastCache.set(cacheKey, cached);
-      return cached;
-    }
+    if (cached) return cached;
   }
   const processor = getMarkdownProcessor(text.includes("$"), annotateSourceOffsets, words);
   const file = new VFile(text);
   const tree = processor.runSync(processor.parse(file), file) as HastRoot;
   sanitizeHastTree(tree, inlineImages ? inlineImageUrlTransform : safeMarkdownUrlTransform);
   if (cacheable) {
-    hastCache.set(cacheKey, tree);
-    if (hastCache.size > MAX_HAST_CACHE_ENTRIES) {
-      const oldestKey = hastCache.keys().next().value;
-      if (oldestKey !== undefined) hastCache.delete(oldestKey);
-    }
+    hastCache.set(cacheKey, tree, text.length);
   }
   return tree;
 }
@@ -459,7 +453,7 @@ function estimateMarkdownBlockHeightPx(text: string): number {
 }
 
 const MarkdownBlock = memo(function MarkdownBlock({
-  text, components, sourceStart, words, inlineImages, annotateSourceOffsets, deferOffscreen = false,
+  text, components, sourceStart, words, inlineImages, annotateSourceOffsets, cache, deferOffscreen = false,
 }: {
   text: string;
   components: Components;
@@ -467,11 +461,12 @@ const MarkdownBlock = memo(function MarkdownBlock({
   words: boolean;
   inlineImages: boolean;
   annotateSourceOffsets: boolean;
+  cache: boolean;
   deferOffscreen?: boolean;
 }) {
   const rendered = useMemo(
     () => toJsxRuntime(
-      parseMarkdownToHast(text, { annotateSourceOffsets, words, inlineImages }),
+      parseMarkdownToHast(text, { annotateSourceOffsets, words, inlineImages, cache }),
       {
         Fragment,
         components: components as Parameters<typeof toJsxRuntime>[1]["components"],
@@ -482,7 +477,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
         passNode: true,
       },
     ),
-    [text, annotateSourceOffsets, words, inlineImages, components],
+    [text, annotateSourceOffsets, words, inlineImages, cache, components],
   );
   const intrinsicHeight = useMemo(
     () => (deferOffscreen ? estimateMarkdownBlockHeightPx(text) : 0),
@@ -500,7 +495,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false, threadId, messageId, visualizationSources, onResourceLink, size = "md", className, inlineImages = false, onExpandImage, annotateSourceOffsets = true }: ChatMarkdownProps) {
+export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false, animateWords = true, threadId, messageId, visualizationSources, onResourceLink, size = "md", className, inlineImages = false, onExpandImage, annotateSourceOffsets = true }: ChatMarkdownProps) {
   const { lang } = useLang();
   const resourceLinkRef = useRef(onResourceLink);
   resourceLinkRef.current = onResourceLink;
@@ -518,7 +513,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false
   const blocks = useMemo(() => splitMarkdownBlocks(source, !streaming), [source, streaming]);
   const sourceStarts = useMemo(() => { let offset = 0; return blocks.map(block => { const start = source.indexOf(block, offset); offset = start + block.length; return start; }); }, [blocks, source]);
   const tailOpenFence = streaming && blocks.length > 0 && endsInOpenFence(blocks[blocks.length - 1]);
-  const words = useLinger(streaming, WORD_REVEAL_LINGER_MS);
+  const words = useLinger(streaming && animateWords, WORD_REVEAL_LINGER_MS);
   const deferOffscreenBlocks = !streaming && blocks.length >= 6 && source.length >= 3000;
   const inlineOrdinals = new Map<string | undefined, number>();
   const sourceAt = (offset: number) => visualizationSources?.spans.find(span => span.start <= offset && offset < span.end);
@@ -563,6 +558,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false
               sourceStart={sourceStarts[index] + segment.offset}
               words={words && index >= blocks.length - 2 && part === segments.length - 1}
               inlineImages={inlineImages}
+              cache={!streaming}
               annotateSourceOffsets={annotateSourceOffsets}
               deferOffscreen={deferOffscreenBlocks}
               components={blockComponents}

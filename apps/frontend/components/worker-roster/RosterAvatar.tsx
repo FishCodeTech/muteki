@@ -1,7 +1,7 @@
 "use client";
 
 import { EngineLogo } from "@/components/EngineLogo";
-import { Icon } from "@muteki/ui";
+import { snapIconSize, Icon } from "@muteki/ui";
 import { cn } from "@/lib/cn";
 
 const MAX_CELLS = 4;
@@ -36,7 +36,7 @@ export function RosterAvatar({ engines, size = 22, className, title }: {
       style={{ width: size, height: size }}
     >
       {count === 0 ? (
-        <span className="absolute inset-0 grid place-items-center text-cx-fg-4"><Icon name="grid" size={Math.round(size * 0.55)} /></span>
+        <span className="absolute inset-0 grid place-items-center text-cx-fg-4"><Icon name="grid" size={snapIconSize(Math.round(size * 0.55))} /></span>
       ) : null}
       {shown.map((engine, index) => (
         <span

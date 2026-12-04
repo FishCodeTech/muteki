@@ -134,8 +134,8 @@ function TreeRows({
                 className="flex h-7 w-full items-center gap-1 rounded-md pr-2 text-left text-cx-xs text-cx-fg-3 hover:bg-cx-hover hover:text-cx-fg"
                 style={{ paddingLeft: 6 + depth * 12 }}
               >
-                <Icon name="chevronRight" size={11} className={cn("shrink-0 text-cx-fg-4 transition-transform duration-150", open && "rotate-90")} />
-                <Icon name={open ? "folderOpen" : "folder"} size={13} className="shrink-0 text-cx-fg-4" />
+                <Icon name="chevronRight" size={12} className={cn("shrink-0 text-cx-fg-4 transition-transform duration-150", open && "rotate-90")} />
+                <Icon name={open ? "folderOpen" : "folder"} size={14} className="shrink-0 text-cx-fg-4" />
                 <span className="min-w-0 flex-1 truncate">{node.name}</span>
               </button>
               {open ? (
@@ -207,6 +207,7 @@ export function ConversationDiffSurface({
   const [pendingReveal, setPendingReveal] = useState("");
   const listRef = useRef<DiffListHandle | null>(null);
   const loadSeq = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const diffArtifacts = useMemo(() => listDiffArtifacts(view.artifacts), [view.artifacts]);
   const runningTurnId = view.state.running_turn_id || "";
@@ -214,8 +215,15 @@ export function ConversationDiffSurface({
   const turnSeq = useMemo(() => new Map(view.turns.map((turn, index) => [turn.turn_id, turn.seq ?? index + 1])), [view.turns]);
 
   useEffect(() => {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeq.current += 1;
     setAnnotations([]);
     setCollapsed(new Set());
+    setWorktree(null);
+    setDiffSnapshot({ files: [], loadedBaselineId: "" });
+    setLoaded(false);
+    setError("");
   }, [threadId]);
 
   useEffect(() => {
@@ -298,8 +306,10 @@ export function ConversationDiffSurface({
   }, [loadedBaselineId]);
 
   const load = useCallback(async (options: { quiet?: boolean } = {}) => {
+    loadAbortRef.current?.abort();
     const seq = ++loadSeq.current;
     const controller = new AbortController();
+    loadAbortRef.current = controller;
     if (!options.quiet) setLoading(true);
     setError("");
     try {
@@ -309,46 +319,61 @@ export function ConversationDiffSurface({
           baseline: kind === "branch" ? "branch" : undefined,
           base: kind === "branch" && baseBranch ? baseBranch : undefined,
         });
-        if (seq !== loadSeq.current) return;
+        if (controller.signal.aborted || seq !== loadSeq.current) return;
         const nextBaselineId = annotationBaselineId(kind, undefined, undefined, worktreeContentRevision(data));
         setWorktree(data);
         const nextFiles = data.is_repo === false ? [] : kind === "branch" ? filesFromPatch(data.patch || "", "artifact") : worktreeFiles(data);
         setDiffSnapshot({ files: nextFiles, loadedBaselineId: nextBaselineId });
       } else if (!activeArtifact) {
-        if (seq !== loadSeq.current) return;
+        if (controller.signal.aborted || seq !== loadSeq.current) return;
         const nextBaselineId = annotationBaselineId(kind, undefined, undefined, undefined);
         setWorktree(null);
         setDiffSnapshot({ files: [], loadedBaselineId: nextBaselineId });
       } else {
         const text = await fetchArtifactDiffText(threadId, diffArtifactRef(activeArtifact), controller.signal);
-        if (seq !== loadSeq.current) return;
+        if (controller.signal.aborted || seq !== loadSeq.current) return;
         const nextBaselineId = annotationBaselineId(kind, artifactTurnId(activeArtifact), diffArtifactRef(activeArtifact), undefined);
         setWorktree(null);
         setDiffSnapshot({ files: filesFromPatch(text, "artifact"), loadedBaselineId: nextBaselineId });
       }
       setLoaded(true);
     } catch (exc) {
-      if ((exc as Error).name === "AbortError" || seq !== loadSeq.current) return;
+      if (controller.signal.aborted || (exc as Error).name === "AbortError" || seq !== loadSeq.current) return;
       setError(exc instanceof Error ? exc.message : String(exc));
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (loadAbortRef.current === controller) loadAbortRef.current = null;
+      if (seq === loadSeq.current && !controller.signal.aborted) setLoading(false);
     }
   }, [kind, activeArtifact, threadId, baseBranch]);
 
   useEffect(() => {
+    if (!active) {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      loadSeq.current += 1;
+      setLoading(false);
+      setLoaded(false);
+      setWorktree(null);
+      setDiffSnapshot({ files: [], loadedBaselineId: "" });
+      return;
+    }
     void load();
-  }, [load]);
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, [active, load]);
 
   const wasRunning = useRef(Boolean(runningTurnId));
   useEffect(() => {
     const running = Boolean(runningTurnId);
-    if (wasRunning.current && !running && isGitScope) {
+    if (active && wasRunning.current && !running && isGitScope) {
       const timer = window.setTimeout(() => void load({ quiet: true }), 400);
       wasRunning.current = running;
       return () => window.clearTimeout(timer);
     }
     wasRunning.current = running;
-  }, [runningTurnId, isGitScope, load]);
+  }, [active, runningTurnId, isGitScope, load]);
 
   useEffect(() => {
     if (!active || !isGitScope) return;
@@ -430,9 +455,9 @@ export function ConversationDiffSurface({
   const artifactLabel = (artifact: DiffArtifactRef | undefined) => {
     const turnId = artifactTurnId(artifact);
     const seq = turnId ? turnSeq.get(turnId) : undefined;
-    return seq ? `回合 ${seq}` : turnId ? `回合 ${turnId.slice(0, 8)}` : "回合";
+    return seq ? `第 ${seq} 轮` : turnId ? `轮次 ${turnId.slice(0, 8)}` : "轮次";
   };
-  const scopeLabel = kind === "worktree" ? "工作树" : kind === "branch" ? "分支变更" : kind === "current_turn" ? "最新回合" : artifactLabel(activeArtifact);
+  const scopeLabel = kind === "worktree" ? "工作树" : kind === "branch" ? "分支变更" : kind === "current_turn" ? "最新一轮" : artifactLabel(activeArtifact);
   const scopeDetail = kind === "worktree"
     ? [worktree?.current_branch || (worktree?.detached_sha ? `detached ${worktree.detached_sha}` : ""), worktree?.head_sha?.slice(0, 7)].filter(Boolean).join(" · ")
     : kind === "branch"
@@ -468,7 +493,7 @@ export function ConversationDiffSurface({
               data-testid="diff-baseline-picker"
               className="cx-press flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-cx-sm font-medium text-cx-fg hover:bg-cx-hover data-[state=open]:bg-cx-active"
             >
-              <Icon name={kind === "worktree" ? "gitBranch" : "history"} size={13} className="shrink-0 text-cx-fg-3" />
+              <Icon name={kind === "worktree" ? "gitBranch" : "history"} size={14} className="shrink-0 text-cx-fg-3" />
               <span className="truncate">{scopeLabel}</span>
               <Icon name="chevronDown" size={12} className="shrink-0 text-cx-fg-4" />
             </button>
@@ -481,8 +506,8 @@ export function ConversationDiffSurface({
             </MenuItem>
           </div>
           <div data-testid="diff-baseline-current-turn">
-            <MenuItem icon="sparkles" checked={kind === "current_turn"} description="最近一个回合产生的改动" disabled={!diffArtifacts.length} onSelect={() => setKind("current_turn")}>
-              最新回合
+            <MenuItem icon="sparkles" checked={kind === "current_turn"} description="最近一轮产生的改动" disabled={!diffArtifacts.length} onSelect={() => setKind("current_turn")}>
+              最新一轮
             </MenuItem>
           </div>
           <div data-testid="diff-baseline-branch">
@@ -493,7 +518,7 @@ export function ConversationDiffSurface({
           {artifactsNewestFirst.length ? (
             <>
               <MenuSeparator />
-              <MenuSub label="按回合查看" icon="history">
+              <MenuSub label="按轮查看" icon="history">
                 {artifactsNewestFirst.map((artifact) => (
                   <MenuItem
                     key={diffArtifactRef(artifact)}
@@ -524,7 +549,7 @@ export function ConversationDiffSurface({
                 className="cx-press flex h-7 min-w-0 items-center gap-1 rounded-lg px-1.5 text-cx-xs text-cx-fg-3 hover:bg-cx-hover data-[state=open]:bg-cx-active"
               >
                 <span className="truncate font-cx-mono">{worktree?.base || "选择基础分支"}</span>
-                <Icon name="chevronDown" size={11} className="shrink-0 text-cx-fg-4" />
+                <Icon name="chevronDown" size={12} className="shrink-0 text-cx-fg-4" />
               </button>
             )}
           >
@@ -635,11 +660,11 @@ export function ConversationDiffSurface({
               action={<Button variant="secondary" size="sm" icon="gitBranch" loading={initBusy} onClick={() => void initRepo()}>初始化 Git</Button>}
             />
           ) : noArtifact ? (
-            <EmptyState icon="history" title="还没有回合变更" description="Agent 在工作区里修改文件后，每个回合的改动都能在这里回看。" />
+            <EmptyState icon="history" title="还没有按轮记录的变更" description="Agent 在工作区里修改文件后，每一轮的改动都能在这里回看。" />
           ) : !visibleFiles.length ? (
             <EmptyState
               icon="checkCheck"
-              title={kind === "worktree" ? "工作树很干净" : "这个回合没有改动文件"}
+              title={kind === "worktree" ? "工作树很干净" : "这一轮没有改动文件"}
               description={kind === "worktree" ? "当前分支与索引都没有未提交的改动。" : undefined}
             />
           ) : (

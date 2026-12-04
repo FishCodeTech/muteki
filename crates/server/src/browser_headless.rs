@@ -131,7 +131,7 @@ type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
 
 #[derive(Clone)]
 struct Cdp {
-    writer: std::sync::mpsc::Sender<Vec<u8>>,
+    writer: std::sync::mpsc::SyncSender<Vec<u8>>,
     pending: Waiters,
     next: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
@@ -202,6 +202,33 @@ impl Drop for Chrome {
     }
 }
 
+pub(crate) fn cleanup_orphaned_profiles(state_dir: &Path) -> Result<(), String> {
+    let root = state_dir.join("browser-headless");
+    let Ok(meta) = std::fs::symlink_metadata(&root) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&root).map_err(|e| e.to_string())?;
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(name_str).is_ok() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn launch(state_dir: &Path) -> Result<Chrome, Value> {
     use std::os::unix::{io::FromRawFd, process::CommandExt};
@@ -228,6 +255,10 @@ async fn launch(state_dir: &Path) -> Result<Chrome, Value> {
     command.args(["--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
         "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-component-update",
         "--disable-default-apps", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain",
+        "--disable-gpu", "--disable-dev-shm-usage", "--renderer-process-limit=2",
+        "--js-flags=--max-old-space-size=256",
+        "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,CalculateNativeWinOcclusion",
+        "--disk-cache-size=1048576",
         // Without this a page reads navigator.webdriver === true.
         "--disable-blink-features=AutomationControlled"])
         .arg(format!("--user-data-dir={}", dir.display()))
@@ -266,7 +297,7 @@ async fn launch(state_dir: &Path) -> Result<Chrome, Value> {
     // SAFETY: each descriptor is owned by exactly one File from here on.
     let mut writer_file = unsafe { std::fs::File::from_raw_fd(to_child[1]) };
     let reader_file = unsafe { std::fs::File::from_raw_fd(from_child[0]) };
-    let (writer, outbox) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (writer, outbox) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
     let pending: Waiters = Arc::default();
     let next = Arc::new(AtomicU64::new(1));
     let alive = Arc::new(AtomicBool::new(true));
@@ -285,16 +316,53 @@ async fn launch(state_dir: &Path) -> Result<Chrome, Value> {
             (pending.clone(), alive.clone(), dialogs.clone(), next.clone(), writer.clone(), popup_identity.clone());
         std::thread::Builder::new().name("muteki-browser-in".into()).spawn(move || {
             use std::io::BufRead;
+            const MAX_CDP_FRAME: usize = 64 * 1024 * 1024;
             let mut reader = std::io::BufReader::new(reader_file);
             let mut frame = Vec::new();
             loop {
                 frame.clear();
-                match reader.read_until(0, &mut frame) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                let mut oversized = false;
+                loop {
+                    let Ok(buf) = reader.fill_buf() else {
+                        frame.clear();
+                        break;
+                    };
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = buf.iter().position(|&b| b == 0) {
+                        let take = pos + 1;
+                        if frame.len().saturating_add(take) <= MAX_CDP_FRAME {
+                            frame.extend_from_slice(&buf[..take]);
+                        } else {
+                            oversized = true;
+                        }
+                        reader.consume(take);
+                        break;
+                    }
+                    let len = buf.len();
+                    if frame.len().saturating_add(len) <= MAX_CDP_FRAME {
+                        frame.extend_from_slice(buf);
+                    } else {
+                        oversized = true;
+                    }
+                    reader.consume(len);
+                }
+                if frame.is_empty() && !oversized {
+                    break;
+                }
+                if oversized {
+                    frame.clear();
+                    frame.shrink_to(64 * 1024);
+                    continue;
                 }
                 if frame.last() == Some(&0) { frame.pop(); }
-                let Ok(message) = serde_json::from_slice::<Value>(&frame) else { continue };
+                let parsed = serde_json::from_slice::<Value>(&frame).ok();
+                if frame.capacity() > 256 * 1024 {
+                    frame.clear();
+                    frame.shrink_to(64 * 1024);
+                }
+                let Some(message) = parsed else { continue };
                 if let Some(id) = message["id"].as_u64() {
                     if let Some(waiter) = pending.lock().unwrap().remove(&id) {
                         let _ = waiter.send(match message.get("error") {
@@ -316,9 +384,21 @@ async fn launch(state_dir: &Path) -> Result<Chrome, Value> {
                 {
                     let params = &message["params"];
                     let accept = matches!(params["type"].as_str(), Some("alert" | "beforeunload"));
-                    dialogs.lock().unwrap().entry(session.to_owned()).or_default().push(json!({
-                        "type": params["type"], "message": params["message"], "url": params["url"],
-                        "handled": if accept { "accepted" } else { "dismissed" }}));
+                    {
+                        let mut guard = dialogs.lock().unwrap();
+                        if guard.len() > 64 && !guard.contains_key(session) {
+                            guard.clear();
+                        }
+                        let queue = guard.entry(session.to_owned()).or_default();
+                        if queue.len() >= 64 {
+                            let drop_n = queue.len() - 63;
+                            queue.drain(..drop_n);
+                        }
+                        queue.push(json!({
+                            "type": params["type"], "message": params["message"], "url": params["url"],
+                            "handled": if accept { "accepted" } else { "dismissed" }
+                        }));
+                    }
                     let id = next.fetch_add(1, Ordering::SeqCst);
                     let reply = json!({"id": id, "sessionId": session, "method": "Page.handleJavaScriptDialog",
                         "params": {"accept": accept}});
@@ -1126,16 +1206,35 @@ impl Page<'_> {
             }
             "logs" => {
                 let kind = input["kind"].as_str().unwrap_or("console");
-                let logs = self.run_fn(if kind == "network" { "pageNetwork" } else { "pageConsole" }, Value::Null).await?;
+                let arg = if kind == "network" {
+                    json!({
+                        "include_bodies": input["include_bodies"] == true,
+                        "url_contains": input["url_contains"],
+                        "method": input["method"],
+                    })
+                } else {
+                    Value::Null
+                };
+                let logs = self.run_fn(if kind == "network" { "pageNetwork" } else { "pageConsole" }, arg).await?;
                 if logs.is_null() {
                     return Err(failure("chat.browser.logs_unavailable", "此页面没有记录日志，请重新打开网页", "state", true));
                 }
                 if let Some(message) = logs["error"]["message"].as_str() {
                     return Err(failure("chat.browser.logs_capture_limit", message, "resource", false));
                 }
+                let url_contains = input["url_contains"].as_str().map(|s| s.to_ascii_lowercase()).filter(|s| !s.is_empty());
+                let want_method = input["method"].as_str().map(|s| s.to_ascii_uppercase()).filter(|s| !s.is_empty());
                 let rows: Vec<Value> = logs["rows"].as_array().into_iter().flatten().filter(|row| match kind {
                     "console" => input["level"].as_str().is_none_or(|level| row["level"] == level),
-                    _ => input["failed_only"] != true || row["ok"] != true,
+                    _ => {
+                        (input["failed_only"] != true || row["ok"] != true)
+                            && url_contains.as_deref().is_none_or(|needle| {
+                                row["url"].as_str().is_some_and(|u| u.to_ascii_lowercase().contains(needle))
+                            })
+                            && want_method.as_deref().is_none_or(|m| {
+                                row["method"].as_str().is_some_and(|rm| rm.eq_ignore_ascii_case(m))
+                            })
+                    }
                 }).cloned().collect();
                 let offset = input["offset"].as_u64().unwrap_or(0) as usize;
                 let limit = input["limit"].as_u64().unwrap_or(100).max(1) as usize;

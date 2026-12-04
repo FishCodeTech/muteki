@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { chmod, copyFile, cp, mkdir, readFile, rename, rm, writeFile, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ const values = {};
 for (const arg of process.argv.slice(2)) {
   const [key, value] = arg.split(/=(.*)/s, 2);
   if (['--version', '--output', '--identity', '--profile'].includes(key) && value) values[key] = value;
-  else if (['--skip-build', '--debug', '--zip', '--adhoc', '--require-release-sign', '--help'].includes(arg)) args.add(arg);
+  else if (['--skip-build', '--debug', '--zip', '--adhoc', '--help'].includes(arg)) args.add(arg);
   else throw new Error(`Unknown argument ${arg}. Use --help.`);
 }
 function listCodeSignIdentities() {
@@ -25,6 +25,13 @@ function resolveSignIdentity() {
   if (requested === '-' || requested === 'adhoc') return '-';
   if (requested) return requested;
   const identities = listCodeSignIdentities();
+  const preferred = [
+    'Developer ID Application: Yuqi Jia (H53Q22J4T3)',
+    'Apple Development: Yuqi Jia (8WHTQ2AHNT)',
+  ];
+  for (const name of preferred) {
+    if (identities.includes(name)) return name;
+  }
   const developerId = identities.find((name) => name.startsWith('Developer ID Application:'));
   if (developerId) return developerId;
   const appleDev = identities.find((name) => name.startsWith('Apple Development:'));
@@ -32,23 +39,22 @@ function resolveSignIdentity() {
   return '-';
 }
 if (args.has('--help')) {
-  console.log(`Usage: node scripts/package-macos.mjs [--skip-build] [--profile=release|local|debug] [--debug] [--version=X.Y.Z] [--output=PATH/Muteki.app] [--zip] [--identity=NAME] [--adhoc] [--require-release-sign]
-Writes dist/Muteki.app with the NSH host, Rust backend, original Next frontend and Node runtime.
-Default signing uses a local Developer ID / Apple Development identity when available, falling back to ad-hoc.
-Pass --adhoc or MUTEKI_CODESIGN_IDENTITY=- for ad-hoc. Pass --require-release-sign for official CI releases.
+  console.log(`Usage: node scripts/package-macos.mjs [--skip-build] [--profile=release|local|debug] [--debug] [--version=X.Y.Z] [--output=PATH/Muteki.app] [--zip] [--identity=NAME] [--adhoc]
+Writes dist/Muteki.app with the NSH host, Rust backend and static Vite frontend.
+Default signing uses a stable local codesign identity (Developer ID / Apple Development) so macOS
+permission grants survive rebuilds. Pass --adhoc or MUTEKI_CODESIGN_IDENTITY=- for ad-hoc.
 Does not notarize, publish, or upload.
---skip-build           uses existing workspace binaries and frontend build.
---profile              Cargo profile to build and package (default release, used for published zips).
-                       local = incremental, no LTO: faster rebuilds for local installs.
---debug                same as --profile=debug.
-Rust and the Next build run in parallel; an unchanged frontend reuses its last build
+--skip-build   uses existing workspace binaries and frontend build.
+--profile      Cargo profile to build and package (default release, used for published zips).
+               local = incremental, no LTO: much faster rebuilds for local installs.
+--debug        same as --profile=debug.
+Rust and the Vite build run in parallel; an unchanged frontend reuses its last build
 (MUTEKI_FRONTEND_REBUILD=1 forces it).
---version              sets CFBundleShortVersionString (default: crates/desktop version), e.g. for an update candidate.
---output               writes the bundle elsewhere; the name must stay Muteki.app.
---zip                  writes Muteki-<version>-<arch>.zip next to the bundle.
---identity             codesign identity name (overrides MUTEKI_CODESIGN_IDENTITY and auto-detect).
---adhoc                force ad-hoc signature (resets TCC on every rebuild).
---require-release-sign require the official release Developer ID certificate and designated requirement.`);
+--version      sets CFBundleShortVersionString (default: crates/desktop version), e.g. for an update candidate.
+--output       writes the bundle elsewhere; the name must stay Muteki.app.
+--zip          writes Muteki-<version>-<arch>.zip next to the bundle.
+--identity     codesign identity name (overrides MUTEKI_CODESIGN_IDENTITY and auto-detect).
+--adhoc        force ad-hoc signature (resets TCC on every rebuild).`);
   process.exit(0);
 }
 if (process.platform !== 'darwin') throw new Error('macOS packaging requires macOS (Xcode actool).');
@@ -58,37 +64,17 @@ function run(command, arguments_, env = process.env) {
   if (result.status !== 0) throw new Error(`${command} failed (${result.status ?? result.signal})`);
 }
 const frontend = path.join(root, 'apps/frontend');
-const frontendDist = process.env.MUTEKI_NEXT_DIST_DIR || '.next';
-if (!/^\.[a-zA-Z0-9_-]+$/.test(frontendDist)) throw new Error('MUTEKI_NEXT_DIST_DIR must be a local dot-prefixed directory name.');
-const nodeVersion = '22.23.1';
-const nodeArchive = `node-v${nodeVersion}-darwin-${process.arch}.tar.gz`;
-async function nodeRuntime() {
-  if (!['arm64', 'x64'].includes(process.arch)) throw new Error(`Unsupported architecture: ${process.arch}`);
-  const cache = path.join(root, '.cache/node-runtime');
-  await mkdir(cache, { recursive: true });
-  const base = `https://nodejs.org/dist/v${nodeVersion}`;
-  console.log(`Preparing official Node ${nodeVersion} (${process.arch})...`);
-  const archive = path.join(cache, nodeArchive);
-  if (!(await access(archive).then(() => true).catch(() => false))) {
-    const response = await fetch(`${base}/${nodeArchive}`, { signal: AbortSignal.timeout(180000) });
-    if (!response.ok) throw new Error(`Cannot download official Node: HTTP ${response.status}`);
-    await writeFile(archive, Buffer.from(await response.arrayBuffer()));
-  }
-  const extracted = path.join(cache, `node-v${nodeVersion}-darwin-${process.arch}`);
-  const complete = path.join(extracted, '.muteki-extracted');
-  if (await access(complete).then(() => true, () => false)) return extracted;
-  await rm(extracted, { recursive: true, force: true });
-  run('tar', ['-xzf', archive, '-C', cache]);
-  await writeFile(complete, `${nodeArchive}\n`);
-  return extracted;
+const frontendDist = process.env.MUTEKI_FRONTEND_OUT_DIR || 'dist';
+if (!/^[a-zA-Z0-9._-]+$/.test(frontendDist) || frontendDist === '.' || frontendDist === '..') {
+  throw new Error('MUTEKI_FRONTEND_OUT_DIR must be a local directory name.');
 }
 const profile = values['--profile'] || (args.has('--debug') ? 'debug' : 'release');
 if (!['release', 'local', 'debug'].includes(profile)) throw new Error(`Unknown --profile ${profile}; use release, local or debug.`);
 const cargoProfile = profile === 'debug' ? [] : ['--profile', profile];
 const signIdentity = resolveSignIdentity();
-const officialPackage = args.has('--require-release-sign') || process.env.MUTEKI_REQUIRE_RELEASE_SIGN === '1';
+const officialPackage = profile === 'release' || args.has('--zip');
 if (officialPackage && (!signIdentity.startsWith('Developer ID Application:') || !signIdentity.endsWith('(H53Q22J4T3)'))) {
-  throw new Error('Official release packages require Developer ID Application for Team H53Q22J4T3.');
+  throw new Error('Release packages require Developer ID Application for Team H53Q22J4T3. Use --profile=local without --zip for local ad-hoc builds.');
 }
 
 const binaryDir = path.join(root, '.cache/target', profile);
@@ -102,25 +88,6 @@ async function exists(file) {
   return access(file).then(() => true, () => false);
 }
 
-async function copyStandalone(standaloneDir, destDir) {
-  if (await exists(path.join(standaloneDir, 'server.js'))) {
-    await cp(standaloneDir, destDir, { recursive: true, dereference: true });
-    return;
-  }
-  const nested = path.join(standaloneDir, 'apps/frontend');
-  if (!(await exists(path.join(nested, 'server.js')))) {
-    throw new Error(`Cannot find standalone server.js under ${standaloneDir}`);
-  }
-  await mkdir(destDir, { recursive: true });
-  if (await exists(path.join(standaloneDir, 'node_modules'))) {
-    await cp(path.join(standaloneDir, 'node_modules'), path.join(destDir, 'node_modules'), { recursive: true, dereference: true });
-  }
-  if (await exists(path.join(standaloneDir, 'packages'))) {
-    await cp(path.join(standaloneDir, 'packages'), path.join(destDir, 'packages'), { recursive: true, dereference: true });
-  }
-  await cp(nested, destDir, { recursive: true, dereference: true });
-}
-
 try {
   const crateVersion = /^version\s*=\s*"([^"]+)"/m.exec(await readFile(path.join(root, 'crates/desktop/Cargo.toml'), 'utf8'))?.[1];
   const version = values['--version'] || crateVersion;
@@ -129,18 +96,15 @@ try {
   if (!args.has('--skip-build')) {
     const builds = await Promise.allSettled([
       cargo(['build', '-p', 'muteki-desktop', '-p', 'muteki-server', ...cargoProfile], { ...process.env, MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET || '14.0' }),
-      buildFrontend({ distDir: frontendDist }),
+      buildFrontend({ outDir: frontendDist }),
     ]);
     const failed = builds.find(build => build.status === 'rejected');
     if (failed) throw failed.reason;
   }
-  const standaloneDir = path.join(frontend, frontendDist, 'standalone');
-  const hasFlatStandalone = await exists(path.join(standaloneDir, 'server.js'));
-  const hasNestedStandalone = await exists(path.join(standaloneDir, 'apps/frontend/server.js'));
-  if (!hasFlatStandalone && !hasNestedStandalone) {
-    throw new Error(`Cannot find standalone server.js under ${standaloneDir}`);
+  const builtFrontend = path.join(frontend, frontendDist);
+  if (!(await exists(path.join(builtFrontend, 'index.html'))) || !(await exists(path.join(builtFrontend, 'assets')))) {
+    throw new Error(`Cannot find built Vite frontend (index.html and assets) under ${builtFrontend}`);
   }
-  const runtime = await nodeRuntime();
   await rm(staging, { recursive: true, force: true });
   const macos = path.join(staging, 'Contents/MacOS');
   const resources = path.join(staging, 'Contents/Resources');
@@ -150,32 +114,13 @@ try {
   await copyFile(path.join(binaryDir, 'muteki-server'), path.join(macos, 'muteki-server'));
   await chmod(path.join(macos, 'Muteki'), 0o755);
   await chmod(path.join(macos, 'muteki-server'), 0o755);
-  await copyStandalone(standaloneDir, path.join(resources, 'frontend'));
-  const serverFile = path.join(resources, 'frontend/server.js');
-  const configMarker = 'process.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(nextConfig)';
-  const serverSource = (await readFile(serverFile, 'utf8')).replaceAll(JSON.stringify(frontend), '__dirname').replaceAll(JSON.stringify(root), '__dirname');
-  if (!serverSource.includes(configMarker)) throw new Error('Cannot configure the standalone frontend cache: Next config marker is missing.');
-  await writeFile(serverFile, serverSource.replace(configMarker, `nextConfig.experimental.isrFlushToDisk = false;\n${configMarker}`));
-  const requiredFile = path.join(resources, 'frontend', frontendDist, 'required-server-files.json');
-  const required = JSON.parse(await readFile(requiredFile, 'utf8'));
-  required.appDir = '.';
-  required.relativeAppDir = '.';
-  if (required.config) {
-    required.config.outputFileTracingRoot = '.';
-    required.config.experimental ??= {};
-    required.config.experimental.isrFlushToDisk = false;
-    if (required.config.turbopack) required.config.turbopack.root = '.';
+  await cp(builtFrontend, path.join(resources, 'frontend'), { recursive: true, dereference: true });
+  await rm(path.join(resources, 'frontend/muteki-build-inputs.sha256'), { force: true });
+  for (const forbidden of ['frontend/node_modules', 'frontend/.next', 'frontend/server.js', 'node']) {
+    if (await exists(path.join(resources, forbidden))) {
+      throw new Error(`Unexpected legacy artifact in bundle resources: ${forbidden}`);
+    }
   }
-  await writeFile(requiredFile, JSON.stringify(required));
-  await rm(path.join(resources, 'frontend', frontendDist, 'server/route-cache'), { recursive: true, force: true });
-  await rm(path.join(resources, 'frontend', frontendDist, 'cache'), { recursive: true, force: true });
-  await cp(path.join(frontend, frontendDist, 'static'), path.join(resources, 'frontend', frontendDist, 'static'), { recursive: true });
-  await cp(path.join(frontend, 'public'), path.join(resources, 'frontend/public'), { recursive: true });
-  await mkdir(path.join(resources, 'node/bin'), { recursive: true });
-  await copyFile(path.join(runtime, 'bin/node'), path.join(resources, 'node/bin/node'));
-  await chmod(path.join(resources, 'node/bin/node'), 0o755);
-  for (const file of ['LICENSE', 'README.md', 'CHANGELOG.md']) await copyFile(path.join(runtime, file), path.join(resources, 'node', file));
-  await writeFile(path.join(resources, 'frontend-build-id'), randomUUID());
   const licenses = path.join(resources, 'licenses');
   await mkdir(licenses, { recursive: true });
   await copyFile(path.join(root, 'LICENSE'), path.join(licenses, 'Muteki-LICENSE'));
@@ -222,9 +167,8 @@ try {
 `);
   run('plutil', ['-lint', path.join(staging, 'Contents/Info.plist')]);
   await mkdir(path.join(resources, 'runtime'), { recursive: true });
-  await writeFile(path.join(resources, 'runtime/manifest.json'), `${JSON.stringify({ platform: 'darwin', arch, version, node: '../node/bin/node' }, null, 2)}\n`);
+  await writeFile(path.join(resources, 'runtime/manifest.json'), `${JSON.stringify({ platform: 'darwin', arch, version }, null, 2)}\n`);
   const signArgs = ['--force', '--sign', signIdentity, '--timestamp=none'];
-  run('codesign', ['--verify', '--strict', path.join(resources, 'node/bin/node')]);
   run('codesign', [...signArgs, '--identifier', `${bundleId}.server`, path.join(macos, 'muteki-server')]);
   run('codesign', [...signArgs, '--identifier', bundleId, staging]);
   run('codesign', ['--verify', '--deep', '--strict', staging]);

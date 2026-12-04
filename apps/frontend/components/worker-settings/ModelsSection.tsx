@@ -224,7 +224,7 @@ function ProfileSection({
       <Collapse open={customEndpoint}>
         <div className="flex flex-col gap-3 border-b border-cx-border-subtle bg-cx-bg-subtle px-5 py-4" aria-label={editingEndpoint ? "编辑模型端点" : "自定义模型端点"}>
           <p className="flex items-start gap-1.5 text-cx-xs leading-5 text-cx-fg-3">
-            <Icon name="info" size={13} className="mt-1 shrink-0" />
+            <Icon name="info" size={14} className="mt-1 shrink-0" />
             {editingEndpoint ? "端点修改立即保存；API key 留空则保留原值。" : `填写后会保存为独立模型端点，并立即用于当前 ${purpose.role}。`}
           </p>
           <div className="grid gap-3 @[560px]:grid-cols-2">

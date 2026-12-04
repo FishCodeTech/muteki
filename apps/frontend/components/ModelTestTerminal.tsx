@@ -45,7 +45,7 @@ export function ModelTestTerminal({
       <Button variant="ghost" className="wmodel-terminal-collapsed" onClick={() => setCollapsed(false)} aria-label={`展开${title}`}>
         <span><i className={stateClass} />{title.replace("终端", "日志")}</span>
         <em>{stateLabel}{result?.elapsed_ms ? ` · ${(result.elapsed_ms / 1000).toFixed(1)}s` : ""}</em>
-        <Icon name="chevronDown" size={13} />
+        <Icon name="chevronDown" size={14} />
       </Button>
     );
   }
@@ -58,7 +58,7 @@ export function ModelTestTerminal({
     <section className={`wmodel-terminal${compact ? " compact" : ""}`} aria-live="polite">
       <header>
         <span><i className={stateClass} />{title}</span>
-        <div><em>{stateLabel}</em><Button size="sm" variant="ghost" iconOnly onClick={() => setCollapsed(true)} aria-label={`收起${title}`}><Icon name="chevronDown" size={13} /></Button></div>
+        <div><em>{stateLabel}</em><Button size="sm" variant="ghost" iconOnly onClick={() => setCollapsed(true)} aria-label={`收起${title}`}><Icon name="chevronDown" size={14} /></Button></div>
       </header>
       <div className="wmodel-terminal-body">
         {testing ? <div className="system"><b>00</b><pre>{runningMessage}</pre></div> : null}

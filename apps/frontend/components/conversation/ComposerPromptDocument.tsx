@@ -473,7 +473,7 @@ export function ComposerPromptDocument({
       {empty ? (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 select-none truncate px-1 text-[length:var(--cx-msg-fs,15px)] leading-[1.6] text-cx-fg-4"
+          className="pointer-events-none absolute inset-x-0 top-0 select-none truncate px-1 text-[length:var(--cx-msg-fs,14px)] leading-[1.6] text-cx-fg-4"
         >
           {placeholder}
         </div>
@@ -493,7 +493,7 @@ export function ComposerPromptDocument({
         suppressContentEditableWarning
         data-composer-prompt-document="1"
         aria-placeholder={placeholder || undefined}
-        className="cx-prompt-editor cx-scroll max-h-[288px] min-h-[48px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 text-[length:var(--cx-msg-fs,15px)] leading-[1.6] text-cx-fg caret-cx-accent outline-none"
+        className="cx-prompt-editor cx-scroll max-h-[288px] min-h-[48px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 text-[length:var(--cx-msg-fs,14px)] leading-[1.6] text-cx-fg caret-cx-accent outline-none"
         onInput={() => {
           if (composing) return;
           emitFromDom(false);
@@ -670,7 +670,7 @@ export function ContextNodeChip({
       data-node-id={node.node_id}
       data-ref-status={tone}
     >
-      <Icon name={capabilityIcon(node.kind, node.id)} size={11} className="shrink-0" />
+      <Icon name={capabilityIcon(node.kind, node.id)} size={12} className="shrink-0" />
       <button
         type="button"
         className="min-w-0 truncate rounded-sm text-left enabled:hover:underline enabled:hover:underline-offset-2 disabled:cursor-default"
@@ -688,7 +688,7 @@ export function ContextNodeChip({
           onClick={onRemove}
           className="grid size-5 shrink-0 place-items-center rounded-full opacity-60 hover:bg-[color-mix(in_srgb,currentColor_14%,transparent)] hover:opacity-100"
         >
-          <Icon name="x" size={10} />
+          <Icon name="x" size={12} />
         </button>
       ) : null}
     </span>

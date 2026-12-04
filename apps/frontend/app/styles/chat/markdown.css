@@ -1,7 +1,7 @@
 
 .cx-prose {
-  --cx-prose-fs: var(--cx-msg-fs, 15px);
-  --cx-prose-lh: 1.7;
+  --cx-prose-fs: var(--cx-msg-fs, 14px);
+  --cx-prose-lh: 1.625;
   --cx-prose-gap: 1em;
   min-width: 0;
   max-width: 100%;
@@ -13,8 +13,8 @@
 }
 
 .cx-prose-sm {
-  --cx-prose-fs: calc(var(--cx-msg-fs, 15px) - 1px);
-  --cx-prose-lh: 1.65;
+  --cx-prose-fs: calc(var(--cx-msg-fs, 14px) - 1px);
+  --cx-prose-lh: 1.6;
   --cx-prose-gap: 0.6em;
   color: var(--cx-fg-2);
 }
@@ -141,6 +141,8 @@
 .cx-md-table-wrap {
   max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--cx-border);
   border-radius: 0.75rem;
 }
@@ -183,6 +185,40 @@
   background: none;
   cursor: zoom-in;
   border-radius: 12px;
+}
+.cx-md-img-button-sized {
+  overflow: hidden;
+  background: var(--cx-bg-subtle);
+}
+.cx-md-img-sized {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: contain;
+}
+.cx-md-img-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: min(100%, 480px);
+  aspect-ratio: 16 / 10;
+  max-height: 420px;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--cx-border-subtle);
+  background: var(--cx-bg-subtle);
+}
+.cx-md-img-contained {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  object-fit: contain;
+}
+.cx-md-img-loading-frame {
+  padding: 16px;
+  text-align: center;
 }
 .cx-md-img-button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .cx-md-img-alt { color: var(--cx-fg-3); font-style: italic; }
@@ -234,4 +270,14 @@
 .cx-prose :where(h1, h2, h3) { margin-top: calc(var(--cx-prose-gap) * 1.6); font-size: 1.18em; }
 .cx-prose :where(h1) { font-size: 1.35em; font-weight: 600; }
 .cx-prose :where(h2) { font-size: 1.25em; font-weight: 600; }
-.cx-prose .cx-code { margin: calc(var(--cx-prose-gap) * 1.2) 0; }
+.cx-prose .cx-code { margin: calc(var(--cx-prose-gap) * 1.2) 0; max-width: 100%; }
+.cx-code .cx-scroll { overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+@media (max-width: 640px) {
+  .cx-md-table-wrap :where(th, td) { padding: 7px 10px; }
+}
+@media (hover: none) {
+  [data-slot="code-block"] > div:first-child > div:last-child { opacity: 1; }
+}
+@media (pointer: coarse) {
+  [data-slot="code-block"] > div:first-child button { min-width: 32px; min-height: 32px; }
+}

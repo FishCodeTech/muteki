@@ -521,10 +521,18 @@ pub(in crate::runs::src_api::domains) fn ingest(
             "size":content.len(),"name":"openapi-source","media_type":media_type,
             "source_run_id":body["source_run_id"],"source_event_seq":null,
             "original":true,"complete":"complete"});
-        let saved_artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,
-            "size":content.len(),"name":"openapi-source","media_type":media_type,
-            "source_run_id":body["source_run_id"],"source_event_seq":null,
-            "data":base64::engine::general_purpose::STANDARD.encode(&content),"created_at":now()});
+        let mut extra = serde_json::Map::new();
+        extra.insert("source_run_id".into(), body["source_run_id"].clone());
+        extra.insert("source_event_seq".into(), Value::Null);
+        let saved_artifact = crate::runs::src_api::domains::build_cas_artifact_row(
+            s,
+            task_id,
+            &artifact_id,
+            &content,
+            "openapi-source",
+            media_type,
+            Some(extra),
+        )?;
         let payload = json!({"content_digest":format!("{:x}",Sha256::digest(&content)),"source_digest":format!("{:x}",Sha256::digest(&content)),"document_type":"openapi","extractor_version":EXTRACTOR,
             "source_url":source_url,"source_run_id":body["source_run_id"],
             "artifact":artifact,"observed_at":body["observed_at"],"ingested_at":now(),

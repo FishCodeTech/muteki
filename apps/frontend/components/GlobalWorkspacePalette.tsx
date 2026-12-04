@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useMemo, useState, type Dispatch, type SetStateAction } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter } from "@/lib/navigation";
 import { Dialog, Kbd, OptionList, SearchInput, useListKeyboard, type ListOption } from "@muteki/ui";
 import type { IconName } from "@muteki/ui";
 import { iconOf, publicDescriptionOf, recentStateLabel } from "@/lib/workspaceNavigation";
@@ -57,6 +57,15 @@ export function GlobalWorkspacePalette({ overview, open, setOpen }: { overview: 
         detail: `最近工作区 · ${recentStateLabel(item.status, item.kindId, item.running)}`,
         href: item.href,
         icon: item.kindId === "conversation" ? "terminal" : item.kindId === "competition" ? "grid" : "target",
+      });
+    }
+    if (process.env.NODE_ENV !== "production") {
+      base.push({
+        id: "dev-ui-preview",
+        label: "Muteki UI Preview",
+        detail: "内部组件验收预览页 /dev/ui",
+        href: "/dev/ui",
+        icon: "layers",
       });
     }
     return base;

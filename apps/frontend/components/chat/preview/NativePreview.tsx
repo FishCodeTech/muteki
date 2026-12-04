@@ -123,6 +123,44 @@ function disjoint(holes: Hole[]): Hole[] {
 }
 
 const PROBE_GAP = 200;
+const HOLES_THROTTLE_MS = 80;
+const OVERLAY_SELECTOR = '[data-cx-layer], .cx-portal, [data-portal-scope], [role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], [aria-modal="true"], [popover], [data-slot="popover-content"], [data-slot="menu-content"], [data-slot="select-content"], [data-slot="tooltip-content"], [data-slot="hover-card-content"], [data-slot="dialog-content"], [data-slot="drawer-content"], [data-slot="toaster"]';
+
+function hasVisibleModalDialog(node: HTMLElement): boolean {
+  const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+  for (let i = 0; i < dialogs.length; i += 1) {
+    const dialog = dialogs[i];
+    if (dialog.getClientRects().length > 0 && !dialog.contains(node)) return true;
+  }
+  return false;
+}
+
+function isOverlayNode(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.matches(OVERLAY_SELECTOR) || Boolean(node.querySelector(OVERLAY_SELECTOR));
+}
+
+function hasRelevantMutation(records: MutationRecord[], previewNode: HTMLElement): boolean {
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    const target = record.target;
+    if (target === document.body) return true;
+    if (!(target instanceof Element)) continue;
+    if (target.contains(previewNode) || previewNode.contains(target)) return true;
+    if (record.attributeName === "aria-modal") return true;
+    if (target.closest(OVERLAY_SELECTOR)) return true;
+    if (target.parentElement === document.body) return true;
+    if (record.type === "childList") {
+      for (let j = 0; j < record.addedNodes.length; j += 1) {
+        if (isOverlayNode(record.addedNodes[j])) return true;
+      }
+      for (let j = 0; j < record.removedNodes.length; j += 1) {
+        if (isOverlayNode(record.removedNodes[j])) return true;
+      }
+    }
+  }
+  return false;
+}
 
 const shownPreviews = new Map<string, string>();
 
@@ -140,9 +178,14 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
 }) {
   const element = useRef<HTMLDivElement>(null);
   const currentId = useRef("");
+  const hiddenRef = useRef(true);
   const latest = useRef({ url, active, revision, persistent, viewport, cornerRadius, onEvent, onShown });
   latest.current = { url, active, revision, persistent, viewport, cornerRadius, onEvent, onShown };
-  const updateRef = useRef<() => void>(() => {});
+  const controlsRef = useRef<{
+    schedule: (forceHoles?: boolean) => void;
+    update: (forceHoles?: boolean) => void;
+    requestProbe: () => void;
+  } | null>(null);
 
   useEffect(() => {
     const bridge = desktopChatBridge();
@@ -152,15 +195,18 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
     }
     let disposed = false;
     let scheduled = 0;
+    let scheduledForceHoles = false;
     let lastRevision = latest.current.revision;
     let requestGeneration = 0;
-    let hidden = false;
+    hiddenRef.current = true;
     let needsShown = true;
     let opening = false;
     const remembered = new Set<Element>();
     let probeDue = false;
     let lastProbe = -Infinity;
     let probeTimer = 0;
+    let lastHolesAt = -Infinity;
+    let holesTimer = 0;
     let lastOpened: { x: number; y: number; width: number; height: number; viewportWidth: number; viewportHeight: number; cornerRadius: number; holes: Hole[]; url: string; persistent: boolean } | null = null;
     const pending: DesktopPreviewEvent[] = [];
     const receive = (event: DesktopPreviewEvent) => {
@@ -174,32 +220,61 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       if (event.id === currentId.current) latest.current.onEvent(event);
     };
     const unsubscribe = bridge.onPreview(receive);
-    const update = () => {
+    const update = (forceHoles = false) => {
       if (disposed) return;
       const node = element.current;
       if (!node) return;
       const state = latest.current;
-      const rect = node.getBoundingClientRect();
-      const dialogVisible = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
-        .some((dialog) => dialog.getClientRects().length > 0 && !dialog.contains(node));
-      const onScreen = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0) >= 1
-        && Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0) >= 1;
-      if (!state.active || document.hidden || dialogVisible || rect.width < 1 || rect.height < 1 || !onScreen) {
+      const hidePreview = () => {
+        if (hiddenRef.current) return;
         ++requestGeneration;
-        hidden = true;
+        hiddenRef.current = true;
         needsShown = true;
         opening = false;
         lastOpened = null;
         pending.length = 0;
+        if (holesTimer) {
+          window.clearTimeout(holesTimer);
+          holesTimer = 0;
+        }
         if (shownPreviews.get(threadId) === currentId.current) shownPreviews.delete(threadId);
         void bridge.closePreview!({ id: currentId.current || undefined, surfaceId, hide: true }).catch((error) => receive({ id: currentId.current, threadId, url: state.url, status: "error", message: String(error) }));
+      };
+      if (!state.active || document.hidden) {
+        hidePreview();
         return;
       }
-      hidden = false;
-      const reused = paneResizing() ? lastOpened?.holes : undefined;
-      const probe = probeDue && !reused;
-      if (probe) { probeDue = false; lastProbe = performance.now(); }
-      const holes = reused ?? findHoles(node, rect, remembered, probe);
+      const rect = node.getBoundingClientRect();
+      const dialogVisible = hasVisibleModalDialog(node);
+      const onScreen = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0) >= 1
+        && Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0) >= 1;
+      if (dialogVisible || rect.width < 1 || rect.height < 1 || !onScreen) {
+        hidePreview();
+        return;
+      }
+      hiddenRef.current = false;
+      const now = performance.now();
+      const resizing = paneResizing();
+      const canReuseHoles = Boolean(lastOpened) && (resizing || (!forceHoles && !probeDue && now - lastHolesAt < HOLES_THROTTLE_MS));
+      let holes: Hole[];
+      if (canReuseHoles && lastOpened) {
+        holes = lastOpened.holes;
+        if (!resizing && !holesTimer) {
+          holesTimer = window.setTimeout(() => {
+            holesTimer = 0;
+            schedule(true);
+          }, Math.max(16, HOLES_THROTTLE_MS - (now - lastHolesAt)));
+        }
+      } else {
+        if (holesTimer) {
+          window.clearTimeout(holesTimer);
+          holesTimer = 0;
+        }
+        const probe = probeDue && !resizing;
+        if (probe) { probeDue = false; lastProbe = now; }
+        lastHolesAt = now;
+        holes = findHoles(node, rect, remembered, probe);
+      }
       const reload = state.revision !== lastRevision;
       lastRevision = state.revision;
       const viewportWidth = state.viewport?.width ?? rect.width;
@@ -237,7 +312,7 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
         if (!opened || typeof opened.id !== "string" || !opened.id) throw new Error("desktop.preview.invalid_reply: 预览缺少身份");
         if (disposed) { void bridge.closePreview!({ id: opened.id, surfaceId }).catch((error) => console.error("desktop.preview.cleanup_failed", error)); return; }
         if (generation !== requestGeneration) {
-          if (hidden) void bridge.closePreview!({ id: opened.id, surfaceId, hide: true }).catch((error) => console.error("desktop.preview.hide_failed", error));
+          if (hiddenRef.current) void bridge.closePreview!({ id: opened.id, surfaceId, hide: true }).catch((error) => console.error("desktop.preview.hide_failed", error));
           return;
         }
         opening = false;
@@ -253,25 +328,73 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
           opening = false;
           lastOpened = null;
           pending.length = 0;
+          if (!currentId.current) hiddenRef.current = true;
           latest.current.onEvent({ id: currentId.current, threadId, url: state.url, status: "error", message: error instanceof Error ? error.message : String(error) });
         }
       });
     };
-    const run = () => { scheduled = 0; update(); };
-    const schedule = () => {
+    const run = () => {
+      scheduled = 0;
+      const force = scheduledForceHoles;
+      scheduledForceHoles = false;
+      update(force);
+    };
+    const schedule = (forceHoles = false) => {
+      if (forceHoles) scheduledForceHoles = true;
       if (!scheduled) scheduled = requestAnimationFrame(run);
     };
-    const resized = () => {
-      cancelAnimationFrame(scheduled);
-      run();
+    const flush = (forceHoles = false) => {
+      if (scheduled) {
+        cancelAnimationFrame(scheduled);
+        scheduled = 0;
+      }
+      const force = forceHoles || scheduledForceHoles;
+      scheduledForceHoles = false;
+      update(force);
     };
-    const offResizeEnd = onPaneResizeEnd(schedule);
-    updateRef.current = schedule;
+    const requestProbe = () => {
+      if (!latest.current.active || document.hidden) return;
+      const wait = lastProbe + PROBE_GAP - performance.now();
+      if (wait > 0) {
+        if (!probeTimer) probeTimer = window.setTimeout(() => { probeTimer = 0; requestProbe(); }, wait);
+        return;
+      }
+      probeDue = true;
+      schedule(true);
+    };
+    controlsRef.current = { schedule, update: flush, requestProbe };
+    schedule(true);
+    return () => {
+      disposed = true;
+      ++requestGeneration;
+      hiddenRef.current = true;
+      cancelAnimationFrame(scheduled);
+      window.clearTimeout(probeTimer);
+      window.clearTimeout(holesTimer);
+      unsubscribe();
+      controlsRef.current = null;
+      if (shownPreviews.get(threadId) === currentId.current) shownPreviews.delete(threadId);
+      void bridge.closePreview!({ id: currentId.current || undefined, surfaceId }).catch((error) => console.error("desktop.preview.cleanup_failed", error));
+      currentId.current = "";
+    };
+  }, [surfaceId, threadId]);
+
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    if (!active) {
+      controls.update(false);
+      return;
+    }
+    const schedule = () => controls.schedule(false);
+    const scheduleForced = () => controls.schedule(true);
+    const resized = () => controls.update(true);
+    const offResizeEnd = onPaneResizeEnd(scheduleForced);
     const running = new Map<Element, Set<string>>();
     let tracking = 0;
     let trackUntil = 0;
     const track = () => {
-      update();
+      controls.update(false);
       tracking = running.size && performance.now() < trackUntil ? requestAnimationFrame(track) : 0;
       if (!tracking) running.clear();
     };
@@ -298,7 +421,7 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       if (!properties) return;
       properties.delete(event.propertyName);
       if (!properties.size) running.delete(target);
-      if (!running.size) schedule();
+      if (!running.size) scheduleForced();
     };
     const animating = (event: AnimationEvent) => {
       const target = event.target;
@@ -318,21 +441,18 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
         properties.delete(`animation:${event.animationName}`);
         if (!properties.size) running.delete(target as Element);
       }
-      if (properties) schedule();
+      if (properties) scheduleForced();
     };
-    const requestProbe = () => {
-      const wait = lastProbe + PROBE_GAP - performance.now();
-      if (wait > 0) {
-        if (!probeTimer) probeTimer = window.setTimeout(() => { probeTimer = 0; requestProbe(); }, wait);
-        return;
-      }
-      probeDue = true;
-      schedule();
-    };
+    const inputTimers = new Set<number>();
     const input = () => {
-      requestProbe();
-      window.setTimeout(requestProbe, 250);
-      window.setTimeout(requestProbe, 620);
+      controls.requestProbe();
+      for (const delay of [250, 620]) {
+        const id = window.setTimeout(() => {
+          inputTimers.delete(id);
+          controls.requestProbe();
+        }, delay);
+        inputTimers.add(id);
+      }
     };
     document.addEventListener("transitionrun", follow, true);
     document.addEventListener("transitionend", settle, true);
@@ -343,18 +463,20 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
     for (const type of ["pointerup", "keyup", "focusin"]) document.addEventListener(type, input, true);
     const resize = new ResizeObserver(resized);
     if (element.current) resize.observe(element.current);
-    const mutations = new MutationObserver(schedule);
+    const mutations = new MutationObserver((records) => {
+      const node = element.current;
+      if (!node || !hasRelevantMutation(records, node)) return;
+      controls.schedule(false);
+    });
     mutations.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-modal", "hidden", "style", "class"] });
-    window.addEventListener("resize", schedule);
+    window.addEventListener("resize", scheduleForced);
     window.addEventListener("scroll", schedule, true);
-    document.addEventListener("visibilitychange", schedule);
-    schedule();
+    document.addEventListener("visibilitychange", scheduleForced);
+    controls.schedule(true);
     return () => {
-      disposed = true;
-      ++requestGeneration;
-      cancelAnimationFrame(scheduled);
       cancelAnimationFrame(tracking);
-      window.clearTimeout(probeTimer);
+      for (const id of inputTimers) window.clearTimeout(id);
+      inputTimers.clear();
       document.removeEventListener("transitionrun", follow, true);
       document.removeEventListener("transitionend", settle, true);
       document.removeEventListener("transitioncancel", settle, true);
@@ -362,17 +484,15 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       document.removeEventListener("animationend", animated, true);
       document.removeEventListener("animationcancel", animated, true);
       for (const type of ["pointerup", "keyup", "focusin"]) document.removeEventListener(type, input, true);
-      resize.disconnect(); mutations.disconnect(); unsubscribe(); offResizeEnd();
-      window.removeEventListener("resize", schedule);
+      resize.disconnect();
+      mutations.disconnect();
+      offResizeEnd();
+      window.removeEventListener("resize", scheduleForced);
       window.removeEventListener("scroll", schedule, true);
-      document.removeEventListener("visibilitychange", schedule);
-      updateRef.current = () => {};
-      if (shownPreviews.get(threadId) === currentId.current) shownPreviews.delete(threadId);
-      void bridge.closePreview!({ id: currentId.current || undefined, surfaceId }).catch((error) => console.error("desktop.preview.cleanup_failed", error));
-      currentId.current = "";
+      document.removeEventListener("visibilitychange", scheduleForced);
     };
-  }, [surfaceId, threadId]);
+  }, [surfaceId, threadId, active]);
 
-  useEffect(() => { updateRef.current(); }, [url, active, revision, persistent, viewport?.width, viewport?.height, cornerRadius]);
+  useEffect(() => { controlsRef.current?.schedule(false); }, [url, active, revision, persistent, viewport?.width, viewport?.height, cornerRadius]);
   return <div ref={element} className="h-full w-full bg-white" role="region" aria-label="隔离的桌面网页预览" />;
 }

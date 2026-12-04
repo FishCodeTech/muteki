@@ -261,7 +261,7 @@ pub async fn implemented(
             decode(args).and_then(|p| control_reader::file_edits(s, caller, p))
         }
         "muteki_get_settings" => decode(args).and_then(|p| settings(s, caller, p)),
-        "muteki_list_providers" => providers(s, caller).await,
+        "muteki_list_providers" => providers(s, caller, args).await,
         "muteki_start_thread" => match args["request_id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
@@ -419,15 +419,41 @@ pub fn settings(s: &AppState, caller: &str, p: GetSettingsParams) -> Result<Valu
         json!({"settings":value,"redacted":count,"omitted":["environment variable values","settings keys this build does not know"]}),
     )
 }
-pub async fn providers(s: &Arc<AppState>, caller: &str) -> Result<Value, Value> {
+fn compact_runtime_row(runtime: &Value) -> Value {
+    let mut compact = runtime.clone();
+    let count = runtime["models"].as_array().map_or(0, Vec::len);
+    if let Some(obj) = compact.as_object_mut() {
+        obj.remove("models");
+        obj.insert("model_count".to_owned(), json!(count));
+    }
+    compact
+}
+
+pub async fn providers(s: &Arc<AppState>, caller: &str, args: &Value) -> Result<Value, Value> {
     let inventory =
         crate::chat_subagents::query(s, caller, "conversation.subagent.runtimes", &json!({}))
             .await
             .map_err(|(_, b)| b.0["error"].clone())?;
+    let provider_filter = args["provider"]
+        .as_str()
+        .or_else(|| args["engine"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let include_models = args["include_models"].as_bool().unwrap_or(true);
     let rows = inventory["runtimes"]
         .as_array()
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            provider_filter.as_ref().is_none_or(|filter| {
+                row["engine"]
+                    .as_str()
+                    .is_some_and(|engine| engine.eq_ignore_ascii_case(filter))
+            })
+        })
+        .collect::<Vec<_>>();
     let mut grouped = std::collections::BTreeMap::<String, Vec<&Value>>::new();
     for row in &rows {
         let engine = row["engine"].as_str().ok_or_else(|| error("runtime inventory is missing engine"))?;
@@ -437,19 +463,24 @@ pub async fn providers(s: &Arc<AppState>, caller: &str) -> Result<Value, Value> 
     for (engine, runtimes) in grouped {
         let mut models = Vec::new();
         let mut profiles = Vec::new();
+        let mut compact_runtimes = Vec::new();
         for runtime in &runtimes {
-            let mut profile = (**runtime).clone();
+            let compact = compact_runtime_row(runtime);
+            let mut profile = compact.clone();
             profile["id"] = runtime["credential_id"].clone();
             profile["display_name"] = runtime["credential_id"].clone();
             profile["enabled"] = runtime["available"].clone();
             profiles.push(profile);
-            for model in runtime["models"].as_array().into_iter().flatten() {
-                let mut model = model.clone();
-                model["profile"] = runtime["credential_id"].clone();
-                model["adapter_id"] = runtime["adapter_id"].clone();
-                model["instance_id"] = runtime["instance_id"].clone();
-                model["is_default"] = json!(runtime["default_model"] == model["id"]);
-                models.push(model);
+            compact_runtimes.push(compact);
+            if include_models {
+                for model in runtime["models"].as_array().into_iter().flatten() {
+                    let mut model = model.clone();
+                    model["profile"] = runtime["credential_id"].clone();
+                    model["adapter_id"] = runtime["adapter_id"].clone();
+                    model["instance_id"] = runtime["instance_id"].clone();
+                    model["is_default"] = json!(runtime["default_model"] == model["id"]);
+                    models.push(model);
+                }
             }
         }
         let descriptor = crate::agent_runtime::descriptors::find(&engine)
@@ -457,14 +488,21 @@ pub async fn providers(s: &Arc<AppState>, caller: &str) -> Result<Value, Value> 
         let adapter = descriptor.adapter(&descriptor.identity.default_adapter_id)
             .ok_or_else(|| error(format!("missing default adapter for {engine}")))?;
         let caps = &adapter.capabilities;
-        providers.push(json!({
+        let mcp_servers = caps.mcp
+            || crate::agent_runtime::pool::supports_mcp_gateway(&adapter.adapter_id);
+        let mut provider_entry = json!({
             "kind": engine, "name": engine, "display_name": descriptor.identity.display_name,
             "caps": {"steering":caps.steer,"fork":caps.fork,"manual_compaction":caps.compaction,
-                "mcp_servers":caps.mcp,"subagents":caps.subagents},
-            "models":models,"profiles":profiles,"runtimes":runtimes,
+                "mcp_servers":mcp_servers,"subagents":caps.subagents},
+            "profiles":profiles,"runtimes":compact_runtimes,
             "supported_efforts":caps.supported_efforts,
-        }));
+        });
+        if include_models {
+            provider_entry["models"] = json!(models);
+        }
+        providers.push(provider_entry);
     }
-    Ok(json!({"providers":providers,"runtimes":rows,"current_runtime":inventory["current_runtime"],
+    let compact_top_runtimes = rows.iter().map(compact_runtime_row).collect::<Vec<_>>();
+    Ok(json!({"providers":providers,"runtimes":compact_top_runtimes,"current_runtime":inventory["current_runtime"],
         "note":inventory["note"]}))
 }

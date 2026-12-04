@@ -272,23 +272,26 @@
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
   font: 14px/1.5 var(--font-sans);
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+#root { height: 100%; }
 
-.login-gate { position: fixed; inset: 0; z-index: var(--z-gate); display: grid; align-items: center; justify-items: center; overflow-y: auto; padding: 32px 20px; background: var(--cx-bg); color: var(--cx-fg); }
+.login-gate { position: fixed; inset: 0; z-index: var(--z-gate); display: grid; align-items: center; justify-items: center; overflow-y: auto; padding: max(32px, env(safe-area-inset-top, 0px)) max(20px, env(safe-area-inset-right, 0px)) max(32px, env(safe-area-inset-bottom, 0px)) max(20px, env(safe-area-inset-left, 0px)); background: var(--cx-bg); color: var(--cx-fg); }
 .login-gate-card { width: min(400px, 100%); min-width: 0; border-radius: 16px; background: var(--cx-elevated); box-shadow: 0 0 0 1px var(--cx-ring), var(--cx-shadow-xs); overflow: hidden; }
 .login-gate-copy { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 28px 28px 0; }
 .login-gate-copy .muteki-logo { margin-bottom: 16px; }
 .login-gate-copy h1 { margin: 0; font-size: 20px; line-height: 1.45; font-weight: 600; letter-spacing: -.02em; color: var(--cx-fg); }
 .login-gate-copy p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--cx-fg-3); }
-.login-gate-form { display: flex; flex-direction: column; gap: 18px; padding: 24px 28px 28px; }
-.login-gate-error { margin: -8px 0 0; font-size: 13px; line-height: 1.6; color: var(--cx-danger); overflow-wrap: anywhere; }
+.login-gate-form { display: flex; flex-direction: column; min-height: 256px; gap: 18px; padding: 24px 28px 28px; box-sizing: border-box; }
+.login-gate-error { margin: -8px 0 0; min-height: 21px; font-size: 13px; line-height: 1.6; color: var(--cx-danger); overflow-wrap: anywhere; }
+.login-gate-error-empty { visibility: hidden; }
 .login-gate-notice { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--cx-bg-subtle); color: var(--cx-fg-2); font-size: 13px; line-height: 1.6; }
-.login-gate-checking { display: flex; align-items: center; gap: 10px; padding: 32px 28px; color: var(--cx-fg-3); font-size: 14px; }
-.login-gate-unavailable { display: flex; flex-direction: column; gap: 20px; padding: 24px 28px 28px; }
+.login-gate-checking { display: flex; align-items: center; justify-content: center; min-height: 256px; gap: 10px; padding: 32px 28px; box-sizing: border-box; color: var(--cx-fg-3); font-size: 14px; }
+.login-gate-unavailable { display: flex; flex-direction: column; justify-content: center; min-height: 256px; gap: 20px; padding: 24px 28px 28px; box-sizing: border-box; }
 .login-gate-unavailable .login-gate-error { margin: 0; }
-.login-gate-service { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 28px; border-top: 1px solid var(--cx-border-subtle); background: var(--cx-bg-subtle); }
-.login-gate-service > div { display: flex; flex-direction: column; min-width: 0; gap: 2px; color: var(--cx-fg-3); font-size: 12px; line-height: 1.5; }
-.login-gate-service > div > span:last-child { color: var(--cx-fg-2); overflow-wrap: anywhere; }
-@media (max-width: 420px) { .login-gate { padding: 20px 16px; } .login-gate-copy { padding: 24px 24px 0; } .login-gate-form, .login-gate-unavailable { padding-left: 24px; padding-right: 24px; } .login-gate-service { padding-left: 24px; padding-right: 24px; } }
+.login-gate-service { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; padding: 14px 28px; border-top: 1px solid var(--cx-border-subtle); background: var(--cx-bg-subtle); }
+.login-gate-service-actions { display: flex; flex: none; align-items: center; gap: 4px; }
+.login-gate-service > div:first-child { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 2px; color: var(--cx-fg-3); font-size: 12px; line-height: 1.5; }
+.login-gate-service > div:first-child > span:last-child { min-height: 18px; color: var(--cx-fg-2); overflow-wrap: anywhere; }
+@media (max-width: 420px) { .login-gate { padding: max(20px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); } .login-gate-copy { padding: 24px 24px 0; } .login-gate-form, .login-gate-unavailable { padding-left: 24px; padding-right: 24px; } .login-gate-service { padding-left: 24px; padding-right: 24px; } }
 
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;

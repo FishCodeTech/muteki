@@ -41,7 +41,7 @@ export function screenshotFile(element: DesktopPickedElement): File | null {
 export function ElementPickingBar({ onCancel }: { onCancel: () => void }) {
   return (
     <div role="status" className="flex shrink-0 items-center gap-2 border-b border-cx-border-subtle bg-cx-accent-soft px-3 py-1.5 text-cx-xs text-cx-fg-2">
-      <Icon name="mousePointer" size={13} className="text-cx-accent" />
+      <Icon name="mousePointer" size={14} className="text-cx-accent" />
       <span className="min-w-0 flex-1 truncate">
         在页面中点击要选取的元素 · <Kbd>↑</Kbd> 选父元素 · <Kbd>Esc</Kbd> 取消
       </span>
@@ -77,7 +77,6 @@ export function ElementPickStrip({
     <div className="cx-animate-in shrink-0 border-b border-cx-border-subtle bg-cx-bg-subtle px-3 py-2.5" data-testid="preview-element-pick">
       <div className="flex items-start gap-3">
         {thumb ? (
-          // eslint-disable-next-line @next/next/no-img-element
           <img
             src={thumb}
             alt={`${element.tag} 截图`}

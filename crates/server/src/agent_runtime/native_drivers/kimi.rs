@@ -147,6 +147,8 @@ impl Projection {
         };
         self.flush_text(tx);
         self.prompt = None;
+        self.tools.clear();
+        self.agents.clear();
         Self::emit(
             tx,
             AgentEvent::TurnCompleted {
@@ -205,7 +207,7 @@ impl Projection {
                     }
                     let projected = questions
                         .iter()
-                        .map(|q| UserInputQuestion { contract: agent::native_question_contract(q),
+                        .map(|q| UserInputQuestion { contract: agent::native_question_contract(q), 
                             id: text(&q["id"]),
                             header: text(&q["header"]),
                             question: text(&q["question"]),
@@ -319,6 +321,12 @@ impl Projection {
                 }
             }
             Self::emit(tx, AgentEvent::ItemUpdated(item.clone()));
+            if matches!(
+                kind,
+                "subagent.completed" | "subagent.failed" | "subagent.cancelled"
+            ) {
+                self.agents.remove(id);
+            }
             return;
         }
         if let Some(owner) = owner {
@@ -508,7 +516,7 @@ impl Projection {
                 self.pending.insert(id.clone(), owner.map(str::to_owned));
                 Self::emit(
                     tx,
-                    AgentEvent::ApprovalRequested(ApprovalRequest {native_execution, tool_call_id: data["toolCallId"].as_str().or_else(||data["call_id"].as_str()).map(str::to_owned),
+                    AgentEvent::ApprovalRequested(ApprovalRequest {native_execution, tool_call_id: data["toolCallId"].as_str().or_else(||data["call_id"].as_str()).map(str::to_owned), 
                         id,
                         turn_id: self.turn.clone(),
                         parent_item_id: owner.map(str::to_owned),
@@ -627,9 +635,22 @@ async fn stream(
     api: Api,
     projection: Arc<Mutex<Projection>>,
     tx: Sender<AgentEvent>,
+    child_dead: Arc<std::sync::atomic::AtomicBool>,
 ) {
     loop {
-        while let Some(message) = ws.next().await {
+        loop {
+            while tx.len() >= 450 {
+                if child_dead.load(std::sync::atomic::Ordering::Relaxed) || tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if child_dead.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let Some(message) = ws.next().await else {
+                break;
+            };
             let frame = match message {
                 Ok(Message::Text(raw)) => serde_json::from_str::<Value>(&raw).ok(),
                 Ok(Message::Ping(bytes)) => {
@@ -669,7 +690,7 @@ async fn stream(
                 _ => projection.lock().await.frame(&tx, &frame),
             }
         }
-        if tx.is_closed() {
+        if tx.is_closed() || child_dead.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         Projection::emit(
@@ -681,13 +702,16 @@ async fn stream(
         );
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if tx.is_closed() || child_dead.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let mut cursor = projection.lock().await.cursor.clone();
             if let Ok(connected) = api.connect(&mut cursor).await {
                 projection.lock().await.cursor = cursor;
                 ws = connected;
                 break;
             }
-            if tx.is_closed() {
+            if tx.is_closed() || child_dead.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
         }
@@ -873,8 +897,8 @@ pub async fn start_kimi_local_server(
         cursor: cursor.clone(),
         ..Default::default()
     }));
-    let (cmd_tx, cmd_rx) = smol::channel::unbounded();
-    let (evt_tx, evt_rx) = smol::channel::unbounded();
+    let (cmd_tx, cmd_rx) = smol::channel::bounded(512);
+    let (evt_tx, evt_rx) = smol::channel::bounded(512);
     if let Some(pid)=child.as_ref().and_then(|child|child.id()){let _=evt_tx.try_send(AgentEvent::ProcessStarted{pid});}
     Projection::emit(
         &evt_tx,
@@ -884,9 +908,27 @@ pub async fn start_kimi_local_server(
             model: model.clone(),
         },
     );
-    let reader = tokio::spawn(stream(ws, api.clone(), projection.clone(), evt_tx.clone()));
+    let child_dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = tokio::spawn(stream(ws, api.clone(), projection.clone(), evt_tx.clone(), child_dead.clone()));
     tokio::spawn(async move {
-        while let Ok(command) = cmd_rx.recv().await {
+        let mut child_tick = tokio::time::interval(Duration::from_secs(2));
+        child_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let command = tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                },
+                _ = child_tick.tick(), if child.is_some() => {
+                    if let Some(proc) = child.as_mut()
+                        && matches!(proc.try_wait(), Ok(Some(_)))
+                    {
+                        child_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    continue;
+                }
+            };
             let result = match command {
                 SessionCommand::SendTurn {
                     delivery_id,

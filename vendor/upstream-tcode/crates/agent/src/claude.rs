@@ -106,6 +106,9 @@ pub async fn start(opts: SessionOptions) -> Result<SessionHandle, AgentError> {
         .arg("--permission-mode")
         .arg(launch_permission_mode)
         .arg("--allow-dangerously-skip-permissions");
+    for root in crate::writable_roots(&opts.option_selections) {
+        cmd.arg("--add-dir").arg(root);
+    }
 
     if native_rewind {
         // User-message UUIDs are Claude's native checkpoint ids. SDK file
@@ -185,13 +188,13 @@ pub async fn start(opts: SessionOptions) -> Result<SessionHandle, AgentError> {
         .take()
         .ok_or_else(|| AgentError::Spawn("child stderr missing".into()))?;
 
-    let (cmd_tx, cmd_rx) = smol::channel::unbounded::<SessionCommand>();
-    let (event_tx, event_rx) = smol::channel::unbounded::<AgentEvent>();
+    let (cmd_tx, cmd_rx) = smol::channel::bounded::<SessionCommand>(256);
+    let (event_tx, event_rx) = smol::channel::bounded::<AgentEvent>(512);
     let _=event_tx.try_send(AgentEvent::ProcessStarted{pid:child.id()});
 
     // Reader task: forward each stdout line (an item = one JSON message) into an
     // internal channel; closing the channel signals stdout EOF.
-    let (line_tx, line_rx) = smol::channel::unbounded::<String>();
+    let (line_tx, line_rx) = smol::channel::bounded::<String>(256);
     smol::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Some(line) = lines.next().await {
@@ -519,7 +522,7 @@ async fn actor_loop(
     let mut deferred_turns = VecDeque::new();
     let claude_dir = config.claude_dir.clone();
     let mut tailers = HashMap::new();
-    let (tail_tx, tail_rx) = smol::channel::unbounded::<SubagentTailNotice>();
+    let (tail_tx, tail_rx) = smol::channel::bounded::<SubagentTailNotice>(256);
     let mut goal: Option<GoalTranscript> = None;
     // (next read, last read) while goal records may still be arriving.
     let mut goal_poll: Option<(std::time::Instant, std::time::Instant)> = None;
@@ -786,8 +789,9 @@ async fn actor_loop(
     };
 
     let _ = stdin.close().await;
+    drop(tail_rx);
     for control in tailers.into_values() {
-        let _ = control.send(TailControl::Stop).await;
+        let _ = control.try_send(TailControl::Stop);
     }
     // Tail acknowledgements no longer reach this loop; release the held
     // terminal snapshots so the parent rows settle before the close.
@@ -878,7 +882,7 @@ async fn process_tail_requests(
                 if tailers.contains_key(&parent_id) {
                     continue;
                 }
-                let (control_tx, control_rx) = smol::channel::unbounded();
+                let (control_tx, control_rx) = smol::channel::bounded(32);
                 tailers.insert(parent_id.clone(), control_tx);
                 let claude_dir = claude_dir.map(Path::to_path_buf);
                 let notices = tail_tx.clone();
@@ -889,12 +893,16 @@ async fn process_tail_requests(
             }
             TailRequest::PreferPath { parent_id, path } => {
                 if let Some(control) = tailers.get(&parent_id) {
-                    let _ = control.send(TailControl::PreferPath(path)).await;
+                    let _ = control.try_send(TailControl::PreferPath(path));
                 }
             }
             TailRequest::Stop { parent_id } => {
                 if let Some(control) = tailers.get(&parent_id) {
-                    let _ = control.send(TailControl::Stop).await;
+                    if control.try_send(TailControl::Stop).is_err() {
+                        // Dropping the sender closes the channel, which run_subagent_tail
+                        // treats as TailControl::Stop without blocking actor_loop.
+                        tailers.remove(&parent_id);
+                    }
                 }
             }
         }
@@ -2082,6 +2090,7 @@ impl Mapper {
             .filter_map(|task| {
                 let id = task.get("task_id").and_then(Value::as_str)?.to_owned();
                 Some(crate::BackgroundTask {
+                    pid: None,
                     name: task
                         .get("description")
                         .and_then(Value::as_str)
@@ -3290,6 +3299,15 @@ impl Mapper {
             status,
             usage,
         });
+        if self.background_tasks.is_empty()
+            && self.tailed.is_empty()
+            && self.pending_subagent_terminals.is_empty()
+        {
+            self.child_items.clear();
+            self.item_origins.clear();
+            self.task_tools.clear();
+            self.child_mappers.clear();
+        }
         events
     }
 }

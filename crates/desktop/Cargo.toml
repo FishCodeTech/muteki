@@ -1,18 +1,21 @@
 [package]
 name = "muteki-desktop"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 
 [dependencies]
+muteki-channel = { path = "../channel" }
+muteki-server = { path = "../server" }
 nsh-core = { path = "../../vendor/upstream-nsh/crates/nsh-core", default-features = false }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "stream", "rustls-tls"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["full"] }
-axum = { version="0.8",features=["ws"] }
-futures-util="0.3"
-tokio-tungstenite={version="0.28",features=["rustls-tls-webpki-roots"]}
+http = "1.5"
+bytes = "1.12"
+url = "2.5"
+futures-util = "0.3"
 chrono = "0.4"
 sha2 = "0.10"
 

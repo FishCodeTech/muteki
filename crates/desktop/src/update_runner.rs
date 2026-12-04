@@ -116,10 +116,14 @@ pub fn launch(
     ui_origin: &str,
 ) -> std::io::Result<Child> {
     let mut command = crate::shell_env::command(app.join("Contents/MacOS").join(executable));
-    clean_env(&mut command)
-        .args(args)
-        .env("MUTEKI_BACKEND_PORT", backend_port.to_string())
-        .env("MUTEKI_UI_ORIGIN", ui_origin)
+    clean_env(&mut command).args(args);
+    if backend_port > 0 {
+        command.env("MUTEKI_BACKEND_PORT", backend_port.to_string());
+    }
+    if !ui_origin.is_empty() && ui_origin != "muteki-app://workbench" {
+        command.env("MUTEKI_UI_ORIGIN", ui_origin);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,14 +190,21 @@ fn provenance(journal: &Value) -> bool {
 }
 
 fn launch_context(journal: &Value) -> Result<(u16, String), String> {
+    let origin = journal["uiOrigin"]
+        .as_str()
+        .ok_or("Update journal has no UI origin")?;
+    if origin == "muteki-app://workbench" {
+        let port = journal["backendPort"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(0);
+        return Ok((port, origin.to_owned()));
+    }
     let port = journal["backendPort"]
         .as_u64()
         .and_then(|value| u16::try_from(value).ok())
         .filter(|value| *value > 0)
         .ok_or("Update journal has no valid backend port")?;
-    let origin = journal["uiOrigin"]
-        .as_str()
-        .ok_or("Update journal has no UI origin")?;
     let url = reqwest::Url::parse(origin).map_err(|_| "Update journal UI origin is invalid")?;
     if url.scheme() != "http"
         || url.host_str() != Some("127.0.0.1")
@@ -244,7 +255,7 @@ impl Run {
             return Err("The running app did not exit within two minutes".into());
         }
         let (port, ui_origin) = launch_context(&self.journal)?;
-        if !wait_until(Duration::from_secs(30), || !port_open(port)) {
+        if port > 0 && !wait_until(Duration::from_secs(30), || !port_open(port)) {
             return Err(format!("The old service still listens on port {port}"));
         }
         if !provenance(&self.journal) {
@@ -346,7 +357,7 @@ impl Run {
             stop(child);
         }
         if self.switched {
-            if !wait_until(Duration::from_secs(30), || !port_open(port)) {
+            if port > 0 && !wait_until(Duration::from_secs(30), || !port_open(port)) {
                 return self.write(json!({"phase": "recovery-required", "error": format!("{error}; the new service still listens on port {port}")}));
             }
             if self.current.exists() {
@@ -561,12 +572,30 @@ pub fn recover_at_launch(root: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("HTTP client")
+fn local_get_json(path: &str) -> Result<Value, String> {
+    crate::connections::runtime_handle().block_on(async move {
+        let client = crate::backend::local_pipe().await?;
+        let outcome = async {
+            let req = muteki_channel::ChannelRequest::rpc(
+                http::Method::GET,
+                path,
+                http::HeaderMap::new(),
+                bytes::Bytes::new(),
+            );
+            let resp = tokio::time::timeout(Duration::from_secs(10), client.request(req))
+                .await
+                .map_err(|_| "Local channel request timed out".to_owned())?
+                .map_err(|e| e.to_string())?;
+            if !resp.status.is_success() {
+                return Err(format!("HTTP {}", resp.status.as_u16()));
+            }
+            let body = resp.body.collect_bytes().await.map_err(|e| e.to_string())?;
+            serde_json::from_slice(&body).map_err(|e| e.to_string())
+        }
+        .await;
+        client.close().await;
+        outcome
+    })
 }
 
 /// The new version's side of the switch, after its services started with
@@ -582,21 +611,12 @@ pub fn admit(file: &Path) -> Result<(), String> {
         let _ = std::fs::write(root.join("update-test-fault.txt"), now());
         return Err("Injected validation failure (loopback test feed only)".into());
     }
-    let backend = crate::backend::backend_origin();
-    let ready: Value = client()
-        .get(format!("{backend}/api/health"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
+    let ready = local_get_json("/api/health")
         .map_err(|e| format!("Readiness check failed: {e}"))?;
     if ready["app"] != "muteki-rust" {
         return Err("The updated service is not ready".into());
     }
-    let auth: Value = client()
-        .get(format!("{backend}/api/auth/status"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
+    let auth = local_get_json("/api/auth/status")
         .map_err(|e| format!("Service identity check failed: {e}"))?;
     if auth["service_id"].as_str().is_none_or(str::is_empty) {
         return Err("The updated service did not name its identity".into());
@@ -608,63 +628,38 @@ pub fn admit(file: &Path) -> Result<(), String> {
         return Err("Update coordinator did not admit writes".into());
     }
     crate::backend::set_writes(true)?;
-    let ready:Value=client().get(format!("{backend}/api/readiness")).send().and_then(|r|r.error_for_status()).and_then(|r|r.json()).map_err(|error|format!("Activated service readiness failed: {error}"))?;
-    if ready["ready"]!=true{return Err("Activated service core initialization is incomplete".into());}
+    let ready = local_get_json("/api/readiness")
+        .map_err(|error| format!("Activated service readiness failed: {error}"))?;
+    if ready["ready"] != true {
+        return Err("Activated service core initialization is incomplete".into());
+    }
     Ok(())
 }
 
 /// The candidate's acceptance run, with services already started on
 /// private ports against an empty state directory.
 pub fn self_check() -> Result<Value, String> {
-    let backend = crate::backend::backend_origin();
-    let ui = crate::backend::ui_origin()?;
-    let ready: Value = client()
-        .get(format!("{backend}/api/readiness"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
+    let ready = local_get_json("/api/readiness")
         .map_err(|e| format!("Readiness: {e}"))?;
     if ready["ready"] != true || ready["app"] != "muteki-rust" {
         return Err("The candidate service is not ready".into());
     }
-    let auth: Value = client()
-        .get(format!("{backend}/api/auth/status"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
+    let auth = local_get_json("/api/auth/status")
         .map_err(|e| format!("Identity: {e}"))?;
     let service = auth["service_id"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("The candidate service did not name its identity")?
         .to_owned();
-    let page = client()
-        .get(format!("{ui}/chat"))
-        .send()
-        .map_err(|e| format!("Chat page: {e}"))?;
-    let html = page
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("text/html"));
-    if !page.status().is_success()
-        || !html
-        || !page.text().map_err(|e| e.to_string())?.contains("/_next/")
-    {
+    let index_path = crate::scheme::frontend_dir().join("index.html");
+    let html = std::fs::read_to_string(&index_path)
+        .map_err(|e| format!("Chat page ({}): {e}", index_path.display()))?;
+    if !html.contains("data-muteki-ui-build") {
         return Err("The candidate frontend did not serve the conversation page".into());
-    }
-    let proxied: Value = client()
-        .get(format!("{ui}/api/auth/status"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
-        .map_err(|e| format!("Frontend proxy: {e}"))?;
-    if proxied["service_id"].as_str() != Some(service.as_str()) {
-        return Err("The candidate frontend proxies to a different service".into());
     }
     Ok(
         json!({"status": "passed", "version": crate::updates::app_version(), "serviceId": service,
-        "checks": ["service readiness", "service identity", "conversation page HTML", "frontend API proxy"],
+        "checks": ["service readiness", "service identity", "conversation page HTML"],
         "rendering": "not checked: the acceptance run has no window"}),
     )
 }
@@ -755,6 +750,11 @@ mod tests {
         assert_eq!(
             launch_context(&valid),
             Ok((8131, "http://127.0.0.1:3131".into()))
+        );
+        let app_origin = json!({"backendPort":0,"uiOrigin":"muteki-app://workbench"});
+        assert_eq!(
+            launch_context(&app_origin),
+            Ok((0, "muteki-app://workbench".into()))
         );
         for invalid in [
             json!({"backendPort":0,"uiOrigin":"http://127.0.0.1:3131"}),

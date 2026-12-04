@@ -5,7 +5,7 @@ import { Button } from "@muteki/ui";
 
 import { useEffect, useState } from "react";
 import type { CSSProperties } from "react";
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import type {
   CandidateView,
   CompetitionSnapshotView,

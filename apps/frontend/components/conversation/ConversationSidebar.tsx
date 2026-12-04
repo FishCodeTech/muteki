@@ -2,7 +2,9 @@
 
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { SidebarNav, queryLooksSearchable } from "@/components/chat/sidebar/SidebarNav";
+import { SidebarNav } from "@/components/chat/sidebar/SidebarNav";
+import { displayThreadTitle } from "@/components/chat/sidebar/title";
+import { ShareDialog } from "./ShareDialog";
 import type { NavItem, NavSection } from "@/components/chat/sidebar/types";
 import { Button, Dialog, ResizeHandle, dismissToast, toast } from "@muteki/ui";
 import { readChatPreferences } from "@/lib/chatPreferences";
@@ -23,10 +25,9 @@ import { TIME_BUCKETS, parseTimestamp, timeBucketLabel, timeBucketOf, type TimeB
 import type {
   ConversationThread,
   ConversationProject,
-  ConversationSearchHit,
   SidebarPreferences,
 } from "@/lib/useConversation";
-import { fetchConversationSearch, fetchSidebarPreferences, saveSidebarPreferences } from "@/lib/useConversation";
+import { fetchSidebarPreferences, saveSidebarPreferences } from "@/lib/useConversation";
 import { REFLOW_PANEL_ATTR } from "@muteki/ui/agent";
 import {
   clampRailWidth,
@@ -42,7 +43,6 @@ import { useMediaQuery } from "@/lib/useMediaQuery";
 import { useEngineLogoPreferences } from "@/lib/engineLogoPreference";
 import { conversationStorageKey, conversationStorageScope, subscribeConversationStorageScope } from "@/lib/conversationStorageScope";
 import { useConversationLocalPreview } from "@/lib/conversationPreviewMode";
-import { mergeSidebarSearchHits, sidebarSearchFailure } from "@/lib/sidebarSearch";
 import { rebaseSidebarPreferences, sameSidebarPreferences } from "@/lib/sidebarPreferenceMerge";
 import { formatWakeTime, inboxStateOf, nextWakeAt, pruneTimeMap, type InboxState } from "@/lib/sidebarInbox";
 import { publishSidebarThreadStates, registerSidebarCommandHandler, type SidebarThreadState } from "@/lib/sidebarThreadBridge";
@@ -57,13 +57,11 @@ function scopedKey(base: string, scope: "chat" | "src"): string {
   return scope === "src" ? `${base}.src` : base;
 }
 const PROJECT_THREAD_PREVIEW_LIMIT = 5;
-const SETTLED_PAGE_SIZE = 10;
-const SETTLED_PAGE_STEP = 25;
+const ARCHIVED_PAGE_SIZE = 10;
+const ARCHIVED_PAGE_STEP = 25;
 const UNDO_WINDOW_MS = 10_000;
 
 type InboxChange =
-  | { kind: "settle" }
-  | { kind: "unsettle" }
   | { kind: "snooze"; until: number }
   | { kind: "wake" }
   | { kind: "pin" }
@@ -131,6 +129,23 @@ function errorTextOf(thread: ConversationThread): string | undefined {
   if (!error || !Object.keys(error).length) return undefined;
   const message = error.message ?? error.detail ?? error.code;
   return typeof message === "string" && message.trim() ? message.trim() : "对话异常";
+}
+
+function movableThread(thread: ConversationThread): boolean {
+  return (thread.mode || "conversation") === "conversation"
+    && !thread.side_chat
+    && !thread.ctf_run_id
+    && thread.state.lineage?.isolation !== "worktree";
+}
+
+function moveBlockedReason(thread: ConversationThread, activeSubagents: number): string | undefined {
+  const state = thread.state;
+  if (state.running_turn_id || state.status === "running") return "对话正在运行，结束后才能移动";
+  if (threadNeedsAction(thread)) return "对话正在等待审批或回答，处理后才能移动";
+  if ((state.background_tasks ?? 0) > 0) return "对话还有后台任务在运行，结束后才能移动";
+  if (activeSubagents > 0) return "对话的子代理尚未结束，结束后才能移动";
+  if ((state.queue_count ?? 0) > 0) return "对话还有排队消息，执行完后才能移动";
+  return undefined;
 }
 
 function subagentPendingNote(pending: SubagentPending[]): string {
@@ -238,8 +253,6 @@ export interface ConversationSidebarProps {
   threadHref?: (threadId: string) => string;
   labels?: ConversationSidebarLabels;
   preferencesScope?: "chat" | "src";
-  restrictSearchToThreads?: boolean;
-  includeSrcInSearch?: boolean;
   projectNavigationOnly?: boolean;
   threads: ConversationThread[];
   projects: ConversationProject[];
@@ -250,13 +263,12 @@ export interface ConversationSidebarProps {
   onCreateFolder?: () => void;
   onDeleteProject?: (project: ConversationProject) => void;
   onDeleteEmptyProjects?: (projects: ConversationProject[]) => void;
-  searchQuery: string;
-  onSearchChange: (q: string) => void;
+  onOpenSearch?: () => void;
   onRenameThread?: (thread: ConversationThread) => void;
   onForkThread?: (thread: ConversationThread) => void;
   onArchiveThread?: (thread: ConversationThread) => void;
+  onUnarchiveThread?: (thread: ConversationThread) => void;
   onArchiveProjectThreads?: (threads: ConversationThread[]) => void;
-  onSelectMessageHit?: (threadId: string, messageId: string) => void;
   onMarkThreadsRead?: (threadIds: string[]) => void;
   onThreadDeleted?: (threadId: string) => void;
   onRenameThreadTitle?: (threadId: string, title: string) => void;
@@ -320,6 +332,26 @@ function defaultThreadHref(threadId: string): string {
   return `/chat/${encodeURIComponent(threadId)}`;
 }
 
+function parentDirectoryName(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 1 ? parts[parts.length - 2] : "";
+}
+
+function projectDisplayNames(projects: ConversationProject[]): Map<string, string> {
+  const byName = new Map<string, ConversationProject[]>();
+  for (const project of projects) {
+    const group = byName.get(project.name);
+    if (group) group.push(project);
+    else byName.set(project.name, [project]);
+  }
+  const labels = new Map<string, string>();
+  for (const project of projects) {
+    const parent = (byName.get(project.name)?.length ?? 0) > 1 && project.root_path ? parentDirectoryName(project.root_path) : "";
+    labels.set(project.project_id, parent ? `${project.name} · ${parent}` : project.name);
+  }
+  return labels;
+}
+
 function threadTimestamp(thread: ConversationThread): number {
   return parseTimestamp(thread.updated_at || thread.created_at);
 }
@@ -329,8 +361,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   threadHref = defaultThreadHref,
   labels,
   preferencesScope = "chat",
-  restrictSearchToThreads = false,
-  includeSrcInSearch = false,
   projectNavigationOnly = false,
   threads,
   projects,
@@ -341,13 +371,12 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   onCreateFolder,
   onDeleteProject,
   onDeleteEmptyProjects,
-  searchQuery,
-  onSearchChange,
+  onOpenSearch,
   onRenameThread,
   onForkThread,
   onArchiveThread,
+  onUnarchiveThread,
   onArchiveProjectThreads,
-  onSelectMessageHit,
   onMarkThreadsRead,
   onThreadDeleted,
   onRenameThreadTitle,
@@ -376,21 +405,11 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [activityView, setActivityView] = useState(false);
   const [resizing, setResizing] = useState(false);
-  const [bodyHits, setBodyHits] = useState<ConversationSearchHit[]>([]);
-  const [bodyHitsLoading, setBodyHitsLoading] = useState(false);
-  const [bodyHitsLoadingMore, setBodyHitsLoadingMore] = useState(false);
-  const [bodyHitsError, setBodyHitsError] = useState("");
-  const [bodyHitsNextOffset, setBodyHitsNextOffset] = useState<number | null>(null);
-  const [searchAttempt, setSearchAttempt] = useState(0);
   const [preferenceScope, setPreferenceScope] = useState(conversationStorageScope);
   const [preferencesReady, setPreferencesReady] = useState(false);
   const [preferencesError, setPreferencesError] = useState("");
-  const searchPageRef = useRef<{ query: string; includeSuperseded: boolean; offset: number | null }>({ query: "", includeSuperseded: false, offset: null });
-  const [includeSuperseded, setIncludeSuperseded] = useState(false);
   const [maxWidth, setMaxWidth] = useState(RAIL_WIDTH_MAX);
   const [dayStamp, setDayStamp] = useState(() => new Date().toDateString());
-  const searchAbortRef = useRef<AbortController | null>(null);
-  const searchMoreRequestRef = useRef<AbortController | null>(null);
 
   const serverSnapshotRef = useRef<SidebarPreferences | null>(null);
   const latestPreferencesRef = useRef<SidebarPreferences>(EMPTY_PREFERENCES);
@@ -441,37 +460,64 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     let cancelled = false;
     let loading = false;
     let refreshRequested = false;
+    let debounceTimer: number | null = null;
     const controller = new AbortController();
     const load = () => {
+      if (cancelled) return;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
       if (loading) {
         refreshRequested = true;
         return;
       }
       loading = true;
       void fetchThreadAnnotations(controller.signal).then((rows) => {
-        if (!cancelled) setAnnotations(rows);
+        if (!cancelled) {
+          setAnnotations((prev) => JSON.stringify(prev) === JSON.stringify(rows) ? prev : rows);
+        }
       }).catch((error) => {
-        if (cancelled || annotationsWarnedRef.current) return;
+        if (cancelled || controller.signal.aborted || annotationsWarnedRef.current) return;
         annotationsWarnedRef.current = true;
         toast({ title: `PR 与自动收尾标注读取失败：${threadActionMessage(error)}`, tone: "warning", duration: 4000 });
       }).finally(() => {
         loading = false;
         if (!cancelled && refreshRequested) {
           refreshRequested = false;
-          load();
+          scheduleLoad(800);
         }
       });
     };
+    const scheduleLoad = (delayMs: number) => {
+      if (cancelled) return;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (!cancelled) load();
+      }, delayMs);
+    };
+    const onThreadsChanged = () => {
+      if (document.hidden) return;
+      scheduleLoad(800);
+    };
+    const onLifecycle = () => {
+      scheduleLoad(150);
+    };
+    const onPoll = () => {
+      if (!document.hidden) load();
+    };
     load();
-    const timer = window.setInterval(load, 60_000);
-    window.addEventListener("muteki:threads-changed", load);
-    window.addEventListener(THREAD_LIFECYCLE_EVENT, load);
+    const timer = window.setInterval(onPoll, 60_000);
+    window.addEventListener("muteki:threads-changed", onThreadsChanged);
+    window.addEventListener(THREAD_LIFECYCLE_EVENT, onLifecycle);
     return () => {
       cancelled = true;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       controller.abort();
       window.clearInterval(timer);
-      window.removeEventListener("muteki:threads-changed", load);
-      window.removeEventListener(THREAD_LIFECYCLE_EVENT, load);
+      window.removeEventListener("muteki:threads-changed", onThreadsChanged);
+      window.removeEventListener(THREAD_LIFECYCLE_EVENT, onLifecycle);
     };
   }, [preferenceScope, localPreview]);
 
@@ -629,65 +675,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
 
-  useEffect(() => {
-    searchAbortRef.current?.abort();
-    searchAbortRef.current = null;
-    setBodyHits([]);
-    setBodyHitsError("");
-    setBodyHitsNextOffset(null);
-    setBodyHitsLoadingMore(false);
-    searchMoreRequestRef.current = null;
-    searchPageRef.current = { query: searchQuery.trim(), includeSuperseded, offset: null };
-    if (!queryLooksSearchable(searchQuery) || !preferenceScope || localPreview) {
-      setBodyHitsLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    searchAbortRef.current = controller;
-    setBodyHitsLoading(true);
-    const timer = window.setTimeout(() => {
-      void fetchConversationSearch(searchQuery, { includeArchived: false, includeSuperseded, includeSrc: includeSrcInSearch,
-        limit: 20, offset: 0, signal: controller.signal }).then((result) => {
-        if (controller.signal.aborted || searchAbortRef.current !== controller
-          || conversationStorageScope() !== preferenceScope) return;
-        setBodyHits(mergeSidebarSearchHits([], result.hits));
-        const offset = result.has_more ? result.next_offset ?? null : null;
-        searchPageRef.current.offset = offset;
-        setBodyHitsNextOffset(offset);
-      }).catch((error) => {
-        if (controller.signal.aborted || searchAbortRef.current !== controller) return;
-        setBodyHitsError(sidebarSearchFailure(error));
-      }).finally(() => {
-        if (!controller.signal.aborted && searchAbortRef.current === controller) setBodyHitsLoading(false);
-      });
-    }, 250);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [searchQuery, includeSuperseded, includeSrcInSearch, searchAttempt, preferenceScope, localPreview]);
-
-  const loadMoreSearchHits = useCallback(async () => {
-    const controller = searchAbortRef.current;
-    const snapshot = { ...searchPageRef.current };
-    if (!controller || controller.signal.aborted || snapshot.offset == null || searchMoreRequestRef.current === controller) return;
-    searchMoreRequestRef.current = controller;
-    setBodyHitsLoadingMore(true);
-    setBodyHitsError("");
-    try {
-      const result = await fetchConversationSearch(snapshot.query, { includeArchived: false,
-        includeSuperseded: snapshot.includeSuperseded, includeSrc: includeSrcInSearch, limit: 20, offset: snapshot.offset, signal: controller.signal });
-      if (controller.signal.aborted || searchAbortRef.current !== controller
-        || conversationStorageScope() !== preferenceScope) return;
-      setBodyHits((previous) => mergeSidebarSearchHits(previous, result.hits));
-      const offset = result.has_more ? result.next_offset ?? null : null;
-      searchPageRef.current.offset = offset;
-      setBodyHitsNextOffset(offset);
-    } catch (error) {
-      if (!controller.signal.aborted && searchAbortRef.current === controller) setBodyHitsError(sidebarSearchFailure(error));
-    } finally {
-      if (searchMoreRequestRef.current === controller) searchMoreRequestRef.current = null;
-      if (!controller.signal.aborted && searchAbortRef.current === controller) setBodyHitsLoadingMore(false);
-    }
-  }, [preferenceScope, includeSrcInSearch]);
-
   const asideRef = useRef<HTMLElement | null>(null);
   const resizeDragRef = useRef(false);
   const draftWidthRef = useRef<number | null>(null);
@@ -763,8 +750,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const callbacks = {
-    onSelectThread, onNewChat, onNewChatForProject, onCreateFolder, onDeleteProject, onDeleteEmptyProjects, onSearchChange,
-    onRenameThread, onForkThread, onArchiveThread, onArchiveProjectThreads, onSelectMessageHit, onMarkThreadsRead,
+    onSelectThread, onNewChat, onNewChatForProject, onCreateFolder, onDeleteProject, onDeleteEmptyProjects,
+    onRenameThread, onForkThread, onArchiveThread, onUnarchiveThread, onArchiveProjectThreads, onMarkThreadsRead,
     onThreadDeleted, onRenameThreadTitle,
   };
   const callbacksRef = useRef(callbacks);
@@ -773,6 +760,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const hasRenameTitle = Boolean(onRenameThreadTitle);
   const hasFork = Boolean(onForkThread);
   const hasArchive = Boolean(onArchiveThread) && !projectNavigationOnly;
+  const hasUnarchive = Boolean(onUnarchiveThread) && !projectNavigationOnly;
   const hasArchiveProject = Boolean(onArchiveProjectThreads) && !projectNavigationOnly;
   const hasNewInProject = Boolean(onNewChatForProject);
   const hasCreateFolder = Boolean(onCreateFolder);
@@ -849,14 +837,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       let pinned = prefs.pinned_ids;
       for (const id of ids) {
         switch (change.kind) {
-          case "settle":
-            settled[id] = now;
-            delete snoozed[id];
-            pinned = pinned.filter((item) => item !== id);
-            break;
-          case "unsettle":
-            delete settled[id];
-            break;
           case "snooze":
             snoozed[id] = change.until;
             delete settled[id];
@@ -885,19 +865,17 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const subject = ids.length === 1
       ? `「${threadsRef.current.find((thread) => thread.thread_id === ids[0])?.title || "未命名对话"}」`
       : `${ids.length} 个对话`;
-    const title = change.kind === "settle" ? `已归置${subject}`
-      : change.kind === "unsettle" ? `已将${subject}移回列表`
-        : change.kind === "snooze" ? `${subject}将在${formatWakeTime(change.until)}提醒`
-          : change.kind === "wake" ? `已唤醒${subject}`
-            : change.kind === "pin" ? `已置顶${subject}`
-              : `已取消置顶${subject}`;
+    const title = change.kind === "snooze" ? `${subject}将在${formatWakeTime(change.until)}提醒`
+      : change.kind === "wake" ? `已唤醒${subject}`
+        : change.kind === "pin" ? `已置顶${subject}`
+          : `已取消置顶${subject}`;
     if (undoRef.current) {
       dismissToast(undoRef.current.toastId);
       undoRef.current = null;
     }
     const toastId = toast({
       title,
-      icon: change.kind === "snooze" ? "clock" : change.kind === "settle" ? "checkCheck" : undefined,
+      icon: change.kind === "snooze" ? "clock" : undefined,
       duration: 5000,
       action: { label: "撤销", onClick: () => { undoLastInboxChange(); } },
     });
@@ -944,7 +922,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     return true;
   }, [runLifecycleOps]);
 
-  const applyServerChange = useCallback((ids: string[], change: "settle" | "unsettle" | "pin" | "unpin") => {
+  const applyServerChange = useCallback((ids: string[], change: "pin" | "unpin") => {
     if (!ids.length) return;
     updatePreferences((prefs) => {
       const settled = { ...prefs.settled_at };
@@ -965,20 +943,11 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     void runLifecycleOps(ids.map((id) => ({ id, action: change }))).then(({ done, failed }) => {
       if (done.length) {
         const subject = done.length === 1 ? `「${titleOf(done[0].id)}」` : `${done.length} 个对话`;
-        const title = change === "settle" ? `已收尾${subject}`
-          : change === "unsettle" ? `已将${subject}移回列表`
-            : change === "pin" ? `已置顶${subject}`
-              : `已取消置顶${subject}`;
+        const title = change === "pin" ? `已置顶${subject}` : `已取消置顶${subject}`;
         if (serverUndoRef.current) dismissToast(serverUndoRef.current.toastId);
-        const reverse: ThreadLifecycleAction = change === "settle" ? "unsettle"
-          : change === "unsettle" ? "settle"
-            : change === "pin" ? "unpin" : "pin";
+        const reverse: ThreadLifecycleAction = change === "pin" ? "unpin" : "pin";
         const toastId = toast({
           title,
-          description: change === "settle"
-            ? "撤销只取消收尾，不会重启已停止的会话、已结束的 PR 关注、已丢弃的排队消息或已关闭的终端。"
-            : undefined,
-          icon: change === "settle" ? "checkCheck" : undefined,
           duration: 5000,
           action: { label: "撤销", onClick: () => { void undoServerChange(); } },
         });
@@ -986,7 +955,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       }
       if (failed.length) {
         toast({
-          title: failed.length === 1 ? failed[0] : `${failed.length} 个对话未能${change === "settle" ? "收尾" : "更新"}`,
+          title: failed.length === 1 ? failed[0] : `${failed.length} 个对话未能更新`,
           description: failed.length > 1 ? failed.join("\n") : undefined,
           tone: "danger",
           duration: 6000,
@@ -1001,10 +970,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       ? Boolean(thread.control_lifecycle.pinned)
       : latestPreferencesRef.current.pinned_ids.includes(threadId);
     applyServerChange([threadId], pinned ? "unpin" : "pin");
-  }, [applyServerChange]);
-
-  const setThreadSettled = useCallback((threadId: string, settle: boolean) => {
-    applyServerChange([threadId], settle ? "settle" : "unsettle");
   }, [applyServerChange]);
 
   const toggleReadState = useCallback((threadId: string) => {
@@ -1067,13 +1032,15 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const moveToProject = useCallback((threadId: string, projectId: string) => {
     void moveThreadToProject(threadId, projectId)
       .then((result) => toast({
-        title: result.changed ? `已移动到「${result.project_name || "项目"}」，下次运行在新目录继续` : "对话已在此项目中",
+        title: result.changed ? `已移动到「${result.project_name || "项目"}」` : "对话已在此项目中",
+        description: result.changed ? "下次运行在新目录继续，仍可访问原项目目录" : undefined,
         tone: "success",
-        duration: 3000,
+        duration: 3500,
       }))
       .catch((error) => reportFailure("移动对话失败", error));
   }, [reportFailure]);
 
+  const [shareTarget, setShareTarget] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const performDeleteThread = useCallback(async (threadId: string) => {
@@ -1137,10 +1104,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const subagentActivity = useMemo(() => subagentActivityByRoot(threads), [threads]);
 
   const activeThreads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const matchingThreads = threads.filter((thread) => (
-      !q || `${thread.title} ${thread.summary || ""} ${thread.thread_id}`.toLowerCase().includes(q)
-    ));
     const manualRank = sortMode === "manual" ? new Map(threadOrder.map((id, index) => [id, index])) : null;
     const sortThreads = (items: ConversationThread[]) => items.sort((a, b) => {
       if (sortMode === "priority") {
@@ -1159,10 +1122,29 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       return String(b.updated_at || b.created_at || "").localeCompare(String(a.updated_at || a.created_at || ""));
     });
 
-    return sortThreads(matchingThreads.filter((thread) => thread.state.status !== "archived"));
-  }, [threads, searchQuery, sortMode, threadOrder, subagentActivity]);
+    return sortThreads(threads.filter((thread) => thread.state.status !== "archived"));
+  }, [threads, sortMode, threadOrder, subagentActivity]);
 
   const projectsById = useMemo(() => new Map(projects.map((project) => [project.project_id, project])), [projects]);
+  const projectLabels = useMemo(() => projectDisplayNames(projects), [projects]);
+  const moveTargets = useMemo(() => projects
+    .filter((project) => project.root_path && project.scope !== "src")
+    .map((project) => ({ id: project.project_id, name: projectLabels.get(project.project_id) ?? project.name, path: project.root_path })), [projects, projectLabels]);
+  const canMoveThreads = serverActions && !projectNavigationOnly;
+  const acceptIntoProject = useCallback((projectId: string, threadId: string) => {
+    const thread = findThread(threadId);
+    if (!thread || thread.project_id === projectId) return;
+    if (!movableThread(thread)) {
+      toast({ title: "此对话不能移动到项目", tone: "warning", duration: 3000 });
+      return;
+    }
+    const blocked = moveBlockedReason(thread, subagentActivity.get(threadId)?.active ?? 0);
+    if (blocked) {
+      toast({ title: `无法移动「${thread.title || "对话"}」`, description: blocked, tone: "warning", duration: 4000 });
+      return;
+    }
+    moveToProject(threadId, projectId);
+  }, [findThread, subagentActivity, moveToProject]);
   const effectiveProjectFilter = projectFilter && projectsById.has(projectFilter) ? projectFilter : null;
 
   const subagentPending = useMemo(() => subagentPendingByRoot(threads), [threads]);
@@ -1174,6 +1156,12 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     }
     return states;
   }, [threads, settledAt, snoozedUntil, nowMs, subagentPending]);
+
+  const listInboxStates = useMemo(() => {
+    const states = new Map<string, InboxState>();
+    for (const [id, state] of inboxStates) states.set(id, state.placement === "settled" ? { ...state, placement: "active" } : state);
+    return states;
+  }, [inboxStates]);
 
   useEffect(() => {
     if (!activeThreadId || !inboxStates.get(activeThreadId)?.woke) return;
@@ -1202,7 +1190,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     if (command.kind === "filter-project") changeProjectFilter(command.projectId === effectiveProjectFilter ? null : command.projectId);
     else if (command.kind === "snooze") applyInboxChange([threadId], { kind: "snooze", until: command.until });
     else if (command.kind === "wake") applyInboxChange([threadId], { kind: "wake" });
-    else applyServerChange([threadId], command.kind);
+    else if (command.kind === "pin" || command.kind === "unpin") applyServerChange([threadId], command.kind);
   }, sidebarId), [applyInboxChange, applyServerChange, changeProjectFilter, effectiveProjectFilter, sidebarId]);
 
   const { sidebarModelIcon } = useEngineLogoPreferences();
@@ -1212,12 +1200,15 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const lifecycle = t.control_lifecycle;
     const project = t.project_id ? projectsById.get(t.project_id) : undefined;
     const placement = inbox?.placement ?? "active";
+    const archived = t.state.status === "archived";
     const ownNeedsAction = threadNeedsAction(t);
     const delegated = ownNeedsAction ? undefined : subagentPending.get(t.thread_id);
     const needsAction = ownNeedsAction || Boolean(delegated?.length);
+    const moveProjects = canMoveThreads && movableThread(t) ? moveTargets.filter((target) => target.id !== t.project_id) : [];
     return {
       id: t.thread_id,
-      label: t.title || `未命名${labels?.thread ?? "对话"}`,
+      label: displayThreadTitle(t.title) || `未命名${labels?.thread ?? "对话"}`,
+      title: t.title || undefined,
       href: threadHref(t.thread_id),
       updatedAt: t.updated_at || t.created_at,
       engine: sidebarModelIcon ? t.runtime?.adapter_id || "" : undefined,
@@ -1227,7 +1218,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       needsAction,
       pending: ownNeedsAction ? (threadHasActionableApproval(t) ? "approval" : "input") : delegated?.[0]?.kind,
       pendingNote: delegated?.length ? subagentPendingNote(delegated) : undefined,
-      archived: t.state.status === "archived",
+      archived,
       failed: Boolean(t.state.last_error && Object.keys(t.state.last_error).length),
       errorText: errorTextOf(t),
       queueCount: t.state.queue_count || undefined,
@@ -1235,15 +1226,14 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       agentsTotal: subagentActivity.get(threadId)?.total || undefined,
       pinned: pinnedSet.has(t.thread_id),
       projectId: project?.project_id,
-      projectName: project?.name,
+      projectName: project ? projectLabels.get(project.project_id) ?? project.name : undefined,
       projectPath: project?.root_path || undefined,
       summary: t.summary || undefined,
       woke: Boolean(inbox?.woke),
       snoozedUntil: placement === "snoozed" ? inbox?.snoozedUntil : undefined,
-      settled: placement === "settled",
-      onPin: () => togglePinned(threadId),
-      onSettle: () => setThreadSettled(threadId, placement !== "settled"),
-      onSnooze: (until) => snoozeThread(threadId, until),
+      onPin: archived ? undefined : () => togglePinned(threadId),
+      onSnooze: archived ? undefined : (until) => snoozeThread(threadId, until),
+      onShare: serverActions && !projectNavigationOnly ? () => setShareTarget(threadId) : undefined,
       onRename: hasRename ? () => {
         const thread = findThread(threadId);
         if (thread) callbacksRef.current.onRenameThread?.(thread);
@@ -1253,9 +1243,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         const thread = findThread(threadId);
         if (thread) callbacksRef.current.onForkThread?.(thread);
       } : undefined,
-      onArchive: hasArchive ? () => {
+      onArchive: hasArchive && !archived ? () => {
         const thread = findThread(threadId);
         if (thread) callbacksRef.current.onArchiveThread?.(thread);
+      } : undefined,
+      onUnarchive: hasUnarchive && archived ? () => {
+        const thread = findThread(threadId);
+        if (thread) callbacksRef.current.onUnarchiveThread?.(thread);
       } : undefined,
       followUp: Boolean(lifecycle?.follow_up),
       followUpNote: lifecycle?.follow_up_note || undefined,
@@ -1274,14 +1268,14 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       onExport: serverActions ? (format) => exportThread(threadId, format) : undefined,
       onMergeWorktree: serverActions && t.state.lineage?.isolation === "worktree" ? () => mergeWorktreeBack(threadId) : undefined,
       onRegenerateTitle: serverActions ? () => regenerateTitleFor(threadId) : undefined,
-      onMoveToProject: serverActions && !projectNavigationOnly && t.state.lineage?.isolation !== "worktree" && projects.length > 1
-        ? (projectId) => moveToProject(threadId, projectId)
-        : undefined,
+      moveProjects: moveProjects.length && !archived ? moveProjects : undefined,
+      moveBlockedReason: moveProjects.length ? moveBlockedReason(t, subagentActivity.get(threadId)?.active ?? 0) : undefined,
+      onMoveToProject: moveProjects.length ? (projectId) => moveToProject(threadId, projectId) : undefined,
       onDelete: allowSidebarThreadLifecycle ? () => requestDeleteThread(threadId) : undefined,
-      onNewInProject: project && hasNewInProject ? () => callbacksRef.current.onNewChatForProject?.(project.project_id) : undefined,
+      onNewInProject: project && hasNewInProject && !archived ? () => callbacksRef.current.onNewChatForProject?.(project.project_id) : undefined,
       onFilterProject: project ? () => changeProjectFilter(viewRef.current.effectiveProjectFilter === project.project_id ? null : project.project_id) : undefined,
     };
-  }, [inboxStates, subagentPending, subagentActivity, projectsById, activeThreadId, pinnedSet, togglePinned, setThreadSettled, snoozeThread, hasRename, hasRenameTitle, hasFork, hasArchive, hasNewInProject, findThread, changeProjectFilter, threadHref, labels?.thread, sidebarModelIcon, annotations, projects.length, serverActions, allowSidebarThreadLifecycle, projectNavigationOnly, toggleReadState, toggleFollowUp, toggleParked, changeAutoSettle, exportThread, mergeWorktreeBack, regenerateTitleFor, moveToProject, requestDeleteThread]);
+  }, [inboxStates, subagentPending, subagentActivity, projectsById, projectLabels, activeThreadId, pinnedSet, togglePinned, snoozeThread, hasRename, hasRenameTitle, hasFork, hasArchive, hasUnarchive, projectNavigationOnly, hasNewInProject, findThread, changeProjectFilter, threadHref, labels?.thread, sidebarModelIcon, annotations, moveTargets, canMoveThreads, serverActions, allowSidebarThreadLifecycle, toggleReadState, toggleFollowUp, toggleParked, changeAutoSettle, exportThread, mergeWorktreeBack, regenerateTitleFor, moveToProject, requestDeleteThread]);
 
   const mainView = useMemo(() => {
     const previousItems = mainItemCacheRef.current;
@@ -1296,19 +1290,16 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const scoped = effectiveProjectFilter
       ? activeThreads.filter((thread) => thread.project_id === effectiveProjectFilter)
       : activeThreads;
-    const searching = Boolean(searchQuery.trim());
     const busy = (thread: ConversationThread) => Boolean(thread.state.running_turn_id || subagentActivity.get(thread.thread_id)?.active);
     const topLevel = scoped.filter((thread) => !attentionOwnerId(thread, threadsById));
-    const childMatches = searching ? scoped.filter((thread) => attentionOwnerId(thread, threadsById)) : [];
-    const subagentMatches: NavSection[] = childMatches.length
-      ? [{ id: "subagent-matches", title: `子代理 · ${childMatches.length}`, kind: "section", items: childMatches.map(stableItem) }]
-      : [];
     const placementOf = (thread: ConversationThread) => inboxStates.get(thread.thread_id)?.placement ?? "active";
-    const listed = topLevel.filter((thread) => placementOf(thread) === "active");
+    const listed = topLevel.filter((thread) => placementOf(thread) !== "snoozed");
     const snoozed = topLevel.filter((thread) => placementOf(thread) === "snoozed")
       .sort((a, b) => (inboxStates.get(a.thread_id)?.snoozedUntil ?? 0) - (inboxStates.get(b.thread_id)?.snoozedUntil ?? 0));
-    const settled = topLevel.filter((thread) => placementOf(thread) === "settled")
-      .sort((a, b) => (inboxStates.get(b.thread_id)?.settledAt ?? 0) - (inboxStates.get(a.thread_id)?.settledAt ?? 0));
+    const archivedThreads = projectNavigationOnly ? [] : threads
+      .filter((thread) => thread.state.status === "archived" && !attentionOwnerId(thread, threadsById)
+        && (!effectiveProjectFilter || thread.project_id === effectiveProjectFilter))
+      .sort((a, b) => threadTimestamp(b) - threadTimestamp(a));
     const pinnedRank = new Map(effectivePinnedIds.map((id, index) => [id, index]));
     const pinned = listed.filter((t) => pinnedSet.has(t.thread_id)).sort((a, b) => {
       if (pinnedSortMode === "manual") return (pinnedRank.get(a.thread_id) ?? 0) - (pinnedRank.get(b.thread_id) ?? 0);
@@ -1324,15 +1315,15 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     if (snoozed.length) {
       tail.push({ id: "snoozed", title: `稍后提醒 · ${snoozed.length}`, kind: "snoozed", defaultCollapsed: true, items: snoozed.map(stableItem) });
     }
-    if (settled.length) {
+    if (archivedThreads.length) {
       tail.push({
-        id: "settled",
-        title: `已归置 · ${settled.length}`,
-        kind: "settled",
+        id: "archived",
+        title: `已归档 · ${archivedThreads.length}`,
+        kind: "archived",
         defaultCollapsed: true,
-        pageSize: SETTLED_PAGE_SIZE,
-        pageStep: SETTLED_PAGE_STEP,
-        items: settled.map(stableItem),
+        pageSize: ARCHIVED_PAGE_SIZE,
+        pageStep: ARCHIVED_PAGE_STEP,
+        items: archivedThreads.map(stableItem),
       });
     }
 
@@ -1387,7 +1378,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const threadsByProject = new Map<string, ConversationThread[]>();
 
     if (groupMode === "list") {
-      result.push(pinnedSection, ...chronological("all", `全部${labels?.thread ?? "对话"}`, ordinary), ...subagentMatches, ...tail);
+      result.push(pinnedSection, ...chronological("all", `全部${labels?.thread ?? "对话"}`, ordinary), ...tail);
     } else {
       result.push(pinnedSection);
 
@@ -1402,16 +1393,16 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         if (effectiveProjectFilter && project.project_id !== effectiveProjectFilter) continue;
         const projectId = project.project_id;
         const projectThreads = threadsByProject.get(projectId) ?? [];
-        if (searching && !projectThreads.length) continue;
         const previousProjectId = projectIndex > 0 ? orderedProjects[projectIndex - 1].project_id : undefined;
         const nextProjectId = projectIndex < orderedProjects.length - 1 ? orderedProjects[projectIndex + 1].project_id : undefined;
         const sectionId = `project:${projectId}`;
         sectionExtras.set(sectionId, `${previousProjectId ?? ""}|${nextProjectId ?? ""}`);
         result.push({
           id: sectionId,
-          title: project.name,
+          title: projectLabels.get(projectId) ?? project.name,
           subtitle: project.root_path || (projectNavigationOnly ? "SRC 研究项目（无本地目录）" : "独立研究项目（无本地工作目录）"),
           kind: "folder",
+          empty: !effectiveProjectFilter && !liveThreadCounts.get(projectId),
           previewLimit: PROJECT_THREAD_PREVIEW_LIMIT,
           emptyLabel: `暂无${labels?.thread ?? "对话"}`,
           running: projectThreads.some(busy),
@@ -1436,13 +1427,15 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           onReorderSection: moveProject,
           items: toItems(projectThreads, "listed"),
           onReorderItems: reorderListed,
+          onAcceptItem: canMoveThreads && project.root_path && project.scope !== "src"
+            ? (itemId) => acceptIntoProject(projectId, itemId)
+            : undefined,
         });
       }
 
       const projectIds = new Set(orderedProjects.map((project) => project.project_id));
       const looseThreads = ordinary.filter((thread) => !thread.project_id || !projectIds.has(thread.project_id));
       if (!effectiveProjectFilter) result.push(...chronological("recent", `最近${labels?.thread ?? "对话"}`, looseThreads));
-      result.push(...subagentMatches);
       result.push(...tail);
     }
 
@@ -1451,9 +1444,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       listedIds,
       pinnedOrderIds,
       threadsByProject,
-      childRowIds: new Set(childMatches.map((thread) => thread.thread_id)),
     };
-  }, [activeThreads, threadsById, subagentActivity, inboxStates, toItem, effectiveProjectFilter, groupMode, sortMode, searchQuery, dayStamp, orderedProjects, hasArchiveProject, hasArchive, hasNewInProject, hasDeleteProject, projectNavigationOnly, liveThreadCounts, effectivePinnedIds, pinnedSet, pinnedSortMode, reorderListed, reorderPinned, moveProject, changePinnedSortMode, labels?.thread]);
+  }, [activeThreads, threads, threadsById, subagentActivity, inboxStates, toItem, effectiveProjectFilter, groupMode, sortMode, dayStamp, orderedProjects, projectLabels, hasArchiveProject, hasArchive, hasNewInProject, hasDeleteProject, projectNavigationOnly, liveThreadCounts, effectivePinnedIds, pinnedSet, pinnedSortMode, reorderListed, reorderPinned, moveProject, changePinnedSortMode, labels?.thread, canMoveThreads, acceptIntoProject]);
   const sections = mainView.sections;
   viewRef.current = {
     effectiveProjectFilter,
@@ -1464,9 +1456,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
 
   const navActiveId = useMemo(() => {
     const active = activeThreadId ? threadsById.get(activeThreadId) : undefined;
-    if (!active || (!activityView && mainView.childRowIds.has(active.thread_id))) return activeThreadId;
+    if (!active) return activeThreadId;
     return attentionOwnerId(active, threadsById) || activeThreadId;
-  }, [activeThreadId, threadsById, activityView, mainView.childRowIds]);
+  }, [activeThreadId, threadsById]);
 
   useEffect(() => {
     if (!activityView || !preferenceScope || loading) return;
@@ -1496,8 +1488,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     activitySectionCacheRef.current = nextSections;
     const projectNames = new Map(projects.map((project) => [project.project_id, project.name]));
     const activity = buildSidebarActivity({
-      threads, activeThreadId: activeThreadId || "", pinnedIds, inboxStates, subagentPending, subagentActivity,
-      prefs: activityPrefs, clearedAt: activityClearedAt, searchQuery, projectId: effectiveProjectFilter,
+      threads, activeThreadId: activeThreadId || "", pinnedIds, inboxStates: listInboxStates, subagentPending, subagentActivity,
+      prefs: activityPrefs, clearedAt: activityClearedAt, searchQuery: "", projectId: effectiveProjectFilter,
       retainedPriorityIds: activityPriorityIds,
     });
 
@@ -1511,7 +1503,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     if (activityPrefs.showPriority) {
       result.push({
         id: "activity-priority", title: "优先级", kind: "activity", items: activity.priority.map(toActivityItem),
-        emptyLabel: searchQuery.trim() ? "没有匹配的优先事项" : "暂无优先事项，待处理和未读动态会出现在这里",
+        emptyLabel: "暂无优先事项，待处理和未读动态会出现在这里",
       });
     }
     if (activity.pinned.length) result.push({ id: "activity-pinned", title: "置顶", kind: "activity", items: activity.pinned.map(toActivityItem) });
@@ -1532,7 +1524,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         id: "activity-empty",
         title: "活动",
         kind: "activity",
-        emptyLabel: searchQuery.trim() ? "没有匹配的对话" : activityClearedAt ? "已读对话已清除，新的动态会出现在这里" : "还没有对话",
+        emptyLabel: activityClearedAt ? "已读对话已清除，新的动态会出现在这里" : "还没有对话",
         items: [],
       });
     }
@@ -1543,7 +1535,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       readCount: activity.readCount,
       clearableIds: activity.clearableIds,
     };
-  }, [threads, projects, activeThreadId, pinnedIds, inboxStates, subagentPending, subagentActivity, toItem, activityPrefs, activityClearedAt, dayStamp, searchQuery, effectiveProjectFilter, activityPriorityIds]);
+  }, [threads, projects, activeThreadId, pinnedIds, listInboxStates, subagentPending, subagentActivity, toItem, activityPrefs, activityClearedAt, dayStamp, effectiveProjectFilter, activityPriorityIds]);
 
   const updateActivityPrefs = useCallback((patch: Partial<ActivityPrefs>) => {
     setActivityPrefs((current) => {
@@ -1590,23 +1582,19 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     return {
       options: orderedProjects.map((project) => ({
         id: project.project_id,
-        name: project.name,
+        name: projectLabels.get(project.project_id) ?? project.name,
         path: project.root_path || undefined,
         count: counts.get(project.project_id) || 0,
       })),
       value: effectiveProjectFilter,
       onChange: changeProjectFilter,
     };
-  }, [projects.length, threads, threadsById, orderedProjects, effectiveProjectFilter, changeProjectFilter]);
+  }, [projects.length, threads, threadsById, orderedProjects, projectLabels, effectiveProjectFilter, changeProjectFilter]);
 
   const bulkActions = useMemo<SidebarBulkActions>(() => ({
     pin: (ids) => {
       const allPinned = ids.every((id) => pinnedSet.has(id));
       applyServerChange(ids, allPinned ? "unpin" : "pin");
-    },
-    settle: (ids) => {
-      const allSettled = ids.every((id) => inboxStates.get(id)?.placement === "settled");
-      applyServerChange(ids, allSettled ? "unsettle" : "settle");
     },
     snooze: (ids, until) => applyInboxChange(ids, { kind: "snooze", until }),
     archive: hasArchiveProject
@@ -1615,7 +1603,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         callbacksRef.current.onArchiveProjectThreads?.(threadsRef.current.filter((thread) => selected.has(thread.thread_id)));
       }
       : undefined,
-  }), [applyInboxChange, applyServerChange, inboxStates, pinnedSet, hasArchiveProject]);
+  }), [applyInboxChange, applyServerChange, pinnedSet, hasArchiveProject]);
 
   const toggleActivityView = useCallback(() => setActivityView((current) => !current), []);
   const selectThread = useCallback((threadId: string) => callbacksRef.current.onSelectThread(threadId), []);
@@ -1628,30 +1616,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const emptyProjectsRef = useRef(emptyProjects);
   emptyProjectsRef.current = emptyProjects;
   const deleteEmptyFolders = useCallback(() => callbacksRef.current.onDeleteEmptyProjects?.(emptyProjectsRef.current), []);
-  const changeSearch = useCallback((q: string) => callbacksRef.current.onSearchChange(q), []);
-  const visibleBodyHits = useMemo(() => restrictSearchToThreads
-    ? bodyHits.filter((hit) => threadsById.has(hit.thread_id))
-    : bodyHits, [bodyHits, restrictSearchToThreads, threadsById]);
-  const navBodyHits = useMemo(() => visibleBodyHits.map((hit) => ({
-    threadId: hit.thread_id,
-    messageId: hit.message_id,
-    title: hit.thread_title || "未命名对话",
-    snippet: hit.snippet || "",
-    role: hit.role || "user",
-    archived: hit.archived,
-    superseded: hit.superseded,
-  })), [visibleBodyHits]);
-  const loadMoreBodyHits = useCallback(() => { void loadMoreSearchHits(); }, [loadMoreSearchHits]);
-  const canLoadMoreBodyHits = bodyHits.length > 0 && bodyHitsNextOffset != null;
-  const retryBodyHits = useCallback(() => {
-    if (canLoadMoreBodyHits) void loadMoreSearchHits();
-    else setSearchAttempt((attempt) => attempt + 1);
-  }, [canLoadMoreBodyHits, loadMoreSearchHits]);
-  const selectBodyHit = useCallback((hit: { threadId: string; messageId: string }) => {
-    if (restrictSearchToThreads && !threadsById.has(hit.threadId)) return;
-    callbacksRef.current.onSelectMessageHit?.(hit.threadId, hit.messageId);
-  }, [restrictSearchToThreads, threadsById]);
-
   useEffect(() => {
     const inTextField = (target: EventTarget | null) => target instanceof HTMLElement
       && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable || Boolean(target.closest("[data-c34-terminal]")));
@@ -1661,8 +1625,14 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       if (!mod || event.altKey) return;
       if (event.shiftKey && (event.code === "KeyS" || event.code === "KeyP") && navActiveId) {
         event.preventDefault();
-        if (event.code === "KeyS") setThreadSettled(navActiveId, inboxStates.get(navActiveId)?.placement !== "settled");
-        else togglePinned(navActiveId);
+        if (event.code === "KeyS") {
+          const thread = findThread(navActiveId);
+          if (thread?.state.status === "archived") {
+            if (hasUnarchive) callbacksRef.current.onUnarchiveThread?.(thread);
+          } else if (thread && hasArchive) {
+            callbacksRef.current.onArchiveThread?.(thread);
+          }
+        } else togglePinned(navActiveId);
         return;
       }
       if (!event.shiftKey && event.code === "KeyZ" && !inTextField(event.target)) {
@@ -1674,7 +1644,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navActiveId, inboxStates, setThreadSettled, togglePinned, undoLastInboxChange, undoServerChange]);
+  }, [navActiveId, findThread, hasArchive, hasUnarchive, togglePinned, undoLastInboxChange, undoServerChange]);
 
   const mobileOpen = className.split(/\s+/).includes("open");
   const drawerHidden = mobile ? !mobileOpen : collapsed;
@@ -1718,23 +1688,12 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         onCreateFolder={hasCreateFolder ? createFolder : undefined}
         onDeleteEmptyFolders={hasDeleteEmptyProjects ? deleteEmptyFolders : undefined}
         emptyFolderCount={emptyProjects.length}
-        searchQuery={searchQuery}
-        onSearchChange={changeSearch}
+        onOpenSearch={onOpenSearch}
         sortMode={sortMode}
         onSortChange={changeSortMode}
         groupMode={groupMode}
         onGroupChange={changeGroupMode}
         collapsed={false}
-        bodyHits={navBodyHits}
-        bodyHitsLoading={bodyHitsLoading}
-        bodyHitsLoadingMore={bodyHitsLoadingMore}
-        bodyHitsError={bodyHitsError}
-        bodyHitsHasMore={bodyHitsNextOffset != null}
-        onLoadMoreBodyHits={loadMoreBodyHits}
-        onRetryBodyHits={retryBodyHits}
-        includeSuperseded={includeSuperseded}
-        onIncludeSupersededChange={setIncludeSuperseded}
-        onSelectBodyHit={selectBodyHit}
         loading={loading}
       />
       {projectNavigationOnly ? (
@@ -1756,6 +1715,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           className="ai-conv-sidebar-resizer"
         />
       ) : null}
+      {shareTarget ? <ShareDialog open threadId={shareTarget} onClose={() => setShareTarget(null)} /> : null}
       <Dialog
         open={deleteTarget !== null}
         onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}

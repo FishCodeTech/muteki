@@ -1,3 +1,22 @@
+@font-face {
+  font-family: "Muteki PingFang";
+  src: local("PingFangSC-Regular"), local("PingFang SC Regular");
+  font-weight: 1 400;
+  unicode-range: U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+@font-face {
+  font-family: "Muteki PingFang";
+  src: local("PingFangSC-Medium"), local("PingFang SC Medium");
+  font-weight: 401 550;
+  unicode-range: U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+@font-face {
+  font-family: "Muteki PingFang";
+  src: local("PingFangSC-Semibold"), local("PingFang SC Semibold");
+  font-weight: 551 1000;
+  unicode-range: U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+}
+
 :root {
   --cx-bg: var(--bg);
   --cx-bg-subtle: var(--panel2);
@@ -50,9 +69,10 @@
   --z-toast: 1300;
   --z-gate: 9999;
 
-  --cx-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC",
+  --cx-font-sans: "Muteki PingFang", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif;
   --cx-font-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --cx-ui-weight: 430;
 
   --cx-shadow-color: 220 40% 8%;
   --cx-ring: hsl(var(--cx-shadow-color) / 0.08);
@@ -157,10 +177,10 @@
   line-height: 1.5;
   color: var(--cx-fg);
   background: var(--cx-bg);
+  font-weight: var(--cx-ui-weight);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  font-feature-settings: "cv11", "ss01";
 }
 
 @layer base {
@@ -183,6 +203,7 @@
     font-family: var(--cx-font-sans);
     font-size: var(--cx-ui-fs, 14px);
     line-height: 1.5;
+    font-weight: var(--cx-ui-weight);
     color: var(--cx-fg);
     -webkit-font-smoothing: antialiased;
   }

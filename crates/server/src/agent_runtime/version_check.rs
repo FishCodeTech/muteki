@@ -150,21 +150,34 @@ fn metadata_invalid(message: impl Into<String>) -> Failure {
     Failure { code: "version_check.metadata_invalid", message: message.into() }
 }
 
-async fn http_text(url: &str) -> Result<String, Failure> {
-    let client = crate::network_proxy::http_client_builder()
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
-        .build()
-        .map_err(request_failed)?;
-    let response = client
+fn http_client() -> Result<&'static reqwest::Client, Failure> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::network_proxy::http_client_builder()
+                .timeout(Duration::from_secs(6))
+                .connect_timeout(Duration::from_secs(4))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| Failure { code: "version_check.request_failed", message: e.clone() })
+}
+
+async fn http_text_with_accept(url: &str, accept: &str) -> Result<String, Failure> {
+    let response = http_client()?
         .get(url)
-        .header("Accept", "application/json, text/plain;q=0.9, */*;q=0.8")
+        .header("Accept", accept)
         .send()
         .await
         .map_err(request_failed)?
         .error_for_status()
         .map_err(request_failed)?;
     response.text().await.map_err(request_failed)
+}
+
+async fn http_text(url: &str) -> Result<String, Failure> {
+    http_text_with_accept(url, "application/json, text/plain;q=0.9, */*;q=0.8").await
 }
 
 fn npm_url(package: &str, latest: bool) -> String {
@@ -186,8 +199,10 @@ async fn npm_latest(package: &str, major: Option<u64>) -> Result<String, Failure
     if latest.split('.').next() == Some(major.to_string().as_str()) {
         return Ok(latest);
     }
-    let metadata: Value = serde_json::from_str(&http_text(&npm_url(package, false)).await?)
-        .map_err(|e| metadata_invalid(e.to_string()))?;
+    let metadata: Value = serde_json::from_str(
+        &http_text_with_accept(&npm_url(package, false), "application/vnd.npm.install-v1+json").await?,
+    )
+    .map_err(|e| metadata_invalid(e.to_string()))?;
     metadata["versions"]
         .as_object()
         .into_iter()
@@ -346,6 +361,22 @@ pub async fn cached(engine: &str, binary: &Path, runtime_version: &str, force: b
             .is_some_and(|(at, _)| at.elapsed() < TTL);
         if force || !fresh && cells.get(&key).is_some_and(|cell| cell.initialized()) {
             cells.remove(&key);
+        }
+        if !cells.contains_key(&key) && cells.len() >= 64 {
+            cells.retain(|_, cell| {
+                cell.get().is_none_or(|(at, _)| at.elapsed() < TTL)
+            });
+            while cells.len() >= 64 {
+                let Some(evict) = cells
+                    .iter()
+                    .filter_map(|(k, cell)| cell.get().map(|(at, _)| (k.clone(), *at)))
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(k, _)| k)
+                else {
+                    break;
+                };
+                cells.remove(&evict);
+            }
         }
         cells.entry(key).or_default().clone()
     };

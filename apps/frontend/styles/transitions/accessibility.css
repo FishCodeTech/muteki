@@ -131,7 +131,6 @@
   .cx-pulse-dot,
   .cx-skeleton,
   .pentest-skeleton,
-  .cx-working-glyph:not([data-paused]) > i,
   .animate-pulse,
   .cx-skeleton::after,
   .pentest-skeleton::after {
@@ -264,16 +263,10 @@ html[data-motion="reduce"] .t-skeleton,
 html[data-motion="reduce"] .cx-pulse-dot,
 html[data-motion="reduce"] .cx-skeleton,
 html[data-motion="reduce"] .pentest-skeleton,
-html[data-motion="reduce"] .cx-working-glyph:not([data-paused]) > i,
 html[data-motion="reduce"] .animate-pulse,
 html[data-motion="reduce"] .cx-skeleton::after,
 html[data-motion="reduce"] .pentest-skeleton::after {
   animation: muteki-reduced-pulse 2.2s ease-in-out infinite !important;
-  transform: none;
-}
-html[data-motion="reduce"] .cx-working-glyph[data-paused] > i {
-  animation: none !important;
-  opacity: 0.35;
   transform: none;
 }
 html[data-motion="reduce"] .muteki-text-shimmer {
@@ -322,6 +315,19 @@ html.theme-switching *,
 html.theme-switching *::before,
 html.theme-switching *::after {
   transition: none !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html.theme-switching:not([data-motion="reduce"]) .t-icon-swap[data-variant="theme"] .t-icon {
+    transition:
+      opacity   var(--theme-toggle-in-fade-dur) var(--ui-ease-out),
+      transform var(--theme-toggle-in-dur) var(--ui-ease-spring) !important;
+  }
+  html.theme-switching:not([data-motion="reduce"]) .t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="a"],
+  html.theme-switching:not([data-motion="reduce"]) .t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="b"] {
+    transition:
+      opacity   var(--theme-toggle-out-fade-dur) var(--ui-ease-out),
+      transform var(--theme-toggle-out-dur) var(--ui-ease-out) !important;
+  }
 }
 
 :where(a, button, input, textarea, select, summary, [tabindex]:not([tabindex="-1"])):focus-visible {

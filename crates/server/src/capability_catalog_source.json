@@ -3692,7 +3692,7 @@
     },
     "muteki_finding_claim_create": {
       "name": "muteki_finding_claim_create",
-      "description": "在当前可信 SRC Task 执行 src.finding.claim.create。输入使用该领域版本化契约；服务端重新校验身份、参数、授权与执行策略，不允许跨 Task 或修改控制面。",
+      "description": "在当前可信 SRC Task 执行 src.finding.claim.create。status 必须为 observed / supported_inference / unverified 之一；可通过 evidence_refs 或 exchange_ids 关联真实环境证据。",
       "target_kind": "command",
       "command_type": "src.finding.claim.create",
       "query_type": null,
@@ -3702,8 +3702,18 @@
       "payload_defaults": {},
       "input_schema": {
         "type": "object",
-        "required": [],
+        "required": ["text", "status"],
         "properties": {
+          "text": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["observed", "supported_inference", "unverified"],
+            "description": "observed | supported_inference | unverified"
+          },
+          "finding_id": { "type": "string" },
+          "claim_id": { "type": "string" },
+          "evidence_refs": { "type": "array", "items": {} },
+          "exchange_ids": { "type": "array", "items": { "type": "string" } },
           "idempotency_key": {
             "type": "string",
             "description": "仅在完整重试同一请求时复用同一键去重；内容不同的请求必须使用新键或省略，否则返回 409 冲突"
@@ -8363,6 +8373,192 @@
         "additionalProperties": false
       }
     },
+    "muteki_mutator_save": {
+      "name": "muteki_mutator_save",
+      "description": "保存动态签名/加密加签配方（HMAC/KV 排序/TS+Nonce/Sandbox JS），供 muteki_http_send 与透明执行代理自动加签（src.mutator.save）。",
+      "target_kind": "command",
+      "command_type": "src.mutator.save",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "mutator_id": { "type": "string" },
+          "name": { "type": "string" },
+          "kind": { "type": "string", "enum": ["declarative", "sandbox_js"] },
+          "algorithm": {
+            "type": "string",
+            "enum": ["hmac_sha256", "hmac_sha1", "sha256_kv_sorted", "md5_kv_join", "timestamp_nonce", "bearer_from_jar"]
+          },
+          "secret_ref": { "type": "string" },
+          "output_header": { "type": "string" },
+          "output_query": { "type": "string" },
+          "timestamp_header": { "type": "string" },
+          "nonce_header": { "type": "string" },
+          "js_source": { "type": "string" },
+          "config": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["name"],
+        "additionalProperties": false
+      }
+    },
+    "muteki_pentest_deep_dive": {
+      "name": "muteki_pentest_deep_dive",
+      "description": "在当前 SRC Task 授权下对重点攻击面拉起手术刀式 Pentest Swarm 深挖（确保代理就绪、注入种子证据与 Task 共享图、自动解析 Planner 或立即报错，src.run.deep_dive）。",
+      "target_kind": "command",
+      "command_type": "src.run.deep_dive",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "target_url": { "type": "string", "description": "主攻目标 URL；未传时取 focus_targets[0] 或首个精确授权目标" },
+          "goal": { "type": "string", "description": "深挖假设与验证目标" },
+          "focus_targets": { "type": "array", "items": { "type": "string" } },
+          "exclude_paths": { "type": "array", "items": { "type": "string" } },
+          "identity_contexts": { "type": "array", "items": { "type": "string" } },
+          "seed_exchange_ids": { "type": "array", "items": { "type": "string" } },
+          "seed_fact_seqs": { "type": "array", "items": { "type": "integer" } },
+          "binding_key": { "type": "string" },
+          "budget": { "type": "object", "additionalProperties": true },
+          "sandbox": { "type": "object", "additionalProperties": true },
+          "auto_start": { "type": "boolean" },
+          "scope_all_task_targets": { "type": "boolean" },
+          "idempotency_key": { "type": "string" }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "muteki_http_send": {
+      "name": "muteki_http_send",
+      "description": "单步执行受策略门控的实时 HTTP/S 请求，自动注入身份 Jar 与请求签名器，持久化流量并更新研究图（src.http.send）。",
+      "target_kind": "command",
+      "command_type": "src.http.send",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "method": { "type": "string" },
+          "headers": {
+            "anyOf": [
+              { "type": "object", "additionalProperties": true },
+              { "type": "array", "items": {} }
+            ]
+          },
+          "body": {},
+          "body_b64": { "type": "string" },
+          "context_id": { "type": "string" },
+          "mutator_id": { "type": "string" },
+          "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000 },
+          "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
+          "follow_redirects": { "type": "boolean" },
+          "actor_ref": { "type": "string" },
+          "idempotency_key": { "type": "string" }
+        },
+        "required": ["url"],
+        "additionalProperties": false
+      }
+    },
+    "muteki_identity_diff": {
+      "name": "muteki_identity_diff",
+      "description": "跨匿名与多个身份上下文重放指定 URL 或历史 exchange_id，自动输出状态码、体哈希、长度与 JSON 字段级越权差异（src.identity.diff）。",
+      "target_kind": "command",
+      "command_type": "src.identity.diff",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "exchange_id": { "type": "string" },
+          "method": { "type": "string" },
+          "headers": {
+            "anyOf": [
+              { "type": "object", "additionalProperties": true },
+              { "type": "array", "items": {} }
+            ]
+          },
+          "body": {},
+          "body_b64": { "type": "string" },
+          "contexts": { "type": "array", "items": { "type": "string" } },
+          "baseline_context": { "type": "string" },
+          "mutator_id": { "type": "string" },
+          "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000 },
+          "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
+          "idempotency_key": { "type": "string" }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "muteki_src_graph_commit": {
+      "name": "muteki_src_graph_commit",
+      "description": "向当前 SRC Task 连续共享研究图提交条目（fact 必须关联真实 artifact_refs 或 exchange_ids，拒绝空口自证；dead_end / hypothesis / observation / directive，src.graph.commit）。",
+      "target_kind": "command",
+      "command_type": "src.graph.commit",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "enum": ["fact", "observation", "dead_end", "hypothesis", "intent", "directive"] },
+          "text": { "type": "string" },
+          "title": { "type": "string" },
+          "reason": { "type": "string" },
+          "tested_scope": { "type": "string" },
+          "observed_result": { "type": "string" },
+          "goal": { "type": "string" },
+          "hypothesis_id": { "type": "string" },
+          "route_hash": { "type": "string" },
+          "artifact_refs": { "type": "array", "items": {} },
+          "exchange_ids": { "type": "array", "items": { "type": "string" } },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "entries": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "idempotency_key": { "type": "string" }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    },
+    "muteki_src_graph_query": {
+      "name": "muteki_src_graph_query",
+      "description": "查询当前 SRC Task 共享研究图中的已证实事实、死胡同、假设、指令与被动流量观测（src.graph.query）。",
+      "target_kind": "query",
+      "command_type": null,
+      "query_type": "src.graph.query",
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string" },
+          "query": { "type": "string" },
+          "q": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+        },
+        "additionalProperties": false
+      }
+    },
     "muteki_diagnostics_wire": {
       "name": "muteki_diagnostics_wire",
       "description": "按 exchange_id 查看 HTTP 抓包原始报文十六进制帧摘要、SHA-256 校验与 Worker/代理跳次归因。",
@@ -8547,9 +8743,21 @@
     },
     "muteki_src_report_draft_save": {
       "name": "muteki_src_report_draft_save",
-      "description": "保存或更新当前 SRC Task 的工作台报告草稿（src.workbench.report.draft.save）。",
+      "description": "保存或更新当前 SRC Task 的工作台报告草稿（src.workbench.report.draft.save）。推荐传 draft_id 与 payload={title,target,finding_id,template_id,evidence_ids,sections:{scope_and_target,preconditions,mechanism,normal_vs_actual,steps,poc_script,confirmed_impact,conditional_impact,counterevidence,cvss_vector,cvss_score,remediation,limitations}}；保存后可配合 muteki_src_workbench_focus 在右侧工作台报告页签直接打开。",
       "target_kind": "command",
       "command_type": "src.workbench.report.draft.save",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": { "type": "object", "properties": {}, "additionalProperties": true }
+    },
+    "muteki_src_workbench_focus": {
+      "name": "muteki_src_workbench_focus",
+      "description": "直接控制当前 SRC 会话右侧工作台侧边栏（src.workbench.ui.focus）：打开/关闭右侧工作台、切换页签（tasks 概览 / library 资产 / findings 发现 / reports 报告 / traffic 流量）并立即聚焦打开指定报告草稿、发现、资产或待办。",
+      "target_kind": "command",
+      "command_type": "src.workbench.ui.focus",
       "query_type": null,
       "aggregate_type": "thread",
       "aggregate_arg": "",
@@ -8881,6 +9089,52 @@
       "payload_defaults": {},
       "input_schema": { "type": "object", "properties": {}, "additionalProperties": true }
     },
+    "muteki_proxy_bridge_start": {
+      "name": "muteki_proxy_bridge_start",
+      "description": "启动当前 SRC Task 的本地透明代理桥接（HTTP CONNECT + MITM，仅范围内容自动捕获入库与提取会话，范围外盲透传，src.proxy_bridge.start）。",
+      "target_kind": "command",
+      "command_type": "src.proxy_bridge.start",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "allow_lan": { "type": "boolean" },
+          "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+          "capture_context_id": { "type": "string" },
+          "upstream_ca_pem": { "type": "string" }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "muteki_proxy_bridge_stop": {
+      "name": "muteki_proxy_bridge_stop",
+      "description": "停止当前 SRC Task 的本地透明代理桥接（src.proxy_bridge.stop）。",
+      "target_kind": "command",
+      "command_type": "src.proxy_bridge.stop",
+      "query_type": null,
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    "muteki_proxy_bridge_ca_cert": {
+      "name": "muteki_proxy_bridge_ca_cert",
+      "description": "获取或生成当前 SRC Task 本地代理桥接的 CA 根证书 PEM、SHA-256 指纹与本地文件路径（src.proxy_bridge.ca_cert）。",
+      "target_kind": "query",
+      "command_type": null,
+      "query_type": "src.proxy_bridge.ca_cert",
+      "aggregate_type": "thread",
+      "aggregate_arg": "",
+      "aggregate_from_caller_thread": true,
+      "payload_defaults": {},
+      "input_schema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
     "muteki_proxy_bridge_status": {
       "name": "muteki_proxy_bridge_status",
       "description": "读取本地透明代理桥接（proxy bridge）监听状态与接入配置（src.proxy_bridge.status）。",
@@ -9210,25 +9464,10 @@
     "src": [
       "muteki_list_projects",
       "muteki_list_threads",
-      "muteki_list_tasks",
-      "muteki_get_task",
-      "muteki_list_runs",
       "muteki_get_command_receipt",
-      "muteki_create_task",
-      "muteki_dispatch_challenge",
-      "muteki_create_run",
-      "muteki_start_swarm",
-      "muteki_resolve_run",
       "muteki_get_run_snapshot",
       "muteki_read_run_events",
       "muteki_read_shared_graph",
-      "muteki_pause_run",
-      "muteki_resume_run",
-      "muteki_stop_run",
-      "muteki_send_operator_directive",
-      "muteki_add_run_context",
-      "muteki_spawn_run_worker",
-      "muteki_cancel_run_worker",
       "muteki_list_src_tasks",
       "muteki_get_src_task",
       "muteki_list_src_runs",
@@ -9236,6 +9475,12 @@
       "muteki_list_src_records",
       "muteki_get_src_record",
       "muteki_start_src_run",
+      "muteki_pentest_deep_dive",
+      "muteki_http_send",
+      "muteki_identity_diff",
+      "muteki_mutator_save",
+      "muteki_src_graph_commit",
+      "muteki_src_graph_query",
       "muteki_get_src_policy",
       "muteki_get_src_execution_capabilities",
       "muteki_get_src_execution_receipt",
@@ -9454,6 +9699,7 @@
       "muteki_preview_src_policy",
       "muteki_save_src_research_authorization",
       "muteki_src_workbench_snapshot",
+      "muteki_src_workbench_focus",
       "muteki_src_report_draft_save",
       "muteki_src_report_draft_discard",
       "muteki_src_finding_meta_save",
@@ -9482,6 +9728,9 @@
       "muteki_monitor_scheduler_health",
       "muteki_ingestion_preview",
       "muteki_intel_status",
+      "muteki_proxy_bridge_start",
+      "muteki_proxy_bridge_stop",
+      "muteki_proxy_bridge_ca_cert",
       "muteki_proxy_bridge_status",
       "muteki_exchange_race_probe",
       "muteki_research_graphql_grpc_ingest",

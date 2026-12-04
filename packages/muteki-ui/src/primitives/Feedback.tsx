@@ -155,7 +155,7 @@ export function Chip({
   const content = (
     <>
       {dot ? <StatusDot tone={tone} /> : null}
-      {icon ? <Icon name={icon} size={size === "xs" ? 11 : 12} /> : null}
+      {icon ? <Icon name={icon} size={12} /> : null}
       <span className="truncate">{children}</span>
       {onRemove ? (
         <button
@@ -164,7 +164,7 @@ export function Chip({
           onClick={(e) => { e.stopPropagation(); onRemove(); }}
           className="-mr-0.5 grid size-3.5 place-items-center rounded-full hover:bg-black/15"
         >
-          <Icon name="x" size={10} />
+          <Icon name="x" size={12} />
         </button>
       ) : null}
     </>
@@ -236,7 +236,7 @@ export function EmptyState({
     <div data-slot="empty-state" className={cn("flex flex-col items-center justify-center text-center", isCompact ? "gap-2 px-4 py-6" : "gap-3 px-6 py-12", className)}>
       {icon ? (
         <span className={cn("grid place-items-center border border-cx-border bg-cx-hover text-cx-fg-3", isCompact ? "size-9 rounded-xl" : "size-11 rounded-2xl")}>
-          <Icon name={icon} size={isCompact ? 17 : 20} />
+          <Icon name={icon} size={isCompact ? 16 : 20} />
         </span>
       ) : null}
       <div className="flex max-w-[320px] flex-col gap-1">
@@ -352,7 +352,7 @@ export function Callout({
       data-testid={testId}
       className={cn("ui-surface-ring flex items-start gap-2.5 rounded-[10px] px-3.5 py-2.5 text-cx-sm leading-5", tint[tone], className)}
     >
-      <Icon name={icon ?? defaultIcon[tone]} size={15} className={cn("mt-[2px] shrink-0", iconTone[tone], tone === "running" && "cx-spin")} />
+      <Icon name={icon ?? defaultIcon[tone]} size={16} className={cn("mt-[2px] shrink-0", iconTone[tone], tone === "running" && "cx-spin")} />
       <div className="min-w-0 flex-1">
         {title ? <p data-slot="alert-title" className="font-medium text-cx-fg">{title}</p> : null}
         {children ? <div data-slot="alert-description" className={cn(title && "mt-0.5 text-cx-xs leading-5 text-cx-fg-2")}>{children}</div> : null}
@@ -360,7 +360,7 @@ export function Callout({
       {action ? <div className="flex shrink-0 items-center gap-1">{action}</div> : null}
       {onDismiss ? (
         <button type="button" aria-label="关闭提示" title="关闭提示" onClick={onDismiss} className="cx-press -mr-1 grid size-6 shrink-0 place-items-center self-start rounded-md text-cx-fg-3 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-          <Icon name="x" size={13} />
+          <Icon name="x" size={14} />
         </button>
       ) : null}
     </div>

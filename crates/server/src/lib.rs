@@ -10,6 +10,7 @@ pub mod browser;
 pub mod browser_headless;
 pub mod capabilities;
 pub mod capability_gateway;
+pub mod channel_server;
 pub mod chat;
 pub mod chat_computer;
 pub mod chat_subagents;
@@ -33,6 +34,7 @@ pub mod control_state;
 pub mod control_automation;
 pub mod control_settings_api;
 pub mod control_observer;
+pub mod engine;
 mod control_search_text;
 pub mod control_api;
 pub mod control_terminal;
@@ -88,8 +90,10 @@ pub mod runner_remote;
 pub mod runner;
 mod runner_execution;
 pub mod terminal;
+pub mod thread_move;
 pub mod usage_history;
-mod web;
+pub mod web;
+pub mod workspace_browser_proxy;
 pub mod workspace_read_api;
 pub mod workspaces;
 pub mod workbench_settings;
@@ -103,6 +107,78 @@ use axum::{
 use serde_json::json;
 use std::sync::Arc;
 use store::Store;
+#[derive(Default)]
+pub struct ControlReceiptCache {
+    map: std::collections::HashMap<String, (serde_json::Value, usize)>,
+    order: std::collections::VecDeque<String>,
+    total_bytes: usize,
+}
+
+fn estimate_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => 24usize.saturating_add(s.len()),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .fold(24usize, |acc, item| acc.saturating_add(estimate_json_bytes(item))),
+        serde_json::Value::Object(map) => map.iter().fold(48usize, |acc, (k, v)| {
+            acc.saturating_add(48)
+                .saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(v))
+        }),
+    }
+}
+
+impl ControlReceiptCache {
+    pub const MAX_ENTRIES: usize = 4096;
+    pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.map.get(key).map(|(value, _)| value)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn insert(&mut self, key: String, value: serde_json::Value) {
+        let entry_bytes = key.len().saturating_add(estimate_json_bytes(&value));
+        if let Some((_, old_bytes)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        if entry_bytes > Self::MAX_TOTAL_BYTES {
+            return;
+        }
+        while self.map.len() >= Self::MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > Self::MAX_TOTAL_BYTES
+        {
+            let Some(evict) = self.order.pop_front() else {
+                self.map.clear();
+                self.total_bytes = 0;
+                break;
+            };
+            if let Some((_, old_bytes)) = self.map.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.map.insert(key, (value, entry_bytes));
+    }
+}
+
 pub struct AppState {
     pub business: Arc<business::Registry>,
     pub conversation_policy: Arc<dyn conversation_policy::Policy>,
@@ -113,7 +189,7 @@ pub struct AppState {
     pub store: Store,
     pub access: std::sync::OnceLock<Arc<access_api::Access>>,
     pub control_forge: std::sync::OnceLock<Arc<dyn tcode_control_services::forge::Forge>>,
-    pub control_receipts: tokio::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    pub control_receipts: tokio::sync::Mutex<ControlReceiptCache>,
     pub chat: chat::Runtime,
     /// Live engine sessions, one per conversation thread.
     pub agents: agent_runtime::Pool,
@@ -140,6 +216,7 @@ pub struct AppState {
     pub extension_host: extensions::Host,
     pub remote_runners: Arc<runner_remote::broker::Registry>,
     pub runner_listener: Arc<runner_remote::listener::Manager>,
+    pub channel_manager: Arc<channel_server::RemoteChannelManager>,
     pub remote_transfer_slots: Arc<tokio::sync::Semaphore>,
     /// Node dispatch queue for a scratch state (draft or catalog checks), so its
     /// Worker processes are admitted with the node's real Runs.
@@ -156,6 +233,7 @@ impl AppState {
         scratch.admission_store = Some(self.admission_store.clone().unwrap_or_else(|| self.store.clone()));
         scratch.remote_runners = self.remote_runners.clone();
         scratch.runner_listener = self.runner_listener.clone();
+        scratch.channel_manager = self.channel_manager.clone();
         scratch
     }
     pub fn new(store: Store) -> Self {
@@ -167,7 +245,7 @@ impl AppState {
             store,
             access: std::sync::OnceLock::new(),
             control_forge: std::sync::OnceLock::new(),
-            control_receipts: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            control_receipts: tokio::sync::Mutex::new(ControlReceiptCache::default()),
             metadata:chat_metadata::Service::default(),
             run_progress:runs::progress::Service::default(),
             chat: chat::Runtime::default(),
@@ -185,6 +263,7 @@ impl AppState {
             extension_host: extensions::Host::default(),
             remote_runners: Arc::new(runner_remote::broker::Registry::default()),
             runner_listener: Arc::new(runner_remote::listener::Manager::default()),
+            channel_manager: Arc::new(channel_server::RemoteChannelManager::default()),
             remote_transfer_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             admission_store: None,
         }
@@ -192,9 +271,24 @@ impl AppState {
 }
 
 pub fn app(state: Arc<AppState>, access: Arc<access_api::Access>) -> Router {
+    app_with_web(state, access, web::WebConfig::default(), 8100)
+}
+
+pub fn app_with_web(
+    state: Arc<AppState>,
+    access: Arc<access_api::Access>,
+    web_config: web::WebConfig,
+    api_port: u16,
+) -> Router {
     state.access.get_or_init(|| access.clone());
-    compat::router()
+    let web_config = Arc::new(web_config);
+    let proxy_state = Arc::new(workspace_browser_proxy::ProxyState::new(
+        api_port,
+        web_config.ui_port,
+    ));
+    let built = compat::router()
         .merge(access_api::router(access.clone()))
+        .merge(channel_server::router())
         .merge(chat::router())
         .merge(workspaces::router())
         .merge(legacy_ui::router())
@@ -231,21 +325,30 @@ pub fn app(state: Arc<AppState>, access: Arc<access_api::Access>) -> Router {
         .merge(runner_remote::router())
         .merge(operations_api::router())
         .merge(runs::router())
+        .merge(workspace_browser_proxy::router(proxy_state))
+        .merge(web::brand_router(web_config.clone()))
         .route("/api/models/catalog", axum::routing::get(model_catalog))
         .fallback(web::serve)
+        .layer(axum::Extension(web_config))
         .layer(middleware::from_fn_with_state(state.clone(), business::gate))
         .layer(middleware::from_fn_with_state(state.clone(), system_api::write_gate))
         .layer(axum::Extension(access.clone()))
         .layer(middleware::from_fn_with_state(access.clone(), access_api::gate))
         .layer(middleware::from_fn_with_state(access, local_origin))
-        .with_state(state)
+        .layer(middleware::from_fn(web::ui_middleware))
+        .with_state(state.clone());
+    state.channel_manager.set_router(built.clone());
+    built
 }
 
 pub fn local_origin_accepted(origin: Option<&str>, host: Option<&str>, exposed: bool) -> bool {
     let Some(origin) = origin else {
         return true;
     };
-    let same_host = exposed && host.is_some_and(|host| origin == format!("http://{host}"));
+    let same_host = exposed
+        && host.is_some_and(|host| {
+            origin == format!("http://{host}") || origin == format!("https://{host}")
+        });
     same_host
         || reqwest::Url::parse(origin)
             .ok()
@@ -257,8 +360,21 @@ async fn local_origin(
     request: Request,
     next: Next,
 ) -> Response {
+    if request
+        .extensions()
+        .get::<channel_server::ChannelRequestMeta>()
+        .is_some()
+    {
+        return next.run(request).await;
+    }
     if let Some(origin_header) = request.headers().get("origin") {
         let origin = origin_header.to_str().ok().unwrap_or("");
+        if origin == "null"
+            && *request.method() == axum::http::Method::GET
+            && request.uri().path().starts_with("/api/workspace-browser-proxy/")
+        {
+            return next.run(request).await;
+        }
         let host = request.headers().get("host").and_then(|host| host.to_str().ok());
         if !local_origin_accepted(Some(origin), host, access.is_exposed()) {
             return (StatusCode::FORBIDDEN, Json(json!({"detail":"This local service only accepts requests from a local application."}))).into_response();

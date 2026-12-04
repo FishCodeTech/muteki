@@ -175,7 +175,7 @@ export function EffortSlider({
 }) {
   return (
     <div data-slot="effort-slider" className={cn("inline-flex items-center gap-1.5", className)}>
-      <Icon name="gauge" size={13} className="text-cx-fg-4" />
+      <Icon name="gauge" size={14} className="text-cx-fg-4" />
       <SegmentedControl<ReasoningEffort>
         value={value}
         onChange={onChange}

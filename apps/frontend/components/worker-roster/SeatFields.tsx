@@ -114,7 +114,7 @@ export function CredentialSelect({
           onClick={() => { close(); onOpenCredentials(); }}
           className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-cx-xs text-cx-fg-3 hover:bg-cx-hover hover:text-cx-fg"
         >
-          <Icon name="plus" size={13} />管理凭据
+          <Icon name="plus" size={14} />管理凭据
         </button>
       )}
     />

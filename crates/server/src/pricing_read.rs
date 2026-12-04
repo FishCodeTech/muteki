@@ -1,6 +1,6 @@
 //! Public catalog pricing and explicit local price configuration.
 //!
-//! Refresh/cache semantics carried forward from the legacy Python provider usage store.
+//! Refresh/cache semantics adapted from ccb-ctf muteki/core/provider_usage.py.
 //! Its upstream pricing attribution is retained here:
 //! MIT License, Copyright (c) 2026 T3 Tools Inc.
 //! Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -22,6 +22,31 @@ use crate::store::Store;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock, RwLock};
+
+type PricingFingerprint = (
+    u64,
+    Option<(i64, i64, Option<String>, Option<String>)>,
+    Option<(i64, i64)>,
+);
+
+struct CachedPricing {
+    fingerprint: PricingFingerprint,
+    rates: Arc<BTreeMap<String, Value>>,
+    fetched_at: Option<f64>,
+    generated_at: Value,
+    last_attempt_at: Value,
+    saved_source: String,
+    has_last_attempt_at: bool,
+    live_error: Option<String>,
+    available: bool,
+}
+
+static PRICING_CACHE: OnceLock<RwLock<Option<CachedPricing>>> = OnceLock::new();
+
+fn pricing_cache() -> &'static RwLock<Option<CachedPricing>> {
+    PRICING_CACHE.get_or_init(|| RwLock::new(None))
+}
 
 const RATE_URL: &str =
     "https://raw.githubusercontent.com/jiayuqi7813/model-prices/main/prices.json";
@@ -75,48 +100,6 @@ fn selected_snapshot(
         .unwrap_or(Value::Null);
     let parsed = parse_rates(&imported["document"]);
     Ok((imported, parsed))
-}
-fn describe_snapshot(saved: &Value, live: &Value, available: bool, at: f64) -> Value {
-    let generated = &saved["document"]["_meta"]["generated_at"];
-    let stale = generated_timestamp(generated).is_some_and(|time| at - time > 48.0 * 3600.0);
-    let imported =
-        available && (saved["source"] != RATE_URL || saved.get("last_attempt_at").is_none());
-    let error = live["last_error"].as_str();
-    let status = if !available {
-        "unavailable"
-    } else if imported || stale || error.is_some() {
-        "cached"
-    } else {
-        "fresh"
-    };
-    let message = if let Some(error) = error {
-        format!(
-            "价格表更新失败（{error}）；{}",
-            if available {
-                "使用已缓存价格。"
-            } else {
-                "未知模型保持未定价。"
-            }
-        )
-    } else if stale {
-        format!(
-            "价格表生成于 {}，已超过 48 小时未更新；继续使用上次有效价格。",
-            generated
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| generated.to_string())
-        )
-    } else if available {
-        "每日同步公开目录，仅用于费用估算；历史记录保留已捕获费用。".into()
-    } else {
-        "尚无可用公开价格；未知模型保持未定价。".into()
-    };
-    json!({"status":status,
-        "source":if imported { saved["source"].as_str().unwrap_or("imported_saved_pricing") } else { RATE_URL },
-        "fetched_at":saved["fetched_at"].as_f64(),"generated_at":generated,
-        "last_attempt_at":live["last_attempt_at"],"last_error":live["last_error"],
-        "refresh_supported":true,"read_only":true,"historical":imported,
-        "message":message})
 }
 fn should_refresh(snapshot: &Value, live: &Value, refresh: bool, at: f64) -> bool {
     let max_age = if refresh { 60.0 } else { 86400.0 };
@@ -178,7 +161,11 @@ fn publish_attempt(
             previous["last_error"] = json!(message);
         }
     }
-    store.put(LIVE_COLLECTION, LIVE_KEY, &previous)
+    store.put(LIVE_COLLECTION, LIVE_KEY, &previous)?;
+    if let Ok(mut guard) = pricing_cache().write() {
+        *guard = None;
+    }
+    Ok(())
 }
 /// Synchronize the fixed public feed before catalog/resolve reads. `refresh`
 /// reduces cache lifetime to 60 seconds; every failed attempt also backs off 60s.
@@ -423,11 +410,127 @@ fn parse_rates(document: &Value) -> BTreeMap<String, Value> {
     }
     rates
 }
-fn rates(store: &Store) -> rusqlite::Result<(BTreeMap<String, Value>, Value)> {
+#[cfg(test)]
+fn describe_snapshot(saved: &Value, live: &Value, available: bool, at: f64) -> Value {
+    describe_snapshot_parts(
+        saved["fetched_at"].as_f64(),
+        &saved["document"]["_meta"]["generated_at"],
+        &live["last_attempt_at"],
+        saved["source"].as_str().unwrap_or("imported_saved_pricing"),
+        saved.get("last_attempt_at").is_some(),
+        live["last_error"].as_str(),
+        available,
+        at,
+    )
+}
+fn describe_snapshot_parts(
+    fetched_at: Option<f64>,
+    generated: &Value,
+    last_attempt_at: &Value,
+    saved_source: &str,
+    has_last_attempt_at: bool,
+    error: Option<&str>,
+    available: bool,
+    at: f64,
+) -> Value {
+    let stale = generated_timestamp(generated).is_some_and(|time| at - time > 48.0 * 3600.0);
+    let imported = available && (saved_source != RATE_URL || !has_last_attempt_at);
+    let status = if !available {
+        "unavailable"
+    } else if imported || stale || error.is_some() {
+        "cached"
+    } else {
+        "fresh"
+    };
+    let message = if let Some(error) = error {
+        format!(
+            "价格表更新失败（{error}）；{}",
+            if available {
+                "使用已缓存价格。"
+            } else {
+                "未知模型保持未定价。"
+            }
+        )
+    } else if stale {
+        format!(
+            "价格表生成于 {}，已超过 48 小时未更新；继续使用上次有效价格。",
+            generated
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| generated.to_string())
+        )
+    } else if available {
+        "每日同步公开目录，仅用于费用估算；历史记录保留已捕获费用。".into()
+    } else {
+        "尚无可用公开价格；未知模型保持未定价。".into()
+    };
+    json!({"status":status,
+        "source":if imported { saved_source } else { RATE_URL },
+        "fetched_at":fetched_at,"generated_at":generated,
+        "last_attempt_at":last_attempt_at,"last_error":error,
+        "refresh_supported":true,"read_only":true,"historical":imported,
+        "message":message})
+}
+fn rates(store: &Store) -> rusqlite::Result<(Arc<BTreeMap<String, Value>>, Value)> {
+    let fingerprint = store.pricing_fingerprint(
+        LIVE_COLLECTION,
+        LIVE_KEY,
+        "import_metadata",
+        "_usage_model_rates.json",
+    )?;
+    if let Ok(guard) = pricing_cache().read()
+        && let Some(cached) = guard.as_ref()
+        && cached.fingerprint == fingerprint
+    {
+        let meta = describe_snapshot_parts(
+            cached.fetched_at,
+            &cached.generated_at,
+            &cached.last_attempt_at,
+            &cached.saved_source,
+            cached.has_last_attempt_at,
+            cached.live_error.as_deref(),
+            cached.available,
+            now(),
+        );
+        return Ok((Arc::clone(&cached.rates), meta));
+    }
     let live = store.get(LIVE_COLLECTION, LIVE_KEY)?.unwrap_or(Value::Null);
     let (saved, parsed) = selected_snapshot(store, &live)?;
-    let meta = describe_snapshot(&saved, &live, !parsed.is_empty(), now());
-    Ok((parsed, meta))
+    let available = !parsed.is_empty();
+    let rates_arc = Arc::new(parsed);
+    let fetched_at = saved["fetched_at"].as_f64();
+    let generated_at = saved["document"]["_meta"]["generated_at"].clone();
+    let last_attempt_at = live["last_attempt_at"].clone();
+    let saved_source = saved["source"]
+        .as_str()
+        .unwrap_or("imported_saved_pricing")
+        .to_owned();
+    let has_last_attempt_at = saved.get("last_attempt_at").is_some();
+    let live_error = live["last_error"].as_str().map(str::to_owned);
+    let meta = describe_snapshot_parts(
+        fetched_at,
+        &generated_at,
+        &last_attempt_at,
+        &saved_source,
+        has_last_attempt_at,
+        live_error.as_deref(),
+        available,
+        now(),
+    );
+    if let Ok(mut guard) = pricing_cache().write() {
+        *guard = Some(CachedPricing {
+            fingerprint,
+            rates: Arc::clone(&rates_arc),
+            fetched_at,
+            generated_at,
+            last_attempt_at,
+            saved_source,
+            has_last_attempt_at,
+            live_error,
+            available,
+        });
+    }
+    Ok((rates_arc, meta))
 }
 
 fn entries(store: &Store, kind: &str) -> rusqlite::Result<Vec<Value>> {

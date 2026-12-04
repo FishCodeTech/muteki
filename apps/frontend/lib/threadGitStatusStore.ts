@@ -26,10 +26,27 @@ const EMPTY_ENTRY: SharedGitStatusEntry = {
   revision: 0,
 };
 
+const MAX_GIT_STATUS_ENTRIES = 64;
 const entries = new Map<string, SharedGitStatusEntry>();
 const listeners = new Map<string, Set<() => void>>();
 const inflight = new Map<string, Promise<void>>();
 const epochs = new Map<string, number>();
+
+function pruneGitStatusCache(): void {
+  if (entries.size <= MAX_GIT_STATUS_ENTRIES) return;
+  for (const key of entries.keys()) {
+    if (entries.size <= MAX_GIT_STATUS_ENTRIES) break;
+    if (listeners.has(key) || inflight.has(key)) continue;
+    entries.delete(key);
+    epochs.delete(key);
+  }
+  while (entries.size > MAX_GIT_STATUS_ENTRIES) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+    epochs.delete(oldest);
+  }
+}
 let ownerIdentity = readCacheIdentity();
 function currentOwner(): string {
   const next = readCacheIdentity();
@@ -68,13 +85,19 @@ export function readSharedGitStatus(key: string): SharedGitStatusEntry {
 function writeSharedGitStatus(key: string, patch: Partial<SharedGitStatusEntry>): void {
   if (!key || !key.startsWith(`${currentOwner()}:`)) return;
   const prev = readSharedGitStatus(key);
+  const nextStatus = patch.status !== undefined ? patch.status : prev.status;
+  const nextError = patch.error !== undefined ? patch.error : prev.error;
+  const nextLoading = patch.loading !== undefined ? patch.loading : prev.loading;
+  const contentChanged = nextStatus !== prev.status || nextError !== prev.error;
   const next: SharedGitStatusEntry = {
-    status: patch.status !== undefined ? patch.status : prev.status,
-    error: patch.error !== undefined ? patch.error : prev.error,
-    loading: patch.loading !== undefined ? patch.loading : prev.loading,
-    revision: prev.revision + 1,
+    status: nextStatus,
+    error: nextError,
+    loading: nextLoading,
+    revision: contentChanged ? prev.revision + 1 : prev.revision,
   };
+  entries.delete(key);
   entries.set(key, next);
+  pruneGitStatusCache();
   emit(key);
 }
 

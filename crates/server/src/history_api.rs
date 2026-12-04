@@ -875,12 +875,7 @@ fn task_records(state: &AppState, id: &str, kind: &str) -> Result<Vec<Value>> {
     rows.sort_by_key(|v| v["_legacy_order"].as_u64().unwrap_or(0));
     Ok(rows)
 }
-fn task_view(state: &AppState, id: &str) -> Result<Value> {
-    let mut task = state
-        .store
-        .get("history_src_tasks", id)?
-        .context("Historical SRC task unavailable")?;
-    let records = task_records(state, id, "")?;
+fn task_view_from_records(mut task: Value, records: &[Value]) -> Value {
     let binding = records
         .iter()
         .find(|v| v["kind"] == "task_binding")
@@ -913,17 +908,41 @@ fn task_view(state: &AppState, id: &str) -> Result<Value> {
     task["watermarks"] = json!([]);
     task["historical"] = json!(true);
     task["read_only"] = json!(true);
-    Ok(task)
+    task
+}
+fn task_view(state: &AppState, id: &str) -> Result<Value> {
+    let task = state
+        .store
+        .get("history_src_tasks", id)?
+        .context("Historical SRC task unavailable")?;
+    let records = task_records(state, id, "")?;
+    Ok(task_view_from_records(task, &records))
 }
 async fn src_tasks(State(s): State<Arc<AppState>>) -> Response {
     response((|| {
         let mut tasks = src_api::tasks(&s).map_err(anyhow::Error::msg)?;
         let live_ids: std::collections::HashSet<String> = tasks.iter()
             .filter_map(|task| task["task_id"].as_str().map(str::to_owned)).collect();
-        for task in s.store.list("history_src_tasks")? {
-            let id = task["task_id"].as_str().context("SRC task ID")?;
-            if !live_ids.contains(id) {
-                tasks.push(task_view(&s, id)?);
+        let history_tasks = s.store.list("history_src_tasks")?;
+        let missing_any = history_tasks.iter().any(|task| {
+            task["task_id"].as_str().is_some_and(|id| !live_ids.contains(id))
+        });
+        if missing_any {
+            let mut by_task: std::collections::HashMap<String, Vec<Value>> =
+                std::collections::HashMap::new();
+            for row in s.store.list("history_src_records")? {
+                if let Some(tid) = row["task_id"].as_str() {
+                    by_task.entry(tid.to_owned()).or_default().push(row);
+                }
+            }
+            for task in history_tasks {
+                let id = task["task_id"].as_str().context("SRC task ID")?.to_owned();
+                if !live_ids.contains(&id) {
+                    let mut recs = by_task.remove(&id).unwrap_or_default();
+                    overlay_records(&s, &id, &mut recs)?;
+                    recs.sort_by_key(|v| v["_legacy_order"].as_u64().unwrap_or(0));
+                    tasks.push(task_view_from_records(task, &recs));
+                }
             }
         }
         Ok(json!(tasks))
@@ -1205,6 +1224,7 @@ fn query_view(state: &AppState, id: &str, kind: &str, params: &Value) -> Result<
                 bail!("unsupported historical asset query expression");
             }
             let mut items = Vec::new();
+            let all_observations = payloads("asset_observation");
             for row in of_kind("asset") {
                 let mut asset = asset_view(&row);
                 if ["destroyed", "merged"]
@@ -1217,9 +1237,10 @@ fn query_view(state: &AppState, id: &str, kind: &str, params: &Value) -> Result<
                 asset["updated_at"] = row["updated_at"].clone();
                 asset["access"] = json!("task");
                 asset["observations"] = json!(
-                    payloads("asset_observation")
-                        .into_iter()
+                    all_observations
+                        .iter()
                         .filter(|v| v["asset_id"] == asset["asset_id"])
+                        .cloned()
                         .collect::<Vec<_>>()
                 );
                 items.push(asset);

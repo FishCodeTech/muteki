@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import type { IconName } from "@muteki/ui";
 import { IconButton, useCopy } from "@muteki/ui";
@@ -26,6 +26,56 @@ export function formatMessageTime(value?: string): string {
   if (sameDay) return time;
   dayFormat ??= new Intl.DateTimeFormat([], { month: "numeric", day: "numeric" });
   return `${dayFormat.format(date)} ${time}`;
+}
+
+export function formatMessageFullTime(value?: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export function MessageTime({ value }: { value?: string }) {
+  const label = formatMessageTime(value);
+  if (!label || !value) return null;
+  return <time dateTime={new Date(value).toISOString()} title={formatMessageFullTime(value)}>{label}</time>;
+}
+
+export function MessageVersionSwitcher({
+  index,
+  count,
+  onSelect,
+  disabled = false,
+}: {
+  index: number;
+  count: number;
+  onSelect: (index: number) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <span className="mx-0.5 inline-flex items-center gap-0.5" data-testid="message-version-switcher">
+      <MessageActionButton
+        icon="chevronLeft"
+        label="上一个版本"
+        onClick={() => onSelect(index - 1)}
+        disabled={disabled || index <= 0}
+        testId="message-version-prev"
+        className="size-6"
+      />
+      <span className="cx-tabular select-none px-0.5 text-cx-xs text-cx-fg-3" data-testid="message-version-label" aria-live="polite">
+        {index + 1} / {count}
+      </span>
+      <MessageActionButton
+        icon="chevronRight"
+        label="下一个版本"
+        onClick={() => onSelect(index + 1)}
+        disabled={disabled || index >= count - 1}
+        testId="message-version-next"
+        className="size-6"
+      />
+    </span>
+  );
 }
 
 export function MessageActionButton({
@@ -65,16 +115,41 @@ export function MessageActionButton({
   );
 }
 
-export function CopyMessageButton({ text, label = "复制", disabled }: { text: string; label?: string; disabled?: boolean }) {
-  const { copied, copy } = useCopy();
+export function CopyMessageButton({
+  text,
+  label = "复制",
+  disabled,
+  onCopy,
+  testId,
+}: {
+  text: string;
+  label?: string;
+  disabled?: boolean;
+  onCopy?: () => void;
+  testId?: string;
+}) {
+  const { copied: copiedByClipboard, copy } = useCopy();
+  const [handled, setHandled] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+  const copied = copiedByClipboard || handled;
   return (
     <IconButton
       size="sm"
       icon={copied ? "check" : "copy"}
       label={copied ? "已复制" : label}
       aria-disabled={disabled || undefined}
+      data-testid={testId}
       onClick={() => {
-        if (!disabled && text) void copy(text);
+        if (disabled) return;
+        if (onCopy) {
+          onCopy();
+          setHandled(true);
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = setTimeout(() => setHandled(false), 1600);
+          return;
+        }
+        if (text) void copy(text);
       }}
       className={cn("size-7 rounded-lg", copied && "text-cx-success hover:text-cx-success")}
     />

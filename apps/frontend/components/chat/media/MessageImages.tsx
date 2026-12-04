@@ -111,7 +111,6 @@ export function MessageImages({ threadId, items, className }: {
             )}
           >
             {state?.url ? (
-              // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={state.url}
                 alt={item.name}

@@ -10,8 +10,11 @@ import { LocalUrlChips } from "./LocalUrlChips";
 import { ToolFileLinks } from "./ToolFileLinks";
 import { WebResearchGroup } from "./WebResearchGroup";
 import { CountUp, SwapText, useEver, useFreshKeys, useStickToBottom } from "./turnMotion";
+import { DisclosureChevron } from "./Disclosure";
 import {
+  countFailedTools,
   formatToolDuration,
+  mergeRepeatedReads,
   summarizeToolActivity,
   toolActivityRows,
   toolActivityText,
@@ -111,6 +114,7 @@ function RowParts({ row }: { row: ToolActivityRow }) {
           className={cn(
             part.tone === "verb" && "text-cx-fg-2",
             part.tone === "mono" && "font-cx-mono text-cx-xs",
+            part.tone === "muted" && "text-cx-fg-4",
           )}
         >
           {part.text}
@@ -120,21 +124,25 @@ function RowParts({ row }: { row: ToolActivityRow }) {
   );
 }
 
-function StatusMark({ status, pop }: { status: PresentableTool["status"]; pop: boolean }) {
-  const mark = status === "failed" ? <Icon name="x" size={12} className="text-cx-danger" title="执行失败" />
-    : status === "declined" ? <Icon name="minus" size={12} className="text-cx-warning" title="已拒绝" />
+function FailureTag({ children, pop = false, testId }: { children: ReactNode; pop?: boolean; testId: string }) {
+  return (
+    <span
+      className={cn("inline-flex h-5 shrink-0 items-center rounded-full bg-cx-danger/10 px-1.5 text-cx-xs leading-5 text-cx-danger", pop && "cx-pop")}
+      data-testid={testId}
+    >
+      {children}
+    </span>
+  );
+}
+
+function StatusMark({ tool, pop }: { tool: PresentableTool; pop: boolean }) {
+  const status = tool.status;
+  if (status === "failed") return <FailureTag pop={pop} testId="cx-tool-failed">{toolTimedOut(tool) ? "超时" : "失败"}</FailureTag>;
+  const mark = status === "declined" ? <Icon name="minus" size={12} className="text-cx-warning" title="已拒绝" />
       : status === "cancelled" ? <Icon name="minus" size={12} className="text-cx-fg-4" title="已取消" />
         : null;
   if (!mark) return null;
   return <span className={cn("inline-flex shrink-0", pop && "cx-pop")}>{mark}</span>;
-}
-
-function Chevron({ open, className }: { open: boolean; className?: string }) {
-  return (
-    <span aria-hidden className={cn("cx-chevron inline-flex shrink-0", className)} data-open={open || undefined}>
-      <Icon name="chevronRight" size={12} />
-    </span>
-  );
 }
 
 function LiveLabel({ text }: { text: string }) {
@@ -172,7 +180,8 @@ function LiveOutputPeek({ tool }: { tool: PresentableTool }) {
   );
 }
 
-function CommandOutput({ tool, threadId, onSelect }: { tool: PresentableTool; threadId?: string; onSelect?: () => void }) {
+function CommandOutput({ tool, threadId, onSelect, showCommand = false }: { tool: PresentableTool; threadId?: string; onSelect?: () => void; showCommand?: boolean }) {
+  const command = useMemo(() => (showCommand ? toolActivityRows(tool)[0]?.command : undefined), [tool, showCommand]);
   const raw = toolOutputText(tool)
     || (tool.status !== "completed" && tool.error ? String(tool.error) : "");
   const output = raw.length > MAX_OUTPUT_CHARS ? `${raw.slice(0, MAX_OUTPUT_CHARS)}\n…` : raw;
@@ -195,6 +204,11 @@ function CommandOutput({ tool, threadId, onSelect }: { tool: PresentableTool; th
           </>
         )}
       >
+        {command ? (
+          <div className="mb-1.5 whitespace-pre-wrap break-all font-cx-mono text-cx-xs leading-[1.6] text-cx-fg-2" data-testid="cx-tool-command">
+            <span className="select-none text-cx-fg-4">$ </span>{command}
+          </div>
+        ) : null}
         {output ? (
           <ToolResultOutput language="text" className="text-cx-xs leading-[1.6]">{output}</ToolResultOutput>
         ) : (
@@ -231,7 +245,6 @@ function ImagePreview({ tool, onSelect }: { tool: PresentableTool; onSelect?: ()
             className="block overflow-hidden rounded-lg border border-cx-border bg-cx-bg-subtle transition-opacity hover:opacity-90"
             title={img.alt || "点击查看大图"}
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={img.src}
               alt={img.alt || "工具图片预览"}
@@ -283,8 +296,9 @@ function EditDiff({ tool, onSelect, onOpenDiff }: { tool: PresentableTool; onSel
 function ToolActivityRowView({
   row,
   tool,
+  tools: rowTools,
   threadId,
-  onSelect,
+  onSelectTool,
   onOpenDiff,
   fresh = false,
   enterDelay,
@@ -293,8 +307,9 @@ function ToolActivityRowView({
 }: {
   row: ToolActivityRow;
   tool: PresentableTool;
+  tools?: PresentableTool[];
   threadId?: string;
-  onSelect?: () => void;
+  onSelectTool?: (tool: PresentableTool) => void;
   onOpenDiff?: (filePath?: string) => void;
   fresh?: boolean;
   enterDelay?: number;
@@ -310,9 +325,10 @@ function ToolActivityRowView({
     if (justFailed && row.body === "output") setOpen(true);
   }, [justFailed, row.body]);
   const expandable = Boolean(row.body) && !(row.body === "diff" && tool.status === "failed");
-  if (!shortenLongCommands && row.category === "command" && row.title) row = {...row, parts: row.parts.map(part => part.tone === "mono" ? {...part, text: row.title!} : part)};
+  if (!shortenLongCommands && row.command) row = {...row, parts: [{text: active ? "正在运行" : "运行", tone: "verb"}, {text: " "}, {text: row.command, tone: "mono"}]};
   const text = toolActivityText(row);
   const showPeek = useHeld(!liveCommandPanelDisabled && peek && active && !open && row.body === "output", PEEK_DELAY_MS);
+  const repeatPart = row.count && row.count > 1 ? row.parts.find((part) => part.tone === "muted" && part.text.endsWith(" 处")) : undefined;
   const enterStyle: CSSProperties | undefined = enterDelay != null ? { animationDelay: `${enterDelay}ms` } : undefined;
   return (
     <div
@@ -327,8 +343,8 @@ function ToolActivityRowView({
       <div className="flex min-w-0 flex-wrap items-center gap-x-2">
       <button
         type="button"
-        onClick={expandable ? () => setOpen((value) => !value) : onSelect}
-        disabled={!expandable && !onSelect}
+        onClick={expandable ? () => setOpen((value) => !value) : (onSelectTool ? () => onSelectTool(tool) : undefined)}
+        disabled={!expandable && !onSelectTool}
         aria-expanded={expandable ? open : undefined}
         aria-label={expandable ? undefined : `${text}，查看详情`}
         title={row.title}
@@ -336,7 +352,7 @@ function ToolActivityRowView({
       >
         <SwapText value={`${active ? "active" : tool.status}:${text}`} className="min-w-0">
           {active ? <LiveLabel text={text} /> : <RowParts row={tool.resources?.length
-            ? { ...row, parts: row.parts.filter((part) => !tool.resources?.some((file) => file.name === part.text.trim())) }
+            ? { ...row, parts: row.parts.filter((part) => part !== repeatPart && !tool.resources?.some((file) => file.name === part.text.trim())) }
             : row} />}
         </SwapText>
         {row.additions ? (
@@ -345,18 +361,21 @@ function ToolActivityRowView({
         {row.deletions ? (
           <CountUp value={row.deletions} from={sawActive || fresh ? 0 : undefined} prefix="−" className="shrink-0 font-cx-mono text-cx-xs text-cx-danger" />
         ) : null}
-        <StatusMark status={tool.status} pop={sawActive} />
+        <StatusMark tool={tool} pop={sawActive} />
         {expandable ? (
-          <Chevron open={open} className={cn(!open && "opacity-0 group-hover/row:opacity-100 group-focus-visible/row:opacity-100 [@media(hover:none)]:opacity-100")} />
+          <DisclosureChevron open={open} className={cn(!open && "opacity-0 group-hover/row:opacity-100 group-focus-visible/row:opacity-100 [@media(hover:none)]:opacity-100")} />
         ) : null}
       </button>
       <ToolFileLinks files={tool.resources} />
+      {repeatPart && tool.resources?.length ? <span className="shrink-0 text-cx-sm text-cx-fg-4">{repeatPart.text.trim()}</span> : null}
       </div>
       {expandable ? (
         <Collapse open={open} enterDuration={0.26} exitDuration={0.18}>
-          {row.body === "output" ? <CommandOutput tool={tool} threadId={threadId} onSelect={onSelect} /> : null}
-          {row.body === "diff" ? <EditDiff tool={tool} onSelect={onSelect} onOpenDiff={onOpenDiff} /> : null}
-          {row.body === "image" ? <ImagePreview tool={tool} onSelect={onSelect} /> : null}
+          {row.body === "output" ? (rowTools?.length ? rowTools : [tool]).map((item) => (
+            <CommandOutput key={item.id} tool={item} threadId={threadId} onSelect={onSelectTool ? () => onSelectTool(item) : undefined} showCommand={Boolean(row.command)} />
+          )) : null}
+          {row.body === "diff" ? <EditDiff tool={tool} onSelect={onSelectTool ? () => onSelectTool(tool) : undefined} onOpenDiff={onOpenDiff} /> : null}
+          {row.body === "image" ? <ImagePreview tool={tool} onSelect={onSelectTool ? () => onSelectTool(tool) : undefined} /> : null}
         </Collapse>
       ) : null}
       {row.body === "output" ? (
@@ -372,7 +391,7 @@ function ToolActivityRowView({
   );
 }
 
-type Entry = { row: ToolActivityRow; tool: PresentableTool };
+type Entry = { row: ToolActivityRow; tool: PresentableTool; tools: PresentableTool[] };
 
 function LiveTail({ entries, render }: { entries: Entry[]; render: (entry: Entry) => ReactNode }) {
   const stick = useStickToBottom(true);
@@ -391,6 +410,7 @@ export interface ToolActivityGroupProps {
   threadId?: string;
   onSelectTool?: (tool: PresentableTool) => void;
   onOpenDiff?: (filePath?: string) => void;
+  bare?: boolean;
 }
 
 export const ToolActivityGroup = memo(function ToolActivityGroup(props: ToolActivityGroupProps) {
@@ -404,6 +424,7 @@ export const ToolActivityGroup = memo(function ToolActivityGroup(props: ToolActi
   && prev.threadId === next.threadId
   && prev.onSelectTool === next.onSelectTool
   && prev.onOpenDiff === next.onOpenDiff
+  && prev.bare === next.bare
   && sameTools(prev.tools, next.tools)
 ));
 
@@ -414,14 +435,17 @@ function WorkGroup({
   threadId,
   onSelectTool,
   onOpenDiff,
+  bare = false,
 }: ToolActivityGroupProps) {
   const [open, setOpen] = useState(false);
   const [liveHidden, setLiveHidden] = useState(false);
   const [historyPage, setHistoryPage] = useState<number | null>(null);
-  const entries = useMemo(
-    () => tools.flatMap((tool) => toolActivityRows(tool).map((row) => ({ row, tool }))),
+  const entries: Entry[] = useMemo(
+    () => mergeRepeatedReads(tools.flatMap((tool) => toolActivityRows(tool).map((row) => ({ row, tool })))),
     [tools],
   );
+  const entryRows = useMemo(() => entries.map((entry) => entry.row), [entries]);
+  const failedCount = countFailedTools(tools);
   let activeEntry: Entry | undefined;
   if (live) {
     for (let index = entries.length - 1; index >= 0 && !activeEntry; index -= 1) {
@@ -429,11 +453,10 @@ function WorkGroup({
     }
   }
   const liveLabel = useDwellLabel(
-    live ? (activeEntry ? toolActivityText(activeEntry.row) : liveFallback) : "",
+    live ? (activeEntry ? summarizeToolActivity(entryRows, true) : liveFallback) : "",
     1000,
   );
   const anyActive = entries.some((entry) => isActive(entry.tool));
-  const failed = entries.some((entry) => entry.tool.status === "failed");
   const isFresh = useFreshKeys(entries.map((entry) => entry.row.key), live || anyActive);
   const single = entries.length === 1;
   const grewLive = useEver(live && single);
@@ -453,8 +476,9 @@ function WorkGroup({
       key={entry.row.key}
       row={entry.row}
       tool={entry.tool}
+      tools={entry.tools}
       threadId={threadId}
-      onSelect={onSelectTool ? () => onSelectTool(entry.tool) : undefined}
+      onSelectTool={onSelectTool}
       onOpenDiff={onOpenDiff}
       fresh={isFresh(entry.row.key)}
       enterDelay={options.enterDelay}
@@ -479,9 +503,9 @@ function WorkGroup({
     );
   }
 
-  const summary = summarizeToolActivity(entries.map((entry) => entry.row));
+  const summary = summarizeToolActivity(entryRows);
   const showTail = live && !liveHidden;
-  const expanded = live ? showTail : open;
+  const expanded = bare || (live ? showTail : open);
   const label = live ? liveLabel : summary;
   const lastPage = Math.max(0, Math.ceil(entries.length / LIVE_TAIL_ROWS) - 1);
   const page = Math.min(historyPage ?? 0, lastPage);
@@ -495,7 +519,7 @@ function WorkGroup({
   };
   return (
     <div className="min-w-0" data-testid="cx-tool-group" data-live={live || undefined}>
-      <button
+      {bare ? null : <button
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
@@ -508,21 +532,19 @@ function WorkGroup({
         <SwapText value={`${live ? "live" : "done"}:${label}`} className="min-w-0">
           {live ? <LiveLabel text={label} /> : label}
         </SwapText>
-        {!live && failed ? <span className="cx-pop inline-flex shrink-0"><Icon name="x" size={12} className="text-cx-danger" title="包含失败的调用" /></span> : null}
-        <Chevron open={expanded} />
-      </button>
+        {failedCount ? <FailureTag pop={!live} testId="cx-tool-group-failed">{failedCount} 条失败</FailureTag> : null}
+        <DisclosureChevron open={expanded} />
+      </button>}
       <Collapse open={expanded} initial={grewLive} enterDuration={0.28} exitDuration={0.22}>
         {showLiveTail ? (
-          <LiveTail entries={entries} render={(entry) => renderRow(entry, { peek: entry === activeEntry, tree: true })} />
+          <LiveTail entries={entries} render={(entry) => renderRow(entry, { peek: entry === activeEntry, tree: !bare })} />
         ) : (
-          <ScrollArea key={page} className={GROUP_MAX_HEIGHT}>
-            <div className="cx-tree">
-              {entries.slice(page * LIVE_TAIL_ROWS, (page + 1) * LIVE_TAIL_ROWS).map((entry, index) => renderRow(entry, {
-                enterDelay: index < STAGGER_ROWS ? 40 + index * 22 : undefined,
-                tree: true,
-              }))}
-            </div>
-          </ScrollArea>
+          <div key={page} className={bare ? undefined : "cx-tree"}>
+            {entries.slice(page * LIVE_TAIL_ROWS, (page + 1) * LIVE_TAIL_ROWS).map((entry, index) => renderRow(entry, {
+              enterDelay: index < STAGGER_ROWS ? 40 + index * 22 : undefined,
+              tree: !bare,
+            }))}
+          </div>
         )}
         {lastPage > 0 ? (
           <div className="flex flex-wrap items-center gap-1 text-cx-xs text-cx-fg-3">

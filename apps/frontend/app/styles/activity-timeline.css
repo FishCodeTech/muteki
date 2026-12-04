@@ -540,7 +540,6 @@
   background: var(--rt-c-info);
   clip-path: polygon(0 0, 100% 0, 50% 100%);
   pointer-events: none;
-  will-change: transform;
 }
 @keyframes rt-fade-in {
   from { opacity: 0; }
@@ -612,7 +611,6 @@
   transform: translate3d(calc((var(--rt-now) - var(--vs)) / var(--range) * 100cqi), 0, 0);
   width: 0;
   border-left: 1px solid color-mix(in srgb, var(--rt-c-info) 75%, transparent);
-  will-change: transform;
 }
 .rt-wf-scroll {
   position: relative;
@@ -998,7 +996,6 @@ button.rt-chev:hover {
   border-radius: 4px;
   color: var(--text);
   background: color-mix(in srgb, var(--panel) 78%, transparent);
-  will-change: transform;
 }
 .rt-tag[data-side="inside"] {
   translate: min(var(--end), 100cqi) 0;
@@ -1129,7 +1126,6 @@ button.rt-chev:hover {
   left: 0;
   transform: translate3d(calc(var(--rt-now) / var(--range) * 100cqi), 0, 0);
   border-left: 1px solid var(--rt-c-info);
-  will-change: transform;
 }
 .rt-lane {
   display: grid;
@@ -1689,7 +1685,6 @@ button.rt-chev:hover {
   background: var(--accent);
   transform-origin: left center;
   transform: scaleX(calc(var(--rt-now) / var(--sc))) translateZ(0);
-  will-change: transform;
 }
 .rp-handle {
   position: absolute;
@@ -1705,7 +1700,6 @@ button.rt-chev:hover {
   border: 2px solid var(--accent);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
   transition: transform 160ms var(--rt-ease);
-  will-change: transform;
 }
 .rp-track:focus-visible .rp-handle {
   transform: scale(1.25);

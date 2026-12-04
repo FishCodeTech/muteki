@@ -47,7 +47,18 @@ pub(crate) async fn install(s:&Arc<AppState>,tid:&str,request:&mut StartRequest)
             _ => extra,
         });
     }
-    request.env.retain(|(key,_)|!matches!(key.as_str(),"MUTEKI_SRC_HOOK_URL"|"MUTEKI_SRC_HOOK_TOKEN"|"MUTEKI_SRC_HOOK_SETTINGS"));
+    request.env.retain(|(key,_)|!matches!(key.as_str(),"MUTEKI_SRC_HOOK_URL"|"MUTEKI_SRC_HOOK_TOKEN"|"MUTEKI_SRC_HOOK_SETTINGS"|"MUTEKI_SRC_TASK_ID"|"MUTEKI_SRC_PROXY_URL"|"MUTEKI_SRC_PROXY_CA"));
+    if let Some(task_id) = super::scoped_execution_task_id(s, tid)
+        && let Ok(proxy) = super::ensure_task_execution_proxy(Arc::clone(s), &task_id, false).await
+    {
+        request.env.push(("MUTEKI_SRC_TASK_ID".into(), task_id));
+        if let Some(url) = proxy["proxy_url"].as_str().filter(|v| !v.is_empty()) {
+            request.env.push(("MUTEKI_SRC_PROXY_URL".into(), url.to_owned()));
+        }
+        if let Some(ca) = proxy["ca_path"].as_str().filter(|v| !v.is_empty()) {
+            request.env.push(("MUTEKI_SRC_PROXY_CA".into(), ca.to_owned()));
+        }
+    }
     Ok(())
 }
 pub(super) fn recover(s:&AppState,id:&str)->Api<()>{

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "@/lib/navigation";
 import { cn } from "@/lib/cn";
 import { sha256Hex } from "@/lib/browserCrypto";
 import { useT } from "@/lib/i18n";
@@ -180,7 +180,7 @@ function TagInput({ tags, onChange, placeholder, addLabel, removeLabel }: {
           onClick={() => setOpen(true)}
           className="-ml-1.5 inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-cx-xs text-cx-fg-4 transition-colors hover:bg-cx-hover hover:text-cx-fg-2"
         >
-          <Icon name="hash" size={11} />
+          <Icon name="hash" size={12} />
           {addLabel}
         </button>
       </div>
@@ -197,7 +197,7 @@ function TagInput({ tags, onChange, placeholder, addLabel, removeLabel }: {
             onClick={() => onChange(tags.filter((item) => item !== tag))}
             className="grid size-4 place-items-center rounded text-cx-fg-4 hover:bg-cx-active hover:text-cx-fg"
           >
-            <Icon name="x" size={11} />
+            <Icon name="x" size={12} />
           </button>
         </span>
       ))}
@@ -1895,7 +1895,7 @@ export function ReportsPage({ workspaceMode, runs, onOpenRun, active = true }: {
                     <nav className="flex min-w-0 flex-1 items-center gap-0.5 text-cx-xs text-cx-fg-3" aria-label={t("reports.tree.breadcrumb")}>
                       {folderPath(selected.folder_id ?? null, foldersByIdMap).map((f, index) => (
                         <span key={f.id} className="flex min-w-0 items-center gap-0.5">
-                          {index > 0 && <Icon name="chevronRight" size={10} className="shrink-0 text-cx-fg-4" />}
+                          {index > 0 && <Icon name="chevronRight" size={12} className="shrink-0 text-cx-fg-4" />}
                           <button type="button" className="truncate rounded px-1 hover:bg-cx-hover hover:text-cx-fg" onClick={() => revealFolder(f.id)}>
                             {f.name}
                           </button>
@@ -2411,7 +2411,7 @@ export function ReportsPage({ workspaceMode, runs, onOpenRun, active = true }: {
               }}
               className="flex h-8 items-center gap-2 rounded-lg px-2 text-left text-cx-sm text-cx-fg-2 hover:bg-cx-hover"
             >
-              <Icon name="folder" size={13} className="text-cx-fg-4" />
+              <Icon name="folder" size={14} className="text-cx-fg-4" />
               <span className="truncate">{o.label}</span>
             </button>
           ))}
@@ -2448,3 +2448,4 @@ export function ReportsPage({ workspaceMode, runs, onOpenRun, active = true }: {
     </div>
   );
 }
+

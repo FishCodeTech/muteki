@@ -147,7 +147,7 @@ impl PtyHandle {
             activity: 0,
         }));
         let refresh_running = Arc::new(AtomicBool::new(false));
-        let (notifications, events) = async_channel::unbounded();
+        let (notifications, events) = async_channel::bounded(256);
         #[cfg(unix)]
         let command_sender = {
             let (sender, receiver) = channel::channel();

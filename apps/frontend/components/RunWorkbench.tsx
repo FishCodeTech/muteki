@@ -4,7 +4,7 @@ import { randomUuid } from "@/lib/browserCrypto";
 import { createFolderArrangeQueue } from "@/lib/folderArrangeQueue";
 import { countTimelineEvents } from "@/components/activity-timeline/fromDeck";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
 import type { ActivityProps, ExoticComponent, ReactNode, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useRun, useRunList, useFolders, newRun, patchRun, deleteRun, uploadFiles, spawnWorker, killWorker, openWorkspace, createFolder, renameFolder, updateFolder, deleteFolder, decideRunGuardApproval, RunStartError, SavedFile, apiFetch, type FolderSection, type OperatorTriageLabel } from "@/lib/useRun";
 import { useT, useLang } from "@/lib/i18n";
@@ -275,7 +275,7 @@ function RuntimeList({ children }: { children: ReactNode }) { return <div classN
 function RuntimeEmpty({ kind = "generic" }: { kind?: "generic" | "credentials" | "pocs" | "routes" | "directives" | "findings" }) {
   const t = useRuntimeT();
   return <div className="artifact-list-empty"><div className="panel-empty">
-    <span className="panel-empty-ico" aria-hidden="true"><Icon name="info" size={22} /></span>
+    <span className="panel-empty-ico" aria-hidden="true"><Icon name="info" size={20} /></span>
     <strong className="panel-empty-title">{t(`runtime.empty.${kind}.title`)}</strong>
     <span className="panel-empty-hint">{t(`runtime.empty.${kind}.hint`)}</span>
   </div></div>;
@@ -604,7 +604,7 @@ function RuntimeArtifactPanel({ runId, open, width, view, deck, running, loading
   return <div ref={artifactRef} className={`artifact ${workspaceActive ? "workspace-mode" : ""} ${resizing ? "resizing" : ""}`} style={workspaceActive ? undefined : { width: open ? width : 0, flexBasis: open ? width : 0 }} role="region" aria-label={t("a11y.artifact")}>
     {open && <>
       {!workspaceActive && <div className="artifact-resizer" role="separator" tabIndex={0} aria-label={t("art.resizeCanvas")} aria-valuemin={minWidth} aria-valuemax={maxWidth} aria-valuenow={width} onPointerDown={startResize} onKeyDown={resizeKey} onDoubleClick={() => onResize(defaultWidth)} />}
-      {!workspaceActive && <div className="artifact-head runtime-head"><div className="runtime-titlemark"><Icon name={currentTab.icon} size={16} /></div><div className="runtime-heading"><span className="runtime-eyebrow">{t("runtime.title")}</span><div className="runtime-titleline"><strong>{t(currentTab.key)}</strong><span className={`runtime-state ${running ? "live" : deck.finished ? "complete" : "standby"}`}><span className="runtime-state-dot" />{t(running ? "runtime.status.live" : deck.finished ? "runtime.status.complete" : "runtime.status.standby")}</span></div><span className="runtime-context">{deck.challengeName || t("runtime.untitled")} · {deck.runId}</span></div><span className="spacer" /><Button variant="unstyled" className="x" onClick={onClose} aria-label={t("art.closeCanvas")}><Icon name="x" size={15} /></Button></div>}
+      {!workspaceActive && <div className="artifact-head runtime-head"><div className="runtime-titlemark"><Icon name={currentTab.icon} size={16} /></div><div className="runtime-heading"><span className="runtime-eyebrow">{t("runtime.title")}</span><div className="runtime-titleline"><strong>{t(currentTab.key)}</strong><span className={`runtime-state ${running ? "live" : deck.finished ? "complete" : "standby"}`}><span className="runtime-state-dot" />{t(running ? "runtime.status.live" : deck.finished ? "runtime.status.complete" : "runtime.status.standby")}</span></div><span className="runtime-context">{deck.challengeName || t("runtime.untitled")} · {deck.runId}</span></div><span className="spacer" /><Button variant="unstyled" className="x" onClick={onClose} aria-label={t("art.closeCanvas")}><Icon name="x" size={16} /></Button></div>}
       {runtimeNavigation}
       <div className="artifact-body"><div className="artifact-view" data-instant={hotkeySwitch ? "true" : undefined} key={loading ? "loading" : view}>
         <Suspense fallback={<div className="panel-scroll"><PanelLoading /></div>}>

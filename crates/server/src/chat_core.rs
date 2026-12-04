@@ -468,6 +468,28 @@ fn looks_like_shell_tool(raw: &Value) -> bool {
         .any(|m| name.contains(m))
 }
 
+pub(crate) const AGENT_ACTIVITY_MAX_CHARS: usize = 1024;
+pub(crate) const AGENT_ACTIVITY_MAX_BYTES: usize = 2048;
+
+pub(crate) fn truncate_tail_utf8(text: &str, max_chars: usize, max_bytes: usize) -> String {
+    if text.len() <= max_bytes && text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut byte_count = 0usize;
+    let mut char_count = 0usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let ch_len = ch.len_utf8();
+        if char_count + 1 > max_chars || byte_count + ch_len > max_bytes {
+            break;
+        }
+        char_count += 1;
+        byte_count += ch_len;
+        start = idx;
+    }
+    text[start..].to_owned()
+}
+
 fn norm_agent_status(v: Option<&Value>) -> &'static str {
     let raw = v.and_then(Value::as_str).unwrap_or("pending").trim().to_ascii_lowercase().replace('-', "_");
     match raw.as_str() {
@@ -506,6 +528,18 @@ fn normalize_agent_node(raw: &Value, index: usize, now: &str) -> Option<Value> {
         if s.is_empty() { Value::Null } else { json!(s) }
     };
     let opt_u64 = |key: &str| raw.get(key).and_then(Value::as_u64).map_or(Value::Null, |n| json!(n));
+    let activity = {
+        let s = str_field(raw, &["activity"]);
+        if s.is_empty() {
+            Value::Null
+        } else {
+            json!(truncate_tail_utf8(
+                s,
+                AGENT_ACTIVITY_MAX_CHARS,
+                AGENT_ACTIVITY_MAX_BYTES
+            ))
+        }
+    };
     Some(json!({
         "agent_id": agent_id,
         "parent_id": if parent_id.is_empty() { Value::Null } else { json!(parent_id) },
@@ -528,7 +562,7 @@ fn normalize_agent_node(raw: &Value, index: usize, now: &str) -> Option<Value> {
         "request": opt_str(&["request"]),
         "result": opt_str(&["result", "output", "summary"]),
         "error": opt_str(&["error"]),
-        "activity": opt_str(&["activity"]),
+        "activity": activity,
         "tool_uses": opt_u64("tool_uses"),
         "total_tokens": opt_u64("total_tokens"),
         "duration_ms": opt_u64("duration_ms"),

@@ -293,6 +293,28 @@ pub(super) async fn query(state: &Arc<AppState>, envelope: &Value, principal: &s
         return super::workbench_dispatch::query(state, envelope).await;
     }
     let (_, target) = query_scope(kind, envelope)?;
+    let caller = principal
+        .strip_prefix("binding:")
+        .and_then(|s| s.strip_suffix(":live"))
+        .filter(|s| !s.is_empty());
+    if let Some(c) = caller
+        && matches!(
+            kind,
+            "conversation.thread.view"
+                | "conversation.thread.metadata"
+                | "conversation.thread.messages"
+                | "conversation.turn.process"
+                | "conversation.memory.list"
+        )
+        && !target.is_empty()
+        && !crate::control::src_isolation_allows(state, c, &target)
+    {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "control.scope.outside",
+            format!("thread {target} is outside your SRC Project isolation scope."),
+        ));
+    }
     let mut params = envelope["params"].clone();
     if !params.is_object() {
         return Err(fail(
@@ -319,7 +341,7 @@ pub(super) async fn query(state: &Arc<AppState>, envelope: &Value, principal: &s
         value["count"] = json!(value["accounts"].as_array().map_or(0,Vec::len));
         return Ok(value);
     }
-    let values: HashMap<String, String> = params
+    let mut values: HashMap<String, String> = params
         .as_object()
         .into_iter()
         .flatten()
@@ -335,9 +357,42 @@ pub(super) async fn query(state: &Arc<AppState>, envelope: &Value, principal: &s
         .collect();
     let direct = match kind {
         "project.list" | "conversation.project.directory_list" => {
+            if let Some(c) = caller
+                && crate::control::is_src_scoped_caller(state, c)
+            {
+                let Json(mut body) = crate::workspaces::list_projects(
+                    State(state.clone()),
+                    Query(crate::workspaces::ProjectListQuery {
+                        include_unbound: false,
+                        scope: Some("src".to_owned()),
+                    }),
+                )
+                .await?;
+                if let Some(rows) = body["projects"].as_array_mut() {
+                    rows.retain(|project| {
+                        let pid = project["project_id"].as_str().unwrap_or("");
+                        crate::control::src_isolation_allows_project(state, c, pid)
+                    });
+                    body["count"] = json!(rows.len());
+                }
+                return Ok(body);
+            }
             Some(crate::workspaces::list_projects(State(state.clone()), Query(Default::default())).await)
         }
         "conversation.thread.list" => {
+            if let Some(c) = caller
+                && crate::control::is_src_scoped_caller(state, c)
+            {
+                let Json(mut body) = crate::chat::list(State(state.clone()), Query(values.clone())).await?;
+                if let Some(rows) = body["threads"].as_array_mut() {
+                    rows.retain(|thread| {
+                        let tid = thread["thread_id"].as_str().unwrap_or("");
+                        crate::control::src_isolation_allows(state, c, tid)
+                    });
+                    body["count"] = json!(rows.len());
+                }
+                return Ok(body);
+            }
             Some(crate::chat::list(State(state.clone()), Query(values.clone())).await)
         }
         "conversation.turn.process" => {
@@ -456,13 +511,32 @@ pub(super) async fn query(state: &Arc<AppState>, envelope: &Value, principal: &s
         return result.map(|Json(v)| v);
     }
     match kind {
-        "thread.list" => list_threads(state,&params),
-        "conversation.thread.search" => crate::chat_history_api::search(State(state.clone()),Query(values)).await.map(|Json(value)|value),
+        "thread.list" => list_threads(state, &params, caller),
+        "conversation.thread.search" => {
+            if caller.is_some() {
+                values
+                    .entry("include_src".to_owned())
+                    .or_insert_with(|| "true".to_owned());
+            }
+            let Json(mut body) =
+                crate::chat_history_api::search(State(state.clone()), Query(values)).await?;
+            if let Some(c) = caller
+                && crate::control::is_src_scoped_caller(state, c)
+                && let Some(hits) = body["hits"].as_array_mut()
+            {
+                hits.retain(|hit| {
+                    let tid = hit["thread_id"].as_str().unwrap_or("");
+                    crate::control::src_isolation_allows(state, c, tid)
+                });
+                body["count"] = json!(hits.len());
+            }
+            Ok(body)
+        }
         _ => Err(fail(StatusCode::NOT_IMPLEMENTED,"capability.unavailable","Unknown Agent query")),
     }
 }
 
-fn list_threads(s: &AppState, arguments: &Value) -> Result<Value, Failure> {
+fn list_threads(s: &AppState, arguments: &Value, caller: Option<&str>) -> Result<Value, Failure> {
     let limit = arguments["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
     let project = arguments["project_id"].as_str().unwrap_or("").trim().to_owned();
     let mode_filter = arguments["mode"].as_str().unwrap_or("").trim().to_owned();
@@ -485,6 +559,13 @@ fn list_threads(s: &AppState, arguments: &Value) -> Result<Value, Failure> {
             let lifecycle = &thread["state"]["control_lifecycle"];
             !crate::chat::is_side_chat(thread)
                 && !crate::chat::is_ctf_thread(thread)
+                && caller.is_none_or(|c| {
+                    crate::control::src_isolation_allows(
+                        s,
+                        c,
+                        thread["thread_id"].as_str().unwrap_or(""),
+                    )
+                })
                 && (project.is_empty() || thread["project_id"] == project.as_str())
                 && (mode_filter.is_empty() || thread["mode"] == mode_filter.as_str())
                 && (status_filter.is_empty() || thread["state"]["status"] == status_filter.as_str())
@@ -517,3 +598,4 @@ fn list_threads(s: &AppState, arguments: &Value) -> Result<Value, Failure> {
     let next = (start + page.len() < rows.len()).then(|| page.last().map(|thread| thread["thread_id"].clone())).flatten();
     Ok(json!({"count": page.len(), "threads": page, "total": rows.len(), "next_cursor": next}))
 }
+

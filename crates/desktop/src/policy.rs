@@ -459,6 +459,59 @@ fn safe_route_segment(segment: &str) -> bool {
         && !segment.chars().any(char::is_control)
 }
 
+fn is_valid_src_task_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/src/tasks/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode(rest);
+    if !safe_route_segment(&decoded) {
+        return None;
+    }
+    Some(format!("/src/tasks/{}", percent_encode(&decoded)))
+}
+
+pub fn notification_route(
+    thread_id: &str,
+    requested_route: Option<&str>,
+    test: bool,
+) -> Result<String, BridgeError> {
+    if test {
+        return Ok("/settings/notifications".to_owned());
+    }
+    let default = format!("/chat/{}", percent_encode(thread_id));
+    let Some(raw) = requested_route.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let invalid = || BridgeError::new("desktop.notification_route_invalid", "通知目标路由无效。");
+    if !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains("..")
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    if raw == "/src" {
+        return Ok("/src".to_owned());
+    }
+    if let Some(normalized) = is_valid_src_task_path(raw) {
+        return Ok(normalized);
+    }
+    if let Some(rest) = raw.strip_prefix("/chat/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+        && safe_route_segment(thread_id)
+        && percent_decode(rest) == thread_id
+    {
+        return Ok(default);
+    }
+    Err(invalid())
+}
+
 /// Parses and validates a `muteki://` deep-link URL into an internal UI route.
 pub fn parse_deep_link(value: &str) -> Result<DeepLink, BridgeError> {
     let invalid = || BridgeError::new("desktop.deep_link_invalid", "无效的 Muteki 链接。");
@@ -555,9 +608,17 @@ pub fn parse_deep_link(value: &str) -> Result<DeepLink, BridgeError> {
             let encoded = percent_encode(thread);
             (format!("/src?thread={encoded}"), Some(thread.clone()))
         }
+        ("src", [kind, task_id]) if kind == "tasks" => {
+            let encoded = percent_encode(task_id);
+            (format!("/src/tasks/{encoded}"), None)
+        }
         ("", [first, thread]) if first == "src" => {
             let encoded = percent_encode(thread);
             (format!("/src?thread={encoded}"), Some(thread.clone()))
+        }
+        ("", [first, kind, task_id]) if first == "src" && kind == "tasks" => {
+            let encoded = percent_encode(task_id);
+            (format!("/src/tasks/{encoded}"), None)
         }
         ("settings", rest) if rest.len() <= 1 => {
             let route = match rest.first() {
@@ -581,6 +642,7 @@ pub fn parse_deep_link(value: &str) -> Result<DeepLink, BridgeError> {
                 let thread = route_thread(&target_route);
                 let base = target_route.split(['?', '#']).next().unwrap_or("");
                 let allowed = base == "/src"
+                    || is_valid_src_task_path(base).is_some()
                     || base == "/settings"
                     || base.starts_with("/settings/")
                     || (base.starts_with("/chat/") && thread.is_some());
@@ -679,6 +741,10 @@ pub fn is_scope_bound_method(method: &str) -> bool {
             | "attachment.restore"
             | "attachment.remove"
             | "terminal.authorize"
+            | "channel.rpc"
+            | "channel.sse.open"
+            | "channel.ws.open"
+            | "channel.ws.send"
             | "preview.open"
             | "preview.exec"
             | "preview.input"
@@ -781,6 +847,21 @@ pub fn normalize_network_log(raw: &Value) -> Value {
     if let Some(error) = raw["error"].as_str().filter(|e| !e.is_empty()) {
         out["error"] = json!(error);
     }
+    for key in [
+        "requestHeaders",
+        "requestBody",
+        "requestBodyBytes",
+        "requestBodyTruncated",
+        "responseHeaders",
+        "responseBody",
+        "responseBodyBytes",
+        "responseBodyTruncated",
+        "responseBodySkipped",
+    ] {
+        if let Some(value) = raw.get(key).filter(|value| !value.is_null()) {
+            out[key] = value.clone();
+        }
+    }
     out
 }
 
@@ -826,8 +907,21 @@ pub enum NewWindow {
     Deny,
 }
 
+fn app_origin_matches(url: &reqwest::Url, origin: &str) -> bool {
+    origin == "muteki-app://workbench"
+        && url.scheme() == "muteki-app"
+        && url.host_str() == Some("workbench")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 pub fn new_window(url: &str) -> NewWindow {
-    if url.is_empty() || url == "about:blank" || url.starts_with("blob:http://127.0.0.1:") {
+    if url.is_empty()
+        || url == "about:blank"
+        || url.starts_with("blob:http://127.0.0.1:")
+        || url.starts_with("blob:muteki-app://workbench")
+    {
         return NewWindow::Child;
     }
     match web_url(url) {
@@ -850,6 +944,11 @@ pub enum MainNavigation {
 pub fn main_navigation(url: &str, origin: &str) -> MainNavigation {
     if url.is_empty() || url == "about:blank" || url.starts_with("about:srcdoc") || url.starts_with("blob:") {
         return MainNavigation::Allow;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if app_origin_matches(&parsed, origin) {
+            return MainNavigation::Allow;
+        }
     }
     match web_url(url) {
         Some(parsed) if !origin.is_empty() && parsed.origin().ascii_serialization() == origin => MainNavigation::Allow,
@@ -914,7 +1013,8 @@ mod tests {
         assert_eq!(new_window("about:blank"), NewWindow::Child);
         assert_eq!(new_window(""), NewWindow::Child);
         assert_eq!(new_window("blob:http://127.0.0.1:3101/1f2e"), NewWindow::Child);
-        for bad in ["blob:https://evil.example/1", "file:///etc/hosts", "javascript:alert(1)", "data:text/html,x"] {
+        assert_eq!(new_window("blob:muteki-app://workbench/1f2e"), NewWindow::Child);
+        for bad in ["blob:https://evil.example/1", "file:///etc/hosts", "javascript:alert(1)", "data:text/html,x", "muteki-app://workbench/chat"] {
             assert_eq!(new_window(bad), NewWindow::Deny, "{bad}");
         }
     }
@@ -927,10 +1027,17 @@ mod tests {
         assert_eq!(main_navigation("about:blank", origin), MainNavigation::Allow);
         assert_eq!(main_navigation("http://127.0.0.1:8100/api/health", origin), MainNavigation::External("http://127.0.0.1:8100/api/health".into()));
         assert_eq!(main_navigation("https://github.com/a", origin), MainNavigation::External("https://github.com/a".into()));
-        for bad in ["file:///etc/hosts", "javascript:alert(1)", "muteki://x", "https://u:p@github.com/"] {
+        for bad in ["file:///etc/hosts", "javascript:alert(1)", "muteki://x", "https://u:p@github.com/", "muteki-app://workbench/chat"] {
             assert_eq!(main_navigation(bad, origin), MainNavigation::Deny, "{bad}");
         }
         assert_eq!(main_navigation("http://127.0.0.1:3101/", ""), MainNavigation::External("http://127.0.0.1:3101/".into()));
+
+        let app_origin = "muteki-app://workbench";
+        assert_eq!(main_navigation("muteki-app://workbench/chat", app_origin), MainNavigation::Allow);
+        assert_eq!(main_navigation("muteki-app://workbench/src?thread=t1", app_origin), MainNavigation::Allow);
+        assert_eq!(main_navigation("muteki-app://workbench", app_origin), MainNavigation::Allow);
+        assert_eq!(main_navigation("muteki-app://other/chat", app_origin), MainNavigation::Deny);
+        assert_eq!(main_navigation("https://github.com/a", app_origin), MainNavigation::External("https://github.com/a".into()));
     }
 
     #[test]
@@ -1122,6 +1229,18 @@ mod tests {
         assert_eq!(open_route.thread_id.as_deref(), Some("t99"));
         assert_eq!(open_route.service_id.as_deref(), Some("svc-1"));
 
+        let src_task = parse_deep_link("muteki://src/tasks/task-1").unwrap();
+        assert_eq!(src_task.route, "/src/tasks/task-1");
+        assert_eq!(src_task.thread_id, None);
+
+        let slash_src_task = parse_deep_link("muteki:///src/tasks/task-2").unwrap();
+        assert_eq!(slash_src_task.route, "/src/tasks/task-2");
+        assert_eq!(slash_src_task.thread_id, None);
+
+        let open_src_task = parse_deep_link("muteki://open?path=/src/tasks/task-3").unwrap();
+        assert_eq!(open_src_task.route, "/src/tasks/task-3");
+        assert_eq!(open_src_task.thread_id, None);
+
         for bad in [
             "",
             "https://example.com/chat/1",
@@ -1135,6 +1254,32 @@ mod tests {
             "muteki://open?path=/chat/../secret",
         ] {
             assert_eq!(parse_deep_link(bad).unwrap_err().code, "desktop.deep_link_invalid", "{bad}");
+        }
+    }
+
+    #[test]
+    fn notification_routes_allow_chat_and_src_and_reject_unsafe_targets() {
+        assert_eq!(notification_route("t 1", None, true).unwrap(), "/settings/notifications");
+        assert_eq!(notification_route("t 1", None, false).unwrap(), "/chat/t%201");
+        assert_eq!(notification_route("t 1", Some(""), false).unwrap(), "/chat/t%201");
+        assert_eq!(notification_route("t 1", Some("/chat/t%201"), false).unwrap(), "/chat/t%201");
+        assert_eq!(notification_route("t 1", Some("/src/tasks/task-9"), false).unwrap(), "/src/tasks/task-9");
+        assert_eq!(notification_route("t 1", Some("/src"), false).unwrap(), "/src");
+
+        for bad in [
+            "/chat/other",
+            "/settings/notifications",
+            "/src/tasks/a/b",
+            "/src/tasks/..",
+            "//evil.com",
+            "/src?x=1",
+            "/chat/t%201#hash",
+        ] {
+            assert_eq!(
+                notification_route("t 1", Some(bad), false).unwrap_err().code,
+                "desktop.notification_route_invalid",
+                "{bad}"
+            );
         }
     }
 
@@ -1198,13 +1343,24 @@ mod tests {
             "statusText": "Created",
             "duration": 42.6,
             "initiatorType": "fetch",
-            "timestamp": "2026-01-01T00:00:01Z"
+            "timestamp": "2026-01-01T00:00:01Z",
+            "requestHeaders": {"content-type": "application/json"},
+            "requestBody": "{\"ok\":true}",
+            "requestBodyBytes": 11,
+            "requestBodyTruncated": false,
+            "responseHeaders": {"content-type": "application/json"},
+            "responseBody": "{\"id\":1}",
+            "responseBodyBytes": 8,
+            "responseBodyTruncated": false
         }));
         assert_eq!(n1["method"], "POST");
         assert_eq!(n1["status"], 201);
         assert_eq!(n1["ok"], true);
         assert_eq!(n1["duration"], 43);
         assert_eq!(n1["initiatorType"], "fetch");
+        assert_eq!(n1["requestBody"], "{\"ok\":true}");
+        assert_eq!(n1["responseBody"], "{\"id\":1}");
+        assert_eq!(n1["responseBodyTruncated"], false);
 
         let rows = vec![c1.clone(), n1.clone(), c1];
         let page1 = paginate_logs(&rows, 0, 2);

@@ -510,7 +510,7 @@ export function PullRequestDetailView({
                 return (
                   <div key={path} className="flex flex-col gap-1.5 rounded-xl border border-cx-border-subtle bg-cx-elevated p-2.5">
                     <div className="flex items-center gap-2">
-                      <Icon name="file" size={13} className="shrink-0 text-cx-fg-3" />
+                      <Icon name="file" size={14} className="shrink-0 text-cx-fg-3" />
                       <span className="min-w-0 flex-1 truncate font-mono text-cx-xs text-cx-fg">{path}</span>
                       {(file.additions != null || file.deletions != null) ? (
                         <DiffStat additions={file.additions ?? 0} deletions={file.deletions ?? 0} />

@@ -6,6 +6,8 @@ use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,HashMap},sync::{Arc,Mutex,OnceLock},time::{Duration,Instant}};
 use tokio::io::{AsyncReadExt,AsyncWriteExt};
 
+const MAX_READINESS_CACHE_ENTRIES: usize = 128;
+
 struct Entry { at: Instant, result: Value }
 static SUCCESSES: OnceLock<Mutex<HashMap<String,Entry>>> = OnceLock::new();
 static LOCKS: OnceLock<Mutex<HashMap<String,Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -193,6 +195,20 @@ pub async fn check(state: &AppState,profile: &Value,backend: &str,network: &str,
     if current_instance != instance || identity(state,profile,backend,network,credential,runtime,&current_instance).await? != key {
         return Err(failure("worker.readiness.identity_changed","Worker configuration changed during readiness probe"));
     }
-    if ttl>0.0 && let Some(key) = key { SUCCESSES.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap().insert(key,Entry{at:Instant::now(),result:result.clone()}); }
+    if ttl>0.0 && let Some(key) = key {
+        let mut cache = SUCCESSES.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap();
+        cache.retain(|_,entry|entry.at.elapsed().as_secs_f64()<ttl);
+        while !cache.contains_key(&key) && cache.len() >= MAX_READINESS_CACHE_ENTRIES {
+            let Some(oldest) = cache.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        cache.insert(key,Entry{at:Instant::now(),result:result.clone()});
+    }
+    drop(_guard);
+    if let Some(locks) = LOCKS.get() {
+        locks.lock().unwrap().retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     Ok(result)
 }

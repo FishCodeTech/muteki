@@ -53,7 +53,18 @@ interface DraftMemoryState {
   cleanup: Map<string, { id: string; draftId: string }>;
   cleaned: Set<string>; cleanupPromise: Promise<ComposerPersistenceResult> | null;
 }
+const MAX_OBSERVED_DRAFT_VERSIONS = 120;
 const emptyMemory = (): DraftMemoryState => ({ bucket: {}, dirty: false, timer: null, pendingKeys: new Set(), baseVersions: new Map(), observedVersions: new Map(), journalSequence: 0, files: new Map(), jobs: new Map(), cleanup: new Map(), cleaned: new Set(), cleanupPromise: null });
+function rememberObservedVersion(state: DraftMemoryState, key: string, version: string | undefined): void {
+  state.observedVersions.delete(key);
+  state.observedVersions.set(key, version);
+  if (state.observedVersions.size <= MAX_OBSERVED_DRAFT_VERSIONS) return;
+  for (const candidate of state.observedVersions.keys()) {
+    if (state.observedVersions.size <= MAX_OBSERVED_DRAFT_VERSIONS) break;
+    if (state.pendingKeys.has(candidate)) continue;
+    state.observedVersions.delete(candidate);
+  }
+}
 let draftMemory = emptyMemory();
 const scopeMemories = new Map<string, DraftMemoryState>();
 const journalOwner = newAttachmentId();
@@ -116,7 +127,7 @@ function notifyCache(draftKey: string, attachmentId: string, error?: string) {
 function cacheDraftFile(draftKey: string, attachmentId: string, file: File): void {
   const state = draftMemory;
   const bridge = desktopChatBridge();
-  if (!bridge) return;
+  if (!bridge?.cacheAttachment) return;
   const key = fileBagKey(draftKey, attachmentId);
   const ownerScope = conversationStorageScope();
   const previous = state.jobs.get(key);
@@ -235,7 +246,11 @@ async function drainAttachmentCleanup(state: DraftMemoryState, ownerScope: strin
   if (state.cleanupPromise) return state.cleanupPromise;
   if (state.dirty || !state.cleanup.size || ownerScope !== conversationStorageScope()) return { persisted: true };
   const bridge = desktopChatBridge();
-  if (!bridge?.removeAttachment) return { persisted: false, error: "desktop.attachment.cleanup_unavailable: 本地附件缓存清理未配置" };
+  if (!bridge?.removeAttachment) {
+    return bridge?.cacheAttachment
+      ? { persisted: false, error: "desktop.attachment.cleanup_unavailable: 本地附件缓存清理未配置" }
+      : { persisted: true };
+  }
   state.cleanupPromise = conversationStorageTransaction(ownerScope, async (assertActive) => {
     const errors: string[] = [];
     for (const [id, entry] of Array.from(state.cleanup)) {
@@ -384,7 +399,7 @@ function writeBucketUnlocked(bucket: ComposerDraftBucket, state: DraftMemoryStat
       else delete state.bucket[key];
     }
     state.dirty = conflicts.length > 0;
-    for (const key of state.pendingKeys) if (!conflicts.includes(key)) state.observedVersions.set(key, conversationStorageVersion(merged[key]));
+    for (const key of state.pendingKeys) if (!conflicts.includes(key)) rememberObservedVersion(state, key, conversationStorageVersion(merged[key]));
     state.pendingKeys = new Set(conflicts);
     for (const key of [...state.baseVersions.keys()]) if (!conflicts.includes(key)) state.baseVersions.delete(key);
     state.cleaned.clear();
@@ -585,7 +600,7 @@ export function normalizeComposerDraft(value: unknown): ComposerDraft | null {
 }
 
 function observeDraft(key: string, draft: ComposerDraft | undefined): ComposerDraft | null {
-  if (!draftMemory.observedVersions.has(key)) draftMemory.observedVersions.set(key, conversationStorageVersion(draft));
+  if (!draftMemory.observedVersions.has(key)) rememberObservedVersion(draftMemory, key, conversationStorageVersion(draft));
   return normalizeComposerDraft(draft);
 }
 
@@ -762,7 +777,7 @@ export function hydrateComposerDraft(draftKey: string): {
   restoredNeedsReselect: boolean;
 } {
   const draft = readComposerDraft(draftKey);
-  if (!draftMemory.pendingKeys.has(draftKey)) draftMemory.observedVersions.set(draftKey, conversationStorageVersion(draft ?? undefined));
+  if (!draftMemory.pendingKeys.has(draftKey)) rememberObservedVersion(draftMemory, draftKey, conversationStorageVersion(draft ?? undefined));
   if (!draft) {
     return { draft: null, attachments: [], restoredNeedsReselect: false };
   }

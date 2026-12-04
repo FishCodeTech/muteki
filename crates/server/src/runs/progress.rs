@@ -3,13 +3,17 @@ use super::*;
 use serde::{Serialize,Deserialize};
 use std::collections::BTreeMap;
 
-pub struct Service{sender:tokio::sync::mpsc::UnboundedSender<(String,bool)>,receiver:Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String,bool)>>>}
-impl Default for Service{fn default()->Self{let(sender,receiver)=tokio::sync::mpsc::unbounded_channel();Self{sender,receiver:Mutex::new(Some(receiver))}}}
+const PROGRESS_QUEUE_CAPACITY: usize = 512;
+
+pub struct Service{sender:tokio::sync::mpsc::Sender<(String,bool)>,receiver:Mutex<Option<tokio::sync::mpsc::Receiver<(String,bool)>>>}
+impl Default for Service{fn default()->Self{let(sender,receiver)=tokio::sync::mpsc::channel(PROGRESS_QUEUE_CAPACITY);Self{sender,receiver:Mutex::new(Some(receiver))}}}
 impl Service{
     pub fn observe(&self,id:&str,event:&Value){
         let kind=event["event_type"].as_str().unwrap_or("");if !matches!(kind,"run.preparing"|"run.started"|"run.reopened"|"run.finished"|"reason.progress"|"reason.intent"|"blackboard.delta"|"hitl.request"|"hitl.resolved"|"stalled"|"worker.error"){return;}
         let urgent=matches!(kind,"run.finished"|"hitl.request"|"stalled")||matches!(event["payload"]["kind"].as_str(),Some("planner_unavailable"|"flag_found"|"finding_found"|"goal_complete"|"all_flags_found"));
-        let _=self.sender.send((id.into(),urgent));
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.sender.try_send((id.into(),urgent)) {
+            tracing::debug!(run_id = id, urgent, "Dropped run progress wake because queue reached capacity");
+        }
     }
 }
 #[derive(Default,Serialize,Deserialize)]#[serde(default)]

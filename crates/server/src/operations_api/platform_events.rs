@@ -269,7 +269,26 @@ fn stream(
         } else {
             return Ok((Vec::new(), 0));
         };
-        let file = std::fs::File::open(path).map_err(storage)?;
+        let file_meta = std::fs::metadata(&path).map_err(storage)?;
+        let stamp = file_meta
+            .modified()
+            .ok()
+            .map(|modified| (modified, file_meta.len()));
+        static RUN_EVENTS_HEAD: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, u64, u64)>>,
+        > = std::sync::OnceLock::new();
+        if let Some((modified, len)) = stamp {
+            let cache = RUN_EVENTS_HEAD.get_or_init(Default::default);
+            if let Ok(guard) = cache.lock()
+                && let Some(&(cached_mod, cached_len, cached_head)) = guard.get(&path)
+                && cached_mod == modified
+                && cached_len == len
+                && cached_head <= after_seq
+            {
+                return Ok((Vec::new(), cached_head));
+            }
+        }
+        let file = std::fs::File::open(&path).map_err(storage)?;
         let mut rows = Vec::new();
         let mut head = 0;
         for line in BufReader::new(file).lines().map_while(Result::ok) {
@@ -298,6 +317,15 @@ fn stream(
                 "correlation_id":raw["correlation_id"],"idempotency_key":raw["idempotency_key"],
                 "payload":raw["payload"]})));
         }
+        if let Some((modified, len)) = stamp {
+            let cache = RUN_EVENTS_HEAD.get_or_init(Default::default);
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 64 {
+                    guard.clear();
+                }
+                guard.insert(path, (modified, len, head));
+            }
+        }
         return Ok((rows, head));
     }
     if aggregate_type == "task" {
@@ -319,17 +347,10 @@ fn stream(
             .map_err(storage)?
             .and_then(|row| row["version"].as_u64())
             .unwrap_or(0);
-        let mut rows = state
+        let rows = state
             .store
-            .list("src_task_events")
-            .map_err(storage)?
-            .into_iter()
-            .filter(|row| row["aggregate_id"] == aggregate_id)
-            .filter_map(|row| row["stream_seq"].as_u64().map(|seq| (seq, row)))
-            .filter(|(seq, _)| *seq > after_seq)
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|(seq, _)| *seq);
-        rows.truncate(limit);
+            .list_src_task_events_after(aggregate_id, after_seq, limit)
+            .map_err(storage)?;
         return Ok((rows, head));
     }
     let mut events = state
@@ -384,9 +405,10 @@ pub(super) fn stream_version(
             .and_then(|row| row["version"].as_u64())
             .unwrap_or(0));
     }
-    let domain_head = state.store.list(super::domain_events::EVENTS).map_err(storage)?
-        .iter().filter(|event| event["aggregate_type"] == aggregate_type && event["aggregate_id"] == aggregate_id)
-        .filter_map(|event| event["stream_seq"].as_u64()).max().unwrap_or(0);
+    let (_, domain_head) = state
+        .store
+        .list_platform_domain_events(super::domain_events::EVENTS, aggregate_type, aggregate_id, 0, 0)
+        .map_err(storage)?;
     Ok(domain_head.max(state
         .store
         .list("competition_events_live")
@@ -407,12 +429,11 @@ fn page(state: &AppState, kind: &str, id: &str, after: (u64,u64), limit: usize) 
     use std::collections::VecDeque;
     let (native,native_head) = stream(state,kind,id,after.0,limit+1)?;
     let mut native: VecDeque<EventRow> = native.into();
-    let mut domain: Vec<EventRow> = state.store.list(super::domain_events::EVENTS).map_err(storage)?
-        .into_iter().filter(|event| event["aggregate_type"] == kind && event["aggregate_id"] == id)
-        .filter_map(|event| event["stream_seq"].as_u64().map(|seq| (seq,event))).collect();
-    domain.sort_by_key(|(seq,_)| *seq);
-    let domain_head = domain.last().map(|(seq,_)| *seq).unwrap_or(0);
-    let mut domain: VecDeque<EventRow> = domain.into_iter().filter(|(seq,_)| *seq > after.1).take(limit+1).collect();
+    let (domain_rows, domain_head) = state
+        .store
+        .list_platform_domain_events(super::domain_events::EVENTS, kind, id, after.1, limit + 1)
+        .map_err(storage)?;
+    let mut domain: VecDeque<EventRow> = domain_rows.into();
     let mut position = after;
     let mut events = Vec::new();
     while events.len() < limit && (!native.is_empty() || !domain.is_empty()) {
@@ -503,6 +524,6 @@ pub(super) async fn wait(
             };
             return Ok(Json(json!({"state":"timeout","events":[],"cursor":cursor})));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

@@ -1,10 +1,11 @@
 "use client";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { SettingsHost } from "./settings/SettingsHost";
 import { settingsPageFromPath } from "./settings/catalog";
 import { useSolveOnlyMode } from "@/lib/workspaceMode";
 import { useDesktopChrome } from "@/components/DesktopConnection";
+import { isSameAppOrigin, resolveAppUrl } from "@/lib/appOrigin";
 export { settingsPageFromPath } from "./settings/catalog";
 export function SettingsHub({children}: {children: ReactNode}) {
   const pathname = usePathname() || "/settings";
@@ -19,12 +20,12 @@ export function SettingsHub({children}: {children: ReactNode}) {
   }, [pathname, params]);
   const navigation = useMemo(() => {
     const settingsUrl = (href: string) => {
-      const url = new URL(href, window.location.href);
-      return url.origin === window.location.origin && settingsPageFromPath(url.pathname) ? url : null;
+      const url = resolveAppUrl(href);
+      return isSameAppOrigin(url) && settingsPageFromPath(url.pathname) ? url : null;
     };
     return {pathname, searchParams: new URLSearchParams(params.toString()), ...target,
       router: {push: (href: string) => {
-        const url = new URL(href, window.location.href);
+        const url = resolveAppUrl(href);
         if (url.pathname === pathname && url.search === window.location.search && url.hash) {
           window.history.pushState(window.history.state, "", href);
           setTarget(value => ({hash: url.hash, anchorRequestId: value.anchorRequestId + 1}));
@@ -33,7 +34,7 @@ export function SettingsHub({children}: {children: ReactNode}) {
       }, replace: (href: string) => {
         const url = settingsUrl(href);
         if (url) window.history.replaceState(null, "", url.pathname + url.search + url.hash);
-        else router.replace(href, {scroll: !new URL(href, window.location.href).hash});
+        else router.replace(href, {scroll: !resolveAppUrl(href).hash});
       }},
     };
   }, [pathname, params, router, target]);

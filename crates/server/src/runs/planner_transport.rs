@@ -1208,6 +1208,7 @@ pub(crate) async fn run_mode(
         let mut exit_code = None;
         let deadline = Instant::now() + call_limit;
         let mut last_peek_refresh = Instant::now();
+        let mut last_graph_state: Option<(i64, u64)> = None;
         let mut committed_at:Option<Instant>=None;
         while Instant::now() < deadline {
             let committed=fs::read(&draft_path).ok().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|draft|draft["committed"]==true && draft["operations"].is_array());
@@ -1221,22 +1222,31 @@ pub(crate) async fn run_mode(
                 let gpath = graph_path.clone();
                 let mut snap = std::mem::take(&mut peek_snapshot);
                 let mut trk = std::mem::take(&mut step_tracker);
-                if let Ok((next_snap, next_trk)) = tokio::task::spawn_blocking(move || {
-                    let graph_events = SharedGraph::open(&s, &rid)
-                        .map(|graph| graph.events())
-                        .unwrap_or_default();
+                let prev_state = last_graph_state;
+                if let Ok((next_snap, next_trk, next_state)) = tokio::task::spawn_blocking(move || {
+                    let wm = SharedGraph::open(&s, &rid)
+                        .map(|graph| graph.semantic_graph_watermark())
+                        .unwrap_or(-1);
+                    super::flush_run_events(&s, &rid);
                     trk.sync_jsonl(&sroot);
-                    trk.apply(&mut snap, &graph_events, &sroot);
-                    // Docker Desktop keeps the original bind-mounted inode visible to
-                    // Pi; replacing it from the Mac host can leave the container with
-                    // an unlinked graph.json. Refresh the mounted file in place.
-                    let _ = fs::write(&gpath, snap.to_string());
-                    (snap, trk)
+                    let cur_state = (wm, trk.offset);
+                    if prev_state != Some(cur_state) {
+                        let graph_events = SharedGraph::open(&s, &rid)
+                            .map(|graph| graph.events())
+                            .unwrap_or_default();
+                        trk.apply(&mut snap, &graph_events, &sroot);
+                        // Docker Desktop keeps the original bind-mounted inode visible to
+                        // Pi; replacing it from the Mac host can leave the container with
+                        // an unlinked graph.json. Refresh the mounted file in place.
+                        let _ = fs::write(&gpath, snap.to_string());
+                    }
+                    (snap, trk, cur_state)
                 })
                 .await
                 {
                     peek_snapshot = next_snap;
                     step_tracker = next_trk;
+                    last_graph_state = Some(next_state);
                 }
                 last_peek_refresh = Instant::now();
             }
@@ -1532,6 +1542,7 @@ async fn run_local(
         fork: false,
         instructions: None,
         mcp_servers: Vec::new(),
+        extra_roots: Vec::new(),
     };
     let call_limit =
         super::execution_budget::limit(&state, run_id, "execute", Duration::from_secs(300))
@@ -1582,6 +1593,7 @@ async fn run_local(
     let mut seen_tools = std::collections::HashSet::new();
     let mut committed_at: Option<Instant> = None;
     let mut last_peek_refresh = Instant::now();
+    let mut last_graph_state: Option<(i64, u64)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
@@ -1596,19 +1608,30 @@ async fn run_local(
                     let gpath = graph_path.to_path_buf();
                     let mut snap = std::mem::take(peek_snapshot);
                     let mut trk = std::mem::take(step_tracker);
-                    let (next_snap, next_trk, write_res) = tokio::task::spawn_blocking(move || {
-                        let graph_events = SharedGraph::open(&s, &rid)
-                            .map(|graph| graph.events())
-                            .unwrap_or_default();
+                    let prev_state = last_graph_state;
+                    let (next_snap, next_trk, next_state, write_res) = tokio::task::spawn_blocking(move || {
+                        let wm = SharedGraph::open(&s, &rid)
+                            .map(|graph| graph.semantic_graph_watermark())
+                            .unwrap_or(-1);
+                        super::flush_run_events(&s, &rid);
                         trk.sync_jsonl(&sroot);
-                        trk.apply(&mut snap, &graph_events, &sroot);
-                        let res = fs::write(&gpath, snap.to_string()).map_err(|error| error.to_string());
-                        (snap, trk, res)
+                        let cur_state = (wm, trk.offset);
+                        let res = if prev_state != Some(cur_state) {
+                            let graph_events = SharedGraph::open(&s, &rid)
+                                .map(|graph| graph.events())
+                                .unwrap_or_default();
+                            trk.apply(&mut snap, &graph_events, &sroot);
+                            fs::write(&gpath, snap.to_string()).map_err(|error| error.to_string())
+                        } else {
+                            Ok(())
+                        };
+                        (snap, trk, cur_state, res)
                     })
                     .await
                     .map_err(|error| fail(error.to_string()))?;
                     *peek_snapshot = next_snap;
                     *step_tracker = next_trk;
+                    last_graph_state = Some(next_state);
                     write_res.map_err(fail)?;
                     last_peek_refresh = Instant::now();
                 }

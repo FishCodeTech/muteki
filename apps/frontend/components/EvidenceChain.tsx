@@ -38,7 +38,7 @@ function CopyFact({ text, t }: { text: string; t: (k: string, v?: Record<string,
       aria-label={t("evidence.copyFact")}
       onClick={() => copy(text)}
     >
-      <MotionIcon active={copied} from="copy" to="check" size={13} />
+      <MotionIcon active={copied} from="copy" to="check" size={14} />
     </Button>
   );
 }
@@ -83,7 +83,7 @@ function FactItem({ f, t, zh, expanded, onToggle, statusLabel, ctf, onFocusFact 
             {f.witness && <span>{t("evidence.hasWitness")}</span>}
             {f.artifactId && <span>{t("evidence.hasArtifact")}</span>}
           </span>
-          <Icon name="chevronDown" size={13} />
+          <Icon name="chevronDown" size={14} />
         </Button>
         <CopyFact text={f.fact || text} t={t} />
       </div>
@@ -182,7 +182,7 @@ function GenericEvidenceItem({
             {actor && <span>{actor}</span>}
             {when && <span>{when}</span>}
           </span>
-          <Icon name="chevronDown" size={13} />
+          <Icon name="chevronDown" size={14} />
         </Button>
         <CopyFact text={text} t={t} />
       </div>
@@ -228,7 +228,7 @@ function DeadEndItem({ d, t, expanded, onToggle }: {
             <span>{d.actor}</span>
             {when && <span>{when}</span>}
           </span>
-          <Icon name="chevronDown" size={13} />
+          <Icon name="chevronDown" size={14} />
         </Button>
         <CopyFact text={d.reason} t={t} />
       </div>
@@ -546,7 +546,7 @@ export function EvidenceChain({ deck, focusFactSeq, focusNonce }: { deck: DeckSt
         <div className="evi-density-note">{t(isCtf ? "evidence.clickHintCtf" : "evidence.clickHint")}</div>
       )}
       {empty ? (
-        <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="layers" size={26} /></span><span className="panel-empty-title">{t("evidence.empty")}</span><span className="panel-empty-hint">{t(isCtf ? "evidence.emptyHintCtf" : "evidence.emptyHint")}</span></div>
+        <div className="panel-empty"><span className="panel-empty-ico" aria-hidden="true"><Icon name="layers" size={24} /></span><span className="panel-empty-title">{t("evidence.empty")}</span><span className="panel-empty-hint">{t(isCtf ? "evidence.emptyHintCtf" : "evidence.emptyHint")}</span></div>
       ) : (
         <>
           {(filter === "all" || filter === "facts") && factRows.length > 0 && (

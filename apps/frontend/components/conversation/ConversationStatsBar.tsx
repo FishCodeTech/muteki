@@ -153,7 +153,7 @@ function InlineStats({ statistics, items, costLabel }: { statistics: Conversatio
         role="note"
         aria-label={`对话统计：${items.join("，")}`}
         data-testid="c39-stats-inline"
-        className="cx-context-inline-stats cx-tabular inline-flex min-h-7 min-w-0 whitespace-nowrap justify-end cursor-default items-center gap-1 rounded-full px-1.5 text-cx-2xs text-cx-fg-4 outline-none hover:bg-cx-hover hover:text-cx-fg-3 focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] sm:gap-1.5 sm:px-2 sm:text-cx-xs"
+        className="cx-context-inline-stats cx-tabular inline-flex h-6 min-w-0 whitespace-nowrap justify-end cursor-default items-center gap-1 rounded-[7px] px-1.5 text-cx-2xs text-cx-fg-4 outline-none hover:bg-cx-hover hover:text-cx-fg-3 focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)] sm:gap-1.5 sm:px-2 sm:text-cx-xs"
       >
         {parts.map((part, index) => (
           <React.Fragment key={part}>
@@ -161,6 +161,7 @@ function InlineStats({ statistics, items, costLabel }: { statistics: Conversatio
             <span className="whitespace-nowrap">{part}</span>
           </React.Fragment>
         ))}
+        <span aria-hidden="true" className="ml-1 h-3 w-px shrink-0 bg-cx-border-strong sm:ml-1.5" />
       </span>
     </Tooltip>
   );
@@ -190,7 +191,7 @@ export function ConversationStatsBar({
   const revision = [statistics?.turn_count, statistics?.step_count, statistics?.input_tokens, statistics?.output_tokens, statistics?.token_coverage, usageRevision, running].join(":");
   const ledger = useConversationUsageLedger(threadId, revision);
   const amount = ledger.totals ? usageAmountDetails(ledger.totals) : null;
-  const costLabel = !threadId ? "" : amount ? `${ledger.totals?.estimated_cost != null && ledger.totals.cost != null ? "≈" : ""}${amount.amount}${amount.incomplete ? "*" : ""}` : ledger.error ? "费用不可用" : "费用…";
+  const costLabel = !threadId ? "" : amount ? ledger.totals?.cost == null ? "费用 —" : `${ledger.totals.estimated_cost != null ? "≈" : ""}${amount.amount}${amount.incomplete ? "*" : ""}` : ledger.error ? "费用不可用" : "费用…";
   const items = useMemo(() => {
     const result = buildStatItems(statistics, ledger.totals);
     if (contextWindow?.total != null && contextWindow.limit != null && contextWindow.limit > 0) {
@@ -199,8 +200,12 @@ export function ConversationStatsBar({
     }
     const amount = ledger.totals ? usageAmountDetails(ledger.totals) : null;
     if (threadId) {
-      result.push(amount ? `费用 ${amount.amount}${amount.source ? ` · ${amount.source}` : ""}${amount.incomplete ? ` · ${amount.incomplete}` : ""}` : ledger.error || "正在读取费用…");
-      if (ledger.totals?.unpriced) result.push(`${ledger.totals.unpriced} 条记录未定价，未计入金额`);
+      if (ledger.totals && ledger.totals.cost == null) {
+        result.push(ledger.totals.records === 0 ? "费用 —：暂无用量记录" : "费用 —：当前模型未配置价格，金额未计入");
+      } else {
+        result.push(amount ? `费用 ${amount.amount}${amount.source ? ` · ${amount.source}` : ""}${amount.incomplete ? ` · ${amount.incomplete}` : ""}` : ledger.error || "正在读取费用…");
+      }
+      if (ledger.totals?.unpriced) result.push(`${ledger.totals.unpriced} 条记录未定价，可在 设置 › Agents › 模型价格 补充`);
       for (const issue of ledger.totals?.pricing_issues?.slice(0, 2) ?? []) result.push(pricingIssueMessage(issue));
       if (ledger.error && ledger.totals) result.push(`${ledger.error}，保留上次成功结果`);
     }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 const GATEWAY_IMAGE: &str = "muteki-src-egress:latest";
 const BROWSER_IMAGE: &str = "muteki-src-browser:latest";
-fn token(value: &str) -> String {
+pub(super) fn token(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))[..24].to_owned()
 }
 fn names(id: &str) -> (String, String) {
@@ -787,6 +787,13 @@ fn record_gateway_events(
         save_rec(s, id, "http_exchange", &key, value.clone(), Some(0))?;
         super::traffic_index::index_exchange(s, id, &value, &request, Some(&response))?;
         super::advance_exchange_source(s, id, &key)?;
+        for rel in [
+            request_name.as_str(),
+            response_name.as_str(),
+            &format!("traffic/{gateway_id}.json"),
+        ] {
+            let _ = std::fs::remove_file(root.join(rel));
+        }
         accepted.push(exchange_id);
     }
     Ok(accepted)
@@ -1498,4 +1505,208 @@ mod tests {
         assert!(p["rules"].as_array().unwrap().is_empty());
         assert_eq!(canonical_json(&json!({"b":2,"a":1})), r#"{"a":1,"b":2}"#);
     }
+}
+
+fn parse_header_list(val: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            let text = v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            if !k.trim().is_empty() {
+                out.push((k.trim().to_owned(), text));
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+            {
+                out.push((k.trim().to_owned(), v.to_owned()));
+            } else if let (Some(k), Some(v)) = (item["name"].as_str(), item["value"].as_str()) {
+                out.push((k.trim().to_owned(), v.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn ingest_network_logs(s: &AppState, task_id: &str, entries: &[Value]) -> Api<Value> {
+    use base64::Engine;
+    task(s, task_id)?;
+    let mut ingested_count = 0usize;
+    let mut deduped_count = 0usize;
+    let mut skipped_out_of_scope = 0usize;
+    let mut exchange_ids = Vec::new();
+
+    for entry in entries {
+        let Some(url) = entry["url"].as_str().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Ok(parsed_url) = crate::runs::src_api::parse_url(url) else {
+            continue;
+        };
+        if !matches!(parsed_url.scheme(), "http" | "https") {
+            continue;
+        }
+        if !super::proxy_bridge::url_in_task_scope(s, task_id, url) {
+            skipped_out_of_scope += 1;
+            continue;
+        }
+        let method = entry["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let status = entry["status"].as_u64().unwrap_or(0) as u16;
+        let req_headers = parse_header_list(
+            entry
+                .get("requestHeaders")
+                .or_else(|| entry.get("request_headers"))
+                .unwrap_or(&Value::Null),
+        );
+        let resp_headers = parse_header_list(
+            entry
+                .get("responseHeaders")
+                .or_else(|| entry.get("response_headers"))
+                .unwrap_or(&Value::Null),
+        );
+        let req_body = entry["requestBody"]
+            .as_str()
+            .or_else(|| entry["request_body"].as_str())
+            .unwrap_or("");
+        let resp_body = entry["responseBody"]
+            .as_str()
+            .or_else(|| entry["response_body"].as_str())
+            .unwrap_or("");
+
+        let digest_input = json!([url, method, status, req_headers, req_body, resp_body]);
+        let eid = format!("sbrowser-{}", &format!("{:x}", Sha256::digest(digest_input.to_string().as_bytes()))[..24]);
+        if rec(s, task_id, "http_exchange", &eid).is_ok() {
+            deduped_count += 1;
+            continue;
+        }
+
+        let host_header = parsed_url
+            .host_str()
+            .map(|h| {
+                if let Some(port) = parsed_url.port() {
+                    format!("{h}:{port}")
+                } else {
+                    h.to_owned()
+                }
+            })
+            .unwrap_or_default();
+        let target_path = if let Some(q) = parsed_url.query() {
+            format!("{}?{q}", parsed_url.path())
+        } else {
+            parsed_url.path().to_owned()
+        };
+        let mut req_wire = format!("{method} {target_path} HTTP/1.1\r\n");
+        if !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) && !host_header.is_empty() {
+            req_wire.push_str(&format!("Host: {host_header}\r\n"));
+        }
+        for (k, v) in &req_headers {
+            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
+                continue;
+            }
+            req_wire.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !req_body.is_empty() {
+            req_wire.push_str(&format!("Content-Length: {}\r\n", req_body.len()));
+        }
+        req_wire.push_str("\r\n");
+        req_wire.push_str(req_body);
+
+        let mut limitations = Vec::new();
+        if entry["requestBodyTruncated"] == true {
+            limitations.push("request_body_truncated");
+        }
+        if entry["responseBodyTruncated"] == true {
+            limitations.push("response_body_truncated");
+        }
+        let mut record_body = json!({
+            "exchange_id": eid,
+            "source_kind": "browser",
+            "actor_ref": "chat_browser",
+            "context_id": "browser_live",
+            "observed_url": url,
+            "method": method,
+            "protocol": "http/1.1",
+            "execution_state": "completed",
+            "request_raw_b64": base64::engine::general_purpose::STANDARD.encode(req_wire.as_bytes()),
+            "capture_limitations": limitations,
+            "metadata": {
+                "gateway": "chat_browser_logs",
+                "captured_via": "chat_browser_logs",
+                "initiator_type": entry["initiatorType"],
+            }
+        });
+
+        if status > 0 || !resp_headers.is_empty() || !resp_body.is_empty() {
+            let reason = entry["statusText"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("OK");
+            let eff_status = if status == 0 { 200 } else { status };
+            let mut resp_wire = format!("HTTP/1.1 {eff_status} {reason}\r\n");
+            for (k, v) in &resp_headers {
+                if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
+                    continue;
+                }
+                resp_wire.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp_wire.push_str(&format!("Content-Length: {}\r\n\r\n", resp_body.len()));
+            resp_wire.push_str(resp_body);
+            record_body["status_code"] = json!(eff_status);
+            record_body["capture_state"] = json!("complete");
+            record_body["response_raw_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(resp_wire.as_bytes()));
+        } else {
+            record_body["capture_state"] = json!("partial");
+        }
+
+        if super::record_exchange(s, task_id, &record_body).is_ok() {
+            ingested_count += 1;
+            exchange_ids.push(eid.clone());
+            let _ = super::identity::ingest_set_cookies_from_response(
+                s,
+                task_id,
+                "browser_live",
+                url,
+                &resp_headers,
+            );
+            let _ = super::identity::harvest_proxy_credentials(
+                s,
+                task_id,
+                "browser_live",
+                url,
+                &req_headers,
+                &resp_headers,
+            );
+            super::task_graph::record_passive_http_observation(
+                s,
+                task_id,
+                url,
+                &method,
+                status,
+                &resp_headers,
+                resp_body.as_bytes(),
+                "chat_browser",
+                "browser_live",
+            );
+        }
+    }
+
+    Ok(json!({
+        "task_id": task_id,
+        "ingested_count": ingested_count,
+        "deduped_count": deduped_count,
+        "skipped_out_of_scope": skipped_out_of_scope,
+        "exchange_ids": exchange_ids,
+        "harvested_context": "browser_live",
+    }))
 }

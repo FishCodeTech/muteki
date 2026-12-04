@@ -725,6 +725,14 @@ fn class(name: &CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
 }
 
+static WEBVIEW_CONFIGURATOR: OnceLock<fn(&AnyObject)> = OnceLock::new();
+
+/// Registers a hook invoked with each `WKWebViewConfiguration` before its
+/// `WKWebView` is initialized (for example to attach a `WKURLSchemeHandler`).
+pub fn set_webview_configurator(configurator: fn(&AnyObject)) {
+    let _ = WEBVIEW_CONFIGURATOR.set(configurator);
+}
+
 /// WebKit paces rendering updates near 60fps until its
 /// `PreferPageRenderingUpdatesNear60FPSEnabled` feature is off, which halves
 /// the frame rate on 120Hz displays. A page keeps the value it was created
@@ -1786,6 +1794,9 @@ impl WebHost {
                 unsafe {
                     let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
                     allow_display_refresh_rate(&config);
+                    if let Some(configurator) = WEBVIEW_CONFIGURATOR.get() {
+                        configurator(&*config);
+                    }
                     let store: Option<Retained<AnyObject>> = match &p.data_store {
                         nsh_core::WebDataStore::Default => None,
                         nsh_core::WebDataStore::NonPersistent => Some(msg_send![class(c"WKWebsiteDataStore")?, nonPersistentDataStore]),

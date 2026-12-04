@@ -2,7 +2,7 @@
 
 import { MotionIcon } from "@/components/MotionIcon";
 
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
@@ -741,7 +741,7 @@ function StatusHero({ digest, hitlCount, progress, t }: { digest: SwarmDigest; h
         className={`status-hero phase-${digest.phase} ${live ? "live" : ""} ${flowOpen || resultsVisible ? "open" : ""}`}
       >
         <span className="sh-status">
-          <span className="sh-ico" aria-hidden="true"><Icon name={PHASE_ICON[digest.phase]} size={15} /></span>
+          <span className="sh-ico" aria-hidden="true"><Icon name={PHASE_ICON[digest.phase]} size={16} /></span>
           <span className="sh-phase">{t(digest.mode === "pentest" ? `coord.pentestPhase.${digest.phase}` : `coord.phase.${digest.phase}`)}</span>
           {(digest.phase === "racing" || digest.verifyingActive > 0) && (
             <span className="sh-phase-pills" aria-label={t("hero.label.progress")}>
@@ -778,7 +778,7 @@ function StatusHero({ digest, hitlCount, progress, t }: { digest: SwarmDigest; h
               <span className="sh-results-count">{resultCount}</span>
               {digest.flags[0] && <code className="sh-results-preview">{digest.flags[0]}</code>}
               {digest.flags.length > 1 && <span className="sh-results-more">+{digest.flags.length - 1}</span>}
-              <Icon name="chevronDown" size={13} />
+              <Icon name="chevronDown" size={14} />
             </Button>
           ) : singleFlag ? (
             <Button size="sm" variant="unstyled" className="copytext sh-detail sh-detail-flag" aria-label={t("common.copyFlag")} onClick={() => copyText(singleFlag)}>{singleFlag}</Button>
@@ -816,7 +816,7 @@ function StatusHero({ digest, hitlCount, progress, t }: { digest: SwarmDigest; h
       {resultsVisible && (
         <section id="status-flag-results" className="sh-results-panel" aria-label={t("hero.results.title")}>
           <header className="sh-results-head">
-            <span><Icon name="flag" size={13} /> {t("hero.results.title")}</span>
+            <span><Icon name="flag" size={14} /> {t("hero.results.title")}</span>
             <span>{resultCount}</span>
           </header>
           <div className="sh-results-list">
@@ -1363,6 +1363,10 @@ export function Conversation({
   const syncComposerFade = useCallback((el: HTMLElement) => {
     setComposerFade(el.scrollHeight - el.scrollTop - el.clientHeight > COMPOSER_FADE_DISTANCE_PX);
   }, []);
+  const [piStreamFade, setPiStreamFade] = useState(false);
+  const syncPiStreamFade = useCallback((el: HTMLElement | null) => {
+    setPiStreamFade(el ? el.scrollHeight - el.scrollTop - el.clientHeight > COMPOSER_FADE_DISTANCE_PX : false);
+  }, []);
   const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_WIDTH_DEFAULT);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [composerPrefill, setComposerPrefill] = useState<ComposerPrefill | null>(null);
@@ -1656,7 +1660,7 @@ export function Conversation({
           onClick={onToggleRail}
           aria-label={workspaceMode === "pentest" ? "切换测试列表" : t("convo.toggleRuns")}
         >
-          <Icon name="menu" size={15} />
+          <Icon name="menu" size={16} />
         </Button>
         <div className="convo-top-context">
           <span
@@ -1748,7 +1752,7 @@ export function Conversation({
                 data-active={inspectorOpen ? "true" : "false"}
                 data-tooltip={inspectorToggleLabel}
               >
-                <Icon name={inspectorOpen ? "panelRightClose" : "panelRightOpen"} size={15} />
+                <Icon name={inspectorOpen ? "panelRightClose" : "panelRightOpen"} size={16} />
               </Button>
             )}
           </div>
@@ -1800,7 +1804,7 @@ export function Conversation({
             ) : !deck.started && !loading ? (
               <Welcome t={t} workspaceMode={workspaceMode} />
             ) : (
-              <div className={`workspace ${artifactOpen ? "solo" : ""}`}>
+              <div className={`workspace ${artifactOpen ? "solo" : ""} ${deck.driverKind === "local_pi" && (chatThreadId || deck.chatThreadId) ? "pi-chat-fill" : ""}`}>
                 <div className="coord-col t-page-slide">
                   {deck.started && running && !connected && (
                     <div className="conn-banner" role="status" aria-live="polite">
@@ -1861,7 +1865,7 @@ export function Conversation({
                     </div>
                   ) : deck.driverKind === "local_pi" ? (
                     <>
-                    {(chatThreadId || deck.chatThreadId) && <CtfPiChat key={chatThreadId || deck.chatThreadId} threadId={(chatThreadId || deck.chatThreadId)!} />}
+                    {(chatThreadId || deck.chatThreadId) && <CtfPiChat key={chatThreadId || deck.chatThreadId} threadId={(chatThreadId || deck.chatThreadId)!} onStreamScroll={syncPiStreamFade} />}
                     <LocalPiChatThread onCancelFollowup={onCancelFollowup} onExpireDirective={onExpireDirective} onOpenWriteup={onOpenWriteup} onOpenReport={onOpenReport}
                       deck={deck}
                       running={running}
@@ -1905,7 +1909,7 @@ export function Conversation({
           </div>
 
           {!pentestRuntimeOpen && !openingRun && (deck.started
-            ? <div className="run-composer-dock" data-fade={composerFade ? "" : undefined}>{composerElement}</div>
+            ? <div className="run-composer-dock" data-fade={composerFade || piStreamFade ? "" : undefined}>{composerElement}</div>
             : composerElement)}
           </>}
         </div>

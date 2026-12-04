@@ -6,6 +6,7 @@ import { Button, SearchInput, Select } from "@muteki/ui";
 import { Icon } from "@muteki/ui";
 import { SettingsEmpty, SettingsSection } from "@/components/settings/primitives";
 import { isInternalCtfThread } from "@/lib/conversationInbox";
+import { apiFetch } from "@/lib/serviceAuth";
 import {
   fetchConversationProjects,
   fetchConversationThreads,
@@ -47,7 +48,7 @@ export default function ArchivesSettings() {
 
   useEffect(() => {
     void refresh();
-    void fetch("/api/src/tasks").then((r) => (r.ok ? r.json() : null)).then((d: Array<{ task_id: string; title: string }> | { tasks?: Array<{ task_id: string; title: string }> } | null) => {
+    void apiFetch("/api/src/tasks").then((r) => (r.ok ? r.json() : null)).then((d: Array<{ task_id: string; title: string }> | { tasks?: Array<{ task_id: string; title: string }> } | null) => {
       const list = Array.isArray(d) ? d : (d?.tasks ?? []);
       setSrcTasks(list);
       if (list[0]?.task_id) setHandoffTaskId(list[0].task_id);
@@ -96,7 +97,7 @@ export default function ArchivesSettings() {
       <div className="cx-data-toolbar">
         <SearchInput size="md" className="cx-data-search" value={query} onValueChange={setQuery} placeholder="搜索标题、项目或对话 ID" aria-label="搜索已归档对话" />
         <button type="button" className="cx-data-btn" onClick={() => void refresh()} disabled={loading || Boolean(pendingId)}>
-          <Icon name="refresh" size={15} />刷新
+          <Icon name="refresh" size={16} />刷新
         </button>
       </div>
       <div role="status" aria-live="polite" className="cx-data-feedback">
@@ -159,8 +160,8 @@ export default function ArchivesSettings() {
               setHandoffBusy(true);
               setError("");
               try {
-                const resp = await fetch(`/api/src/tasks/${encodeURIComponent(handoffTaskId)}/commands/src.archive.export`, {
-                  method: "POST", headers: { "Content-Type": "application/json", "x-muteki-csrf": "1" }, body: JSON.stringify({ format: handoffFormat }),
+                const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(handoffTaskId)}/commands/src.archive.export`, {
+                  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ format: handoffFormat }),
                 });
                 const d = await resp.json().catch(() => ({})) as { state?: string; error?: { message?: string }; output?: { archive_b64?: string; filename?: string; sha256?: string; media_type?: string }; result?: { archive_b64?: string; filename?: string; sha256?: string; media_type?: string } };
                 const out = d.output ?? d.result;
@@ -212,8 +213,8 @@ export default function ArchivesSettings() {
                 for (let i = 0; i < bytes.length; i += 0x8000) {
                   b64 += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
                 }
-                const resp = await fetch(`/api/src/tasks/${encodeURIComponent(handoffTaskId)}/commands/src.archive.import`, {
-                  method: "POST", headers: { "Content-Type": "application/json", "x-muteki-csrf": "1" }, body: JSON.stringify({ archive_b64: btoa(b64) }),
+                const resp = await apiFetch(`/api/src/tasks/${encodeURIComponent(handoffTaskId)}/commands/src.archive.import`, {
+                  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archive_b64: btoa(b64) }),
                 });
                 const d = await resp.json().catch(() => ({})) as { state?: string; error?: { message?: string }; output?: { total_imported?: number; compression?: string; phase?: string }; result?: { total_imported?: number; compression?: string; phase?: string } };
                 const out = d.output ?? d.result;

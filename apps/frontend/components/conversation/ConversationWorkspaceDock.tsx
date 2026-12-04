@@ -19,13 +19,13 @@ function StatusGlyph({ status }: { status: ConversationToolRecord["status"] }) {
     case "running":
       return <Spinner size={12} className="text-cx-accent" />;
     case "completed":
-      return <Icon name="check" size={13} className="text-cx-fg-4" />;
+      return <Icon name="check" size={14} className="text-cx-fg-4" />;
     case "failed":
-      return <Icon name="x" size={13} className="text-cx-danger" />;
+      return <Icon name="x" size={14} className="text-cx-danger" />;
     case "cancelled":
-      return <Icon name="minus" size={13} className="text-cx-fg-4" />;
+      return <Icon name="minus" size={14} className="text-cx-fg-4" />;
     case "declined":
-      return <Icon name="minus" size={13} className="text-cx-warning" />;
+      return <Icon name="minus" size={14} className="text-cx-warning" />;
     case "pending":
       return <span aria-hidden="true" className="grid size-3 place-items-center"><span className="size-1.5 rounded-full bg-cx-fg-4/70" /></span>;
     default: {

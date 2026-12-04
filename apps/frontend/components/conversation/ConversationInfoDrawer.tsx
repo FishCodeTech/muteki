@@ -16,6 +16,7 @@ import {
   type Tone,
 } from "@muteki/ui";
 import { DialogSection, MetaList, MetaRow, MetricTile } from "@/components/chat/dialogs/parts";
+import { statusPresentation } from "@/components/chat/surfaces/shared";
 import { apiFetch } from "@/lib/useRun";
 import { useSharedGitStatus } from "@/lib/threadGitStatusStore";
 import { useConversationLocalPreview } from "@/lib/conversationPreviewMode";
@@ -243,7 +244,7 @@ export function ConversationInfoDrawer({
           <MetaRow label="对话生命周期">
             <Badge tone={activeView.state.status === "archived" ? "warning" : "neutral"} dot>{activeView.state.status === "active" ? "可继续" : activeView.state.status === "archived" ? "已归档" : activeView.state.status || "未上报"}</Badge>
           </MetaRow>
-          <MetaRow label="最近轮次执行状态">{activeView.turns.at(-1)?.status || "尚无轮次"}</MetaRow>
+          <MetaRow label="最近轮次执行状态">{activeView.turns.length ? statusPresentation(activeView).label : "尚无轮次"}</MetaRow>
           <MetaRow label="模式" mono>{activeView.thread.mode}</MetaRow>
           <MetaRow label="创建时间">{formatDateTime(activeView.thread.created_at)}</MetaRow>
           {activeView.thread.updated_at ? <MetaRow label="最近更新">{formatDateTime(activeView.thread.updated_at)}</MetaRow> : null}

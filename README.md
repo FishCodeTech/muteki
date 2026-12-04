@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README_CN.md">简体中文</a> · <a href="https://muteki.codes/en/">Website</a> · <a href="https://muteki.codes/en/docs/">Docs</a> · <a href="https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3">Download v0.5.3</a> · <a href="DISCLAIMER.md">Disclaimer (中文)</a> · <a href="CHANGELOG.md">Changelog</a>
+  <strong>English</strong> · <a href="README_CN.md">简体中文</a> · <a href="https://muteki.codes/en/">Website</a> · <a href="https://muteki.codes/en/docs/">Docs</a> · <a href="https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4">Download v0.5.4</a> · <a href="DISCLAIMER.md">Disclaimer (中文)</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
@@ -48,28 +48,28 @@ Muteki currently supports major CLI engines including **Claude, Codex, Cursor, P
 
 ## Quick Start
 
-The current public release is **[v0.5.3](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3)** (Rust service + Next.js frontend + native macOS shell). For full platform selection, Desktop vs. Web comparison, remote access, and Worker/Planner setup, see the **[Installation & Run Guide](https://muteki.codes/en/docs/installation/)**.
+The current public release is **[v0.5.4](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4)** (single-binary Rust service + Vite static SPA + native macOS shell). For full platform selection, Desktop vs. Web comparison, remote access, and Worker/Planner setup, see the **[Installation & Run Guide](https://muteki.codes/en/docs/installation/)**.
 
 ### macOS Desktop (Apple Silicon)
 
-Download `Muteki-0.5.3-arm64.zip` from [v0.5.3 Release](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3), extract it, and drag `Muteki.app` into `/Applications`. Because the release is not yet notarized, if macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+Download `Muteki-0.5.4-arm64.zip` from [v0.5.4 Release](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4), extract it, and drag `Muteki.app` into `/Applications`. Because the release is not yet notarized, if macOS blocks the first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
 ### Standalone Web Archive (Linux / macOS)
 
-Download the matching archive from Releases (for example `Muteki-Web-0.5.3-linux-amd64.tar.gz`, which bundles Node and `muteki-server`), extract, start, and open `http://127.0.0.1:3101`:
+Download the matching archive from Releases (for example `Muteki-Web-0.5.4-linux-amd64.tar.gz`, bundling `muteki-server` and the prebuilt static frontend with no Node.js runtime required), extract, start, and open `http://127.0.0.1:3101`:
 
 ```bash
-tar -xzf Muteki-Web-0.5.3-linux-amd64.tar.gz
-cd muteki-web-0.5.3
-MUTEKI_STATE_DIR="$HOME/.muteki-state" ./bin/node ./launcher.mjs web
+tar -xzf Muteki-Web-0.5.4-linux-amd64.tar.gz
+cd muteki-web-0.5.4
+MUTEKI_STATE_DIR="$HOME/.muteki-state" ./bin/muteki-server web
 ```
 
 ### Docker Compose (Recommended for Servers / Windows WSL2)
 
 ```bash
 MUTEKI_HOST_DATA_ROOT=/opt/muteki/data \
-MUTEKI_WEB_IMAGE=ghcr.io/fishcodetech/muteki-web:v0.5.3 \
-MUTEKI_WORKER_IMAGE=ghcr.io/fishcodetech/muteki-worker:v0.5.3 \
+MUTEKI_WEB_IMAGE=ghcr.io/fishcodetech/muteki-web:v0.5.4 \
+MUTEKI_WORKER_IMAGE=ghcr.io/fishcodetech/muteki-worker:v0.5.4 \
 MUTEKI_WEB_PASSWORD='replace-with-a-strong-password' \
   docker compose -f docker-compose.release.yml up -d --wait
 ```

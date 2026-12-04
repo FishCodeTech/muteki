@@ -41,7 +41,7 @@ function AnnotationRow({
       data-testid="diff-basket-row"
       data-stale={annotation.stale ? "true" : "false"}
     >
-      <Icon name="messageCircle" size={13} className="mt-[3px] shrink-0 text-cx-accent" />
+      <Icon name="messageCircle" size={14} className="mt-[3px] shrink-0 text-cx-accent" />
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-1.5 text-cx-xs text-cx-fg-4">
           <code className="min-w-0 truncate font-cx-mono text-cx-fg-3">{annotation.path}</code>
@@ -98,7 +98,7 @@ export function DiffReviewBasket({ annotations, onUpdate, onDelete, onSendAll }:
           onClick={() => setOpen((value) => !value)}
           className="cx-press -ml-1.5 flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-cx-sm font-medium text-cx-fg hover:bg-cx-hover"
         >
-          <Icon name="chevronRight" size={13} className={cn("text-cx-fg-4 transition-transform duration-150", open && "rotate-90")} />
+          <Icon name="chevronRight" size={14} className={cn("text-cx-fg-4 transition-transform duration-150", open && "rotate-90")} />
           评审意见
           <span className="cx-tabular rounded-full bg-cx-accent-soft px-1.5 text-cx-xs text-cx-accent">{annotations.length}</span>
         </button>

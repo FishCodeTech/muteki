@@ -5,6 +5,7 @@ import { desktopChatBridge, type DesktopReportPointer, type DesktopReportPreview
 import { ImageLightbox, type ViewerImage } from "@/components/chat/media/ImageViewer";
 import { isRemoteMarkdownImage } from "@/components/chat/markdown/ChatImage";
 import { INLINE_IMAGE_SRC } from "@/lib/reportMarkdown";
+import { isSameAppOrigin, resolveAppUrl } from "@/lib/appOrigin";
 
 export function ReportNativePreview({ surfaceId, target, active, text, wide, sendScroll, onScroll, onError }: {
   surfaceId: string;
@@ -69,9 +70,9 @@ export function ReportNativePreview({ surfaceId, target, active, text, wide, sen
         lastScroll = event.ratio;
         latest.current.onScroll(event.ratio);
       } else if (event.type === "link" && showing) {
-        const url = new URL(event.href, window.location.href);
+        const url = resolveAppUrl(event.href);
         if (url.protocol !== "http:" && url.protocol !== "https:") return;
-        if (event.newWindow || url.origin !== location.origin) {
+        if (event.newWindow || !isSameAppOrigin(url)) {
           void bridge.openExternal?.(url.href).catch((error) => console.warn("desktop.report_preview.link_failed", error));
         }
         else location.assign(url.href);

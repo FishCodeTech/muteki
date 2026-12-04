@@ -11,9 +11,6 @@ use tcode_control_core::{
 fn error(message: impl ToString) -> Value {
     json!({"code":"control.read_failed","message":message.to_string()})
 }
-fn id(doc: &Value) -> &str {
-    doc["thread"]["thread_id"].as_str().unwrap_or("")
-}
 fn state(meta: &SessionMeta) -> ThreadState {
     if meta.archived_at.is_some() {
         ThreadState::Archived
@@ -27,7 +24,7 @@ fn scope(
     s: &AppState,
     caller: &str,
     wanted: Option<tcode_control_core::control::ControlScope>,
-) -> Result<(control::Grant, control::Scope, String), Value> {
+) -> Result<(control::Grant, control::Scope, Vec<String>), Value> {
     let grant = control::Grant::standard();
     let requested = match wanted {
         Some(value) => {
@@ -35,12 +32,33 @@ fn scope(
         }
         None => control::Scope::Host,
     };
-    let own = chat::load(s, caller).map_err(|(_, b)| b.0["error"].clone())?["thread"]["project_id"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
+    let own = control::thread_projects(&chat::load(s, caller).map_err(|(_, b)| b.0["error"].clone())?["thread"]);
     Ok((grant, requested, own))
 }
+fn scoped_summaries_with_checkpoint(
+    s: &AppState,
+    caller: &str,
+    wanted: Option<tcode_control_core::control::ControlScope>,
+    checkpoint: &impl Fn() -> Result<(), Value>,
+) -> Result<Vec<(String, Value)>, Value> {
+    let (_, scope, own) = scope(s, caller, wanted)?;
+    let summaries = s.store.conversation_summary_rows().map_err(error)?;
+    let ancestors = control::ancestor_restrictions(s, caller)?;
+    let mut visible = Vec::new();
+    for (tid, doc) in summaries {
+        checkpoint()?;
+        if !ancestors.contains(&tid)
+            && (tid == caller
+                || (!chat::is_ctf_thread(&doc["thread"]) && !chat::is_side_chat(&doc["thread"])))
+            && scope.reaches_from(&own, doc["thread"]["project_id"].as_str().unwrap_or(""))
+            && control::src_isolation_allows(s, caller, &tid)
+        {
+            visible.push((tid, doc));
+        }
+    }
+    Ok(visible)
+}
+
 pub fn scoped(
     s: &AppState,
     caller: &str,
@@ -55,19 +73,11 @@ fn scoped_with_checkpoint(
     wanted: Option<tcode_control_core::control::ControlScope>,
     checkpoint: &impl Fn() -> Result<(), Value>,
 ) -> Result<Vec<Value>, Value> {
-    let (_, scope, own) = scope(s, caller, wanted)?;
-    let docs = s.store.list(chat::COLLECTION).map_err(error)?;
-    let ancestors = control::ancestor_restrictions(s, caller)?;
-    let mut visible = Vec::new();
-    for doc in docs {
+    let summaries = scoped_summaries_with_checkpoint(s, caller, wanted, checkpoint)?;
+    let mut visible = Vec::with_capacity(summaries.len());
+    for (tid, _) in summaries {
         checkpoint()?;
-        let tid = id(&doc);
-        if !ancestors.contains(tid)
-            && (tid == caller
-                || (!chat::is_ctf_thread(&doc["thread"]) && !chat::is_side_chat(&doc["thread"])))
-            && scope.reaches(&own, doc["thread"]["project_id"].as_str().unwrap_or(""))
-            && control::src_isolation_allows(s, caller, tid)
-        {
+        if let Some(doc) = s.store.get(chat::COLLECTION, &tid).map_err(error)? {
             visible.push(doc);
         }
     }
@@ -75,21 +85,35 @@ fn scoped_with_checkpoint(
 }
 pub fn projects(s: &AppState, caller: &str) -> Result<Value, Value> {
     let (_, scope, own) = scope(s, caller, None)?;
-    let threads = scoped(s, caller, None)?;
+    let summaries = scoped_summaries_with_checkpoint(s, caller, None, &|| Ok(()))?;
+    let mut thread_states_by_project: std::collections::HashMap<String, Vec<ThreadState>> =
+        std::collections::HashMap::new();
+    for (tid, summary) in summaries {
+        let pid = summary["thread"]["project_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let meta_doc = s
+            .store
+            .conversation_metadata_doc(&tid)
+            .map_err(error)?
+            .unwrap_or(summary);
+        let meta = control_state::meta(s, &meta_doc)?;
+        thread_states_by_project
+            .entry(pid)
+            .or_default()
+            .push(state(&meta));
+    }
     let workspaces = s.store.list("workspaces").map_err(error)?;
     let mut rows = Vec::new();
     for project in s.store.list("projects").map_err(error)? {
         let pid = project["project_id"].as_str().unwrap_or("");
-        if !scope.reaches(&own, pid) {
+        if !scope.reaches_from(&own, pid) || !control::src_isolation_allows_project(s, caller, pid) {
             continue;
         }
         let mut counts = json!({"active":0,"settled":0,"archived":0});
-        for doc in threads
-            .iter()
-            .filter(|doc| doc["thread"]["project_id"] == pid)
-        {
-            let meta = control_state::meta(s, doc)?;
-            let kind = serde_json::to_value(state(&meta)).map_err(error)?;
+        for st in thread_states_by_project.get(pid).into_iter().flatten() {
+            let kind = serde_json::to_value(st).map_err(error)?;
             let key = kind.as_str().unwrap();
             counts[key] = json!(counts[key].as_u64().unwrap_or(0) + 1);
         }
@@ -136,7 +160,24 @@ pub async fn threads(
         .unwrap_or_else(|| vec![ThreadState::Active, ThreadState::Settled]);
     let title = p.title_query.map(|title| title.to_lowercase());
     let mut matched = Vec::new();
-    for doc in scoped(s, caller, p.scope)? {
+    for (tid, summary) in scoped_summaries_with_checkpoint(s, caller, p.scope, &|| Ok(()))? {
+        if let Some(ref title_q) = title {
+            let t = summary["thread"]["title"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase();
+            if !t.contains(title_q) {
+                continue;
+            }
+        }
+        if !p.include_children.unwrap_or(false)
+            && summary["thread"]["state"]["lineage"]["parent_thread_id"].is_string()
+        {
+            continue;
+        }
+        let Some(doc) = s.store.get(chat::COLLECTION, &tid).map_err(error)? else {
+            continue;
+        };
         let meta = control_state::meta(s, &doc)?;
         let activity = control_state::activity(&doc);
         let at = activity
@@ -153,7 +194,17 @@ pub async fn threads(
         {
             continue;
         }
-        matched.push((at, doc, meta, activity));
+        let item = row(&doc, &meta, &activity);
+        let dedicated = doc["thread"]["state"]["lineage"]["isolation"] == "worktree";
+        let workspace_id = doc["thread"]["workspace_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let bound = p
+            .include_worktree
+            .unwrap_or(false)
+            .then(|| crate::control_git::workspace_root(s, &doc));
+        matched.push((at, item, meta, dedicated, workspace_id, bound));
     }
     matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.id.cmp(&b.2.id)));
     let total = matched.len();
@@ -169,7 +220,7 @@ pub async fn threads(
         .transpose()?;
     let page: Vec<_> = matched
         .into_iter()
-        .filter(|(at, _, meta, _)| {
+        .filter(|(at, _, meta, _, _, _)| {
             after.as_ref().is_none_or(|(cursor_at, id)| {
                 *at < *cursor_at || (*at == *cursor_at && meta.id > *id)
             })
@@ -178,19 +229,67 @@ pub async fn threads(
     let limit = p.limit.unwrap_or(50).clamp(1, 100) as usize;
     let next = if page.len() > limit {
         page.get(limit - 1)
-            .map(|(at, _, meta, _)| format!("{at}:{}", meta.id))
+            .map(|(at, _, meta, _, _, _)| format!("{at}:{}", meta.id))
     } else {
         None
     };
     let mut rows = Vec::new();
-    for (_, doc, meta, activity) in page.into_iter().take(limit) {
-        let mut item = row(&doc, &meta, &activity);
-        if p.include_worktree.unwrap_or(false) {
-            item["worktree"] = worktree(s, caller, &doc, &meta, true).await?;
+    for (_, mut item, meta, dedicated, workspace_id, bound) in page.into_iter().take(limit) {
+        if let Some(bound) = bound {
+            item["worktree"] = worktree_fields(s, &meta, dedicated, &workspace_id, Some(bound)).await?;
         }
         rows.push(item);
     }
     Ok(json!({"threads":rows,"total":total,"next_cursor":next,"omitted":[]}))
+}
+async fn worktree_fields(
+    s: &Arc<AppState>,
+    meta: &SessionMeta,
+    dedicated: bool,
+    workspace_id: &str,
+    bound: Option<Result<std::path::PathBuf, Value>>,
+) -> Result<Value, Value> {
+    let mut value =
+        json!({"cwd":meta.cwd,"kind":if dedicated{"dedicated"}else{"checkout"},"dirty":null});
+    if dedicated {
+        let workspace = s
+            .store
+            .get("workspaces", workspace_id)
+            .map_err(error)?;
+        value["branch"] = workspace
+            .as_ref()
+            .map(|workspace| workspace["settings"]["branch"].clone())
+            .unwrap_or(Value::Null);
+    }
+    if let Some(bound) = bound {
+        match bound {
+            Ok(bound) => {
+                let cwd = meta.cwd.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::control_git::repository_boundary(&cwd, &bound)?;
+                    tcode_control_services::git::read_status(&cwd)
+                })
+                .await
+                .map_err(error)?
+                {
+                    Ok(status) => {
+                        value["dirty"] = if status.is_repo {
+                            json!(status.has_working_tree_changes)
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    Err(error) => value["git_error"] = json!(error),
+                }
+            }
+            Err(err) => {
+                if !workspace_id.trim().is_empty() {
+                    value["git_error"] = err["message"].clone();
+                }
+            }
+        }
+    }
+    Ok(value)
 }
 async fn worktree(
     s: &Arc<AppState>,
@@ -200,42 +299,9 @@ async fn worktree(
     dirty: bool,
 ) -> Result<Value, Value> {
     let dedicated = doc["thread"]["state"]["lineage"]["isolation"] == "worktree";
-    let mut value =
-        json!({"cwd":meta.cwd,"kind":if dedicated{"dedicated"}else{"checkout"},"dirty":null});
-    if dedicated {
-        let workspace = s
-            .store
-            .get(
-                "workspaces",
-                doc["thread"]["workspace_id"].as_str().unwrap_or(""),
-            )
-            .map_err(error)?;
-        value["branch"] = workspace
-            .as_ref()
-            .map(|workspace| workspace["settings"]["branch"].clone())
-            .unwrap_or(Value::Null);
-    }
-    if dirty {
-        let cwd = meta.cwd.clone();
-        let bound = crate::control_git::workspace_root(s, doc)?;
-        match tokio::task::spawn_blocking(move || {
-            crate::control_git::repository_boundary(&cwd, &bound)?;
-            tcode_control_services::git::read_status(&cwd)
-        })
-            .await
-            .map_err(error)?
-        {
-            Ok(status) => {
-                value["dirty"] = if status.is_repo {
-                    json!(status.has_working_tree_changes)
-                } else {
-                    Value::Null
-                }
-            }
-            Err(error) => value["git_error"] = json!(error),
-        }
-    }
-    Ok(value)
+    let workspace_id = doc["thread"]["workspace_id"].as_str().unwrap_or("");
+    let bound = dirty.then(|| crate::control_git::workspace_root(s, doc));
+    worktree_fields(s, meta, dedicated, workspace_id, bound).await
 }
 pub fn explanation(
     s: &AppState,
@@ -317,8 +383,7 @@ pub fn explanation(
 }
 pub async fn thread(s: &Arc<AppState>, caller: &str, p: GetThreadParams) -> Result<Value, Value> {
     let id = control::resolve_thread_id(caller, &p.thread_id);
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, id, &grant)?;
+    control::check_target(s, caller, id, &control::Grant::standard())?;
     let doc = chat::load(s, id).map_err(|(_, b)| b.0["error"].clone())?;
     let meta = control_state::meta(s, &doc)?;
     let activity = control_state::activity(&doc);
@@ -442,11 +507,15 @@ fn search_records(
             _ => SearchKind::Other,
         })).collect::<Vec<_>>()
     });
-    let mut docs = scoped_with_checkpoint(state, caller, p.scope, checkpoint)?;
-    docs.retain(|doc| p.thread_ids.as_ref().is_none_or(|ids| {
-        ids.iter().any(|id| control::resolve_thread_id(caller, id) == self::id(doc))
+    let mut summaries = scoped_summaries_with_checkpoint(state, caller, p.scope, checkpoint)?;
+    summaries.retain(|(tid, _)| p.thread_ids.as_ref().is_none_or(|ids| {
+        ids.iter().any(|id| control::resolve_thread_id(caller, id) == *tid)
     }));
-    docs.sort_by_cached_key(|doc| (std::cmp::Reverse(control_state::activity(doc).last_activity_at()), id(doc).to_owned()));
+    summaries.sort_by(|(id_a, sum_a), (id_b, sum_b)| {
+        let ts_a = control_state::millis(&sum_a["thread"]["updated_at"]);
+        let ts_b = control_state::millis(&sum_b["thread"]["updated_at"]);
+        ts_b.cmp(&ts_a).then_with(|| id_a.cmp(id_b))
+    });
 
     let mut hits = Vec::new();
     let mut total = 0;
@@ -454,13 +523,12 @@ fn search_records(
     let mut per_turn = std::collections::BTreeMap::<(String, usize), usize>::new();
     let mut redacted = 0;
     let grant = control::Grant::standard();
-    for doc in docs {
+    for (id, summary) in summaries {
         checkpoint()?;
-        let id = self::id(&doc);
-        if control::check_target(state, caller, id, &grant).is_err() {
+        if control::check_target(state, caller, &id, &grant).is_err() {
             continue;
         }
-        let (_, log, notes) = match crate::control_log::records_with_checkpoint(state, id, checkpoint) {
+        let (_, log, notes) = match crate::control_log::records_for_search(state, &id, checkpoint) {
             Ok(log) => log,
             Err(error) => {
                 checkpoint()?;
@@ -468,8 +536,12 @@ fn search_records(
                 continue;
             }
         };
-        omitted.extend(notes);
-        for entry in extract_searchable_entries(&log) {
+        if omitted.len() < 200 {
+            omitted.extend(notes.into_iter().take(200 - omitted.len()));
+        }
+        let entries = extract_searchable_entries(&log);
+        drop(log);
+        for entry in entries {
             checkpoint()?;
             if kinds.as_ref().is_some_and(|kinds| !kinds.contains(&entry.kind)) {
                 continue;
@@ -477,13 +549,13 @@ fn search_records(
             let Some(snippet) = crate::control_search_text::snippet(&entry.text, &lower_query, 140) else {
                 continue;
             };
-            *per_thread.entry(id.to_owned()).or_default() += 1;
-            *per_turn.entry((id.to_owned(), entry.turn)).or_default() += 1;
+            *per_thread.entry(id.clone()).or_default() += 1;
+            *per_turn.entry((id.clone(), entry.turn)).or_default() += 1;
             let (snippet, count) = crate::control_index::redact(&snippet);
             redacted += count;
             if total >= offset && hits.len() < limit {
                 let anchor = format!("{id}#{}", entry.position);
-                hits.push(json!({"anchor":anchor,"thread_id":id,"title":doc["thread"]["title"],"turn":entry.turn,"kind":entry.kind,"snippet":crate::control_index::fence(&anchor,&snippet)}));
+                hits.push(json!({"anchor":anchor,"thread_id":id,"title":summary["thread"]["title"],"turn":entry.turn,"kind":entry.kind,"snippet":crate::control_index::fence(&anchor,&snippet)}));
             }
             total += 1;
         }
@@ -508,13 +580,12 @@ pub async fn review(
 ) -> Result<Value, Value> {
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let since = p.since.unwrap_or(now.saturating_sub(7 * 86_400_000));
-    let mut docs = scoped(s, caller, p.scope)?;
-    docs.retain(|doc| doc["thread"]["archived"] != true);
-    let total = docs.len();
-    docs.sort_by(|a, b| {
-        control_state::activity(b)
-            .last_activity_at()
-            .cmp(&control_state::activity(a).last_activity_at())
+    let mut summaries = scoped_summaries_with_checkpoint(s, caller, p.scope, &|| Ok(()))?;
+    summaries.retain(|(_, doc)| doc["thread"]["archived"] != true);
+    let total = summaries.len();
+    summaries.sort_by(|(_, a), (_, b)| {
+        control_state::millis(&b["thread"]["updated_at"])
+            .cmp(&control_state::millis(&a["thread"]["updated_at"]))
     });
     let mut candidates = Vec::new();
     let mut collapsed = Vec::new();
@@ -522,7 +593,10 @@ pub async fn review(
     let mut redacted = 0;
     let mut omitted = Vec::new();
     let mut cwds = std::collections::HashSet::new();
-    for doc in docs {
+    for (tid, _) in summaries {
+        let Some(doc) = s.store.get(chat::COLLECTION, &tid).map_err(error)? else {
+            continue;
+        };
         let meta = control_state::meta(s, &doc)?;
         cwds.insert(meta.cwd.clone());
         let activity = control_state::activity(&doc);
@@ -548,10 +622,13 @@ pub async fn review(
         let mut item = row(&doc, &meta, &activity);
         item["worktree"] = worktree(s, caller, &doc, &meta, true).await?;
         item["settlement"] = explanation(s, &doc, &meta, &activity)?;
+        drop(doc);
         let mut last = Value::Null;
-        match crate::control_log::load(s, &meta.id) {
+        match crate::control_log::load_for_summary(s, &meta.id) {
             Ok((_, log, notes)) => {
-                omitted.extend(notes);
+                if omitted.len() < 200 {
+                    omitted.extend(notes.into_iter().take(200 - omitted.len()));
+                }
                 let timeline = log.timeline();
                 if !timeline.turns.is_empty() {
                     let message =
@@ -586,8 +663,12 @@ pub async fn review(
         if activity.last_activity_at().is_none() || last.is_null() {
             without += 1;
         }
-        let holds = control_state::blockers(&doc);
         item["last_turn"] = last;
+        let doc = s.store.get(chat::COLLECTION, &tid).map_err(error)?;
+        let holds = doc
+            .as_ref()
+            .map(control_state::blockers)
+            .unwrap_or_default();
         item["pending_approval"] = json!(holds.pending_approval);
         item["pending_input"] = json!(holds.pending_input);
         item["manual_unsettle"] = json!(
@@ -600,12 +681,28 @@ pub async fn review(
         };
         candidates.push(item);
     }
-    let projects = projects(s, caller)?["projects"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let (_, scope_val, own) = scope(s, caller, None)?;
+    let workspaces = s.store.list("workspaces").map_err(error)?;
+    let mut visible_projects = Vec::new();
+    for project in s.store.list("projects").map_err(error)? {
+        let pid = project["project_id"].as_str().unwrap_or("");
+        if !scope_val.reaches_from(&own, pid) || !control::src_isolation_allows_project(s, caller, pid) {
+            continue;
+        }
+        let root = workspaces
+            .iter()
+            .find(|workspace| {
+                workspace["project_id"] == pid
+                    && workspace["settings"]["mode"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+            })
+            .map(|workspace| workspace["root_path"].clone())
+            .unwrap_or(Value::Null);
+        visible_projects.push(json!({"id":pid,"root":root}));
+    }
     let mut unattributed = Vec::new();
-    for project in &projects {
+    for project in &visible_projects {
         if let Some(root) = project["root"].as_str() {
             let path = std::path::PathBuf::from(root);
             if !cwds.contains(&path) {
@@ -651,6 +748,6 @@ pub async fn review(
         ));
     }
     Ok(
-        json!({"candidates":candidates,"collapsed":collapsed,"unattributed_dirty_worktrees":unattributed,"coverage":{"projects":projects.len(),"threads":total,"without_enough_data":without,"window_since":since},"redacted":redacted,"omitted":omitted}),
+        json!({"candidates":candidates,"collapsed":collapsed,"unattributed_dirty_worktrees":unattributed,"coverage":{"projects":visible_projects.len(),"threads":total,"without_enough_data":without,"window_since":since},"redacted":redacted,"omitted":omitted}),
     )
 }

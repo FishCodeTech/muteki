@@ -2,8 +2,7 @@
 
 import { ConversationRouteLink } from "@/components/conversation/ConversationNavigation";
 
-import dynamic from "next/dynamic";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { EngineLogo } from "./EngineLogo";
 import { cn } from "@/lib/cn";
 import { Button } from "@muteki/ui";
@@ -23,7 +22,7 @@ import { formatShare } from "@/lib/usageFormat";
 import { isDesktopWorkspaceActive } from "@/lib/desktopEnvironment";
 import styles from "./UsageDashboard.module.css";
 
-const UsageLedger = dynamic(() => import("./usage/UsageLedger").then(module => module.UsageLedger));
+const UsageLedger = lazy(() => import("./usage/UsageLedger").then(module => ({ default: module.UsageLedger })));
 const STORAGE_KEY = "muteki.usage.v2";
 const DEFAULT_ENGINES = ["codex", "claude", "cursor", "grok", "opencode", "pi", "kimi", "omp", "devin", "droid", "agy"];
 const ROLES: Record<string, string> = { worker: "Worker", assistant: "对话 Agent", reason: "Reason", titler: "标题 / 摘要", dispatch: "任务列表标题" };
@@ -226,7 +225,7 @@ export function UsageDashboard({ runId, competitionId, threadId, challenges = []
     {!limits && invalidDates ? <Callout tone="danger" role="alert">结束日期不能早于开始日期。</Callout> : null}
     {resource.error && resource.key === resourceKey ? <Callout tone="danger" role="alert">{resource.error}{data ? "。当前保留上次成功结果。" : ""}</Callout> : null}
     {!data && !resource.error && (limits || !invalidDates) ? <div className={styles.skeleton} role="status" aria-label="正在读取用量"><span className={styles.srOnly}>正在读取{limits ? "额度" : "用量"}…</span><Skeleton className="h-8 w-44" /><Skeleton className="h-60 w-full rounded-lg" /><Skeleton className="h-32 w-full rounded-lg" /></div> : null}
-    {summary && !limits ? <><div className={styles.contextBar}><p>{scope === "history" ? "原生记录与账户历史，按来源去重" : competitionId ? "包含失败、中断和重试；不含 Reason、标题和摘要" : "此 Muteki 实例的任务、对话及辅助调用"}</p><span>{summary.window.slots.length ? `${slotLabel(summary.window.slots[0])} — ${slotLabel(summary.window.slots[summary.window.slots.length - 1])} · ` : ""}更新于 {timestampLabel(summary.as_of)}</span></div><SummaryContent data={summary} metric={metric} scope={scope} />{scope === "muteki" ? <details className={styles.ledgerDisclosure} onToggle={event => setLedgerOpen(event.currentTarget.open)}><summary>查看调用账本与归属 <span>任务、题目、角色和执行批次</span></summary>{ledgerOpen ? <UsageLedger key={query} query={ledgerQuery} refresh={refresh + pricingRevision} competitionId={competitionId} challenges={challenges} allowImport={!scoped} onImport={() => setRefresh(value => value + 1)} /> : null}</details> : null}</> : null}
+    {summary && !limits ? <><div className={styles.contextBar}><p>{scope === "history" ? "原生记录与账户历史，按来源去重" : competitionId ? "包含失败、中断和重试；不含 Reason、标题和摘要" : "此 Muteki 实例的任务、对话及辅助调用"}</p><span>{summary.window.slots.length ? `${slotLabel(summary.window.slots[0])} — ${slotLabel(summary.window.slots[summary.window.slots.length - 1])} · ` : ""}更新于 {timestampLabel(summary.as_of)}</span></div><SummaryContent data={summary} metric={metric} scope={scope} />{scope === "muteki" ? <details className={styles.ledgerDisclosure} onToggle={event => setLedgerOpen(event.currentTarget.open)}><summary>查看调用账本与归属 <span>任务、题目、角色和执行批次</span></summary>{ledgerOpen ? <Suspense fallback={null}><UsageLedger key={query} query={ledgerQuery} refresh={refresh + pricingRevision} competitionId={competitionId} challenges={challenges} allowImport={!scoped} onImport={() => setRefresh(value => value + 1)} /></Suspense> : null}</details> : null}</> : null}
     {data && resource.key === resourceKey && resource.loading ? <p role="status">正在刷新，当前显示上次成功结果。</p> : null}
     {limitData && limits ? <UsageLimitsView data={limitData} /> : null}
   </section>;

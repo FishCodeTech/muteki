@@ -251,10 +251,16 @@ async fn stream(client: Client, base: String, password: String, tx: mpsc::Sender
                             }
                         }
                         frame.clear();
+                        if frame.capacity() > 256 * 1024 {
+                            frame.shrink_to(64 * 1024);
+                        }
                     } else {
                         frame.extend_from_slice(&line);
                         frame.push(b'\n');
                     }
+                }
+                if pending.capacity() > 256 * 1024 && pending.len() * 4 < pending.capacity() {
+                    pending.shrink_to(64 * 1024);
                 }
             }
         }
@@ -300,7 +306,7 @@ fn parse_form(form: &Value) -> Vec<UserInputQuestion> {
             {
                 return None;
             }
-            Some(UserInputQuestion { contract: Some(json!({"kind":if field["type"]=="multiselect" {"multi_select"}else if field["options"].as_array().is_some_and(|a|!a.is_empty()) {"single_select"}else{"free_text"},"required":field["required"].as_bool().unwrap_or(true),"allow_free_text":field["custom"]==true || field["options"].as_array().is_none_or(|a|a.is_empty()),"options":field["options"].as_array().into_iter().flatten().map(|option|json!({"value":option["value"],"label":option["label"].as_str().or_else(||option["value"].as_str()).unwrap_or(""),"description":option["description"]})).collect::<Vec<_>>(),"requested_schema":field.get("schema").cloned().unwrap_or(Value::Null)})),
+            Some(UserInputQuestion { contract: Some(json!({"kind":if field["type"]=="multiselect" {"multi_select"}else if field["options"].as_array().is_some_and(|a|!a.is_empty()) {"single_select"}else{"free_text"},"required":field["required"].as_bool().unwrap_or(true),"allow_free_text":field["custom"]==true || field["options"].as_array().is_none_or(|a|a.is_empty()),"options":field["options"].as_array().into_iter().flatten().map(|option|json!({"value":option["value"],"label":option["label"].as_str().or_else(||option["value"].as_str()).unwrap_or(""),"description":option["description"]})).collect::<Vec<_>>(),"requested_schema":field.get("schema").cloned().unwrap_or(Value::Null)})), 
                 id: id.to_owned(),
                 header: text(field, "title")
                     .or_else(|| text(form, "title"))
@@ -483,7 +489,7 @@ pub async fn start_opencode_v2(
         .await?;
     }
     let (cmd_tx, cmd_rx) = smol::channel::bounded(64);
-    let (evt_tx, evt_rx) = smol::channel::unbounded();
+    let (evt_tx, evt_rx) = smol::channel::bounded(512);
     if let Some(pid)=child.as_ref().and_then(|child|child.id()){let _=evt_tx.try_send(AgentEvent::ProcessStarted{pid});}
     emit(
         &evt_tx,
@@ -510,6 +516,9 @@ pub async fn start_opencode_v2(
         match state {
             Ok(mut state) => loop {
                 if let Some(command)=state.next_turn(){if !state.command(command).await{break;}}
+                while evt_tx.len() >= 450 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 tokio::select! {
                     command=cmd_rx.recv()=>{let Ok(command)=command else{break};if !state.command(command).await{break;}},
                     frame=stream_rx.recv()=>{let Some(frame)=frame else{break};if !state.frame(frame).await{break;}},

@@ -804,7 +804,7 @@ impl Capabilities {
     }
 
     fn allows_webview(&self, url: &UrlParts<'_>) -> bool {
-        matches!(url.scheme.as_str(), "http" | "https")
+        matches!(url.scheme.as_str(), "http" | "https" | "muteki-app")
             && self
                 .webview
                 .as_ref()

@@ -57,6 +57,7 @@ pub struct StartRequest {
     /// Host MCP servers the session may reach, already filtered to what this
     /// engine accepts.
     pub mcp_servers: Vec<agent::McpRegistration>,
+    pub extra_roots: Vec<PathBuf>,
 }
 
 /// What the session reported about itself after it started.
@@ -600,13 +601,20 @@ impl Pool {
                 }
             }
             NativeTransport::Provider(_) => {
+                let mut option_selections: Vec<_> = access.selections.iter().chain(&model_selections).cloned().collect();
+                if !request.extra_roots.is_empty() {
+                    option_selections.push(agent::OptionSelection {
+                        id: agent::WRITABLE_ROOTS_SELECTION.into(),
+                        value: json!(request.extra_roots),
+                    });
+                }
                 let options = SessionOptions {
                     cwd: request.cwd.clone(),
                     model: native_model.clone(),
                     resume: request.resume.clone().map(ResumeCursor),
                     fork: request.fork,
                     binary_path: Some(binary.path.clone()),
-                    option_selections: access.selections.iter().chain(&model_selections).cloned().collect(),
+                    option_selections,
                     mcp_servers: request.mcp_servers.clone(),
                     launch_env: LaunchEnv {
                         env: request.env.clone(),
@@ -785,6 +793,18 @@ pub fn attaches_mcp(adapter_id: &str) -> bool {
     })
 }
 
+pub fn attaches_extension_mcp(adapter_id: &str) -> bool {
+    transport(adapter_id).is_ok_and(|(_, adapter, _)| {
+        adapter.adapter_id == "pi.rpc"
+            && adapter.capability_gateway
+            && adapter.capabilities.agent_plugin
+    })
+}
+
+pub fn supports_mcp_gateway(adapter_id: &str) -> bool {
+    attaches_mcp(adapter_id) || attaches_extension_mcp(adapter_id)
+}
+
 pub fn instruction_channel(adapter_id: &str) -> &'static str {
     match adapter_id {
         "codex.app_server" => "codex_additional_context",
@@ -897,6 +917,7 @@ mod tests {
                 fork: false,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                extra_roots: Vec::new(),
             })
             .await
             .expect_err("a missing workspace cannot host a session");
@@ -923,6 +944,7 @@ mod tests {
                 fork: false,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                extra_roots: Vec::new(),
             })
             .await
             .expect_err("cursor.acp rejects auto mode");

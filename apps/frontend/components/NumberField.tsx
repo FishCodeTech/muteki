@@ -201,7 +201,7 @@ export function NumberField({
           onPointerLeave={stopHold}
           onPointerCancel={stopHold}
         >
-          <Icon name="chevronUp" size={10} />
+          <Icon name="chevronUp" size={12} />
         </button>
         <button
           type="button"
@@ -219,7 +219,7 @@ export function NumberField({
           onPointerLeave={stopHold}
           onPointerCancel={stopHold}
         >
-          <Icon name="chevronDown" size={10} />
+          <Icon name="chevronDown" size={12} />
         </button>
       </span>
     </div>

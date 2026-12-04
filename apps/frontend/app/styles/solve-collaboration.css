@@ -612,7 +612,7 @@
   height: 56px;
   border-radius: 12px;
 }
-.collab-coordinator-card.compact .collab-coordinator-avatar svg { width: 26px; height: 26px; }
+.collab-coordinator-card.compact .collab-coordinator-avatar svg { width: 24px; height: 24px; }
 .collab-coordinator-card.compact .collab-coordinator-identity {
   grid-column: 2;
   min-width: 0;

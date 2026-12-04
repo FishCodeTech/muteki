@@ -1,7 +1,6 @@
 "use client";
 
-import { useCallback, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import dynamic from "next/dynamic";
+import { lazy, Suspense, useCallback, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { cn } from "@/lib/cn";
 import { useT } from "@/lib/i18n";
 import { Icon } from "@muteki/ui";
@@ -29,7 +28,7 @@ import {
 } from "@/lib/reportMarkdown";
 
 export type EditorView = "edit" | "split" | "preview";
-const ReportTextEditor = dynamic(() => import("./ReportTextEditor").then((module) => module.ReportTextEditor), { ssr: false });
+const ReportTextEditor = lazy(() => import("./ReportTextEditor").then((module) => ({ default: module.ReportTextEditor })));
 const ISOLATED_PREVIEW_MIN_CHARS = 16 * 1024;
 
 const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files");
@@ -289,21 +288,23 @@ export function MarkdownEditor({
       <div className={cn("relative grid min-h-0 flex-1 grid-cols-1 grid-rows-1", view === "split" && "@[640px]:grid-cols-2 @max-[640px]:grid-rows-2")}>
         {showEditor && (
           <div className={cn("relative min-h-0 min-w-0", view === "split" && "border-cx-border-subtle @[640px]:border-r @max-[640px]:border-b")}>
-            <ReportTextEditor
-              inputRef={areaRef}
-              value={value}
-              centered={centered}
-              disabled={Boolean(disabled)}
-              onChange={onChange}
-              onKeyDown={onKeyDown}
-              onPaste={onPaste}
-              onDragOver={(event) => { if (hasImageFiles(event)) { event.preventDefault(); event.stopPropagation(); setFileDrag(true); } }}
-              onDragLeave={() => setFileDrag(false)}
-              onDrop={onDropFiles}
-              onScroll={scrollEditor}
-              placeholder={t("reports.editor.placeholder")}
-              label={t("reports.title")}
-            />
+            <Suspense fallback={null}>
+              <ReportTextEditor
+                inputRef={areaRef}
+                value={value}
+                centered={centered}
+                disabled={Boolean(disabled)}
+                onChange={onChange}
+                onKeyDown={onKeyDown}
+                onPaste={onPaste}
+                onDragOver={(event) => { if (hasImageFiles(event)) { event.preventDefault(); event.stopPropagation(); setFileDrag(true); } }}
+                onDragLeave={() => setFileDrag(false)}
+                onDrop={onDropFiles}
+                onScroll={scrollEditor}
+                placeholder={t("reports.editor.placeholder")}
+                label={t("reports.title")}
+              />
+            </Suspense>
             {fileDrag && (
               <div className="pointer-events-none absolute inset-2 grid place-items-center rounded-xl border-2 border-dashed border-cx-accent bg-cx-accent-soft text-cx-sm font-medium text-cx-accent">
                 <span className="inline-flex items-center gap-2"><Icon name="image" size={16} />{t("reports.editor.image")}</span>

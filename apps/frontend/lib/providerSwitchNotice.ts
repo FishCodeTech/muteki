@@ -75,3 +75,11 @@ export function runtimeHandoffNoticeUpdate(input: {
   if (label) return label;
   return `Runtime 会话已重建：Muteki 已向新 Session 注入当前分支历史（${included} 条）`;
 }
+
+export function threadMoveNotice(payload: Record<string, unknown> | undefined): string {
+  const row = payload || {};
+  const to = String(row.project_name || "").trim() || "新项目";
+  const cwd = String(row.cwd || "").trim();
+  const from = String(row.from_project_name || "").trim();
+  return `对话已移到「${to}」${cwd ? `，下次运行在 ${cwd} 继续` : ""}${from ? `；「${from}」的目录仍在此对话的访问范围内` : ""}。`;
+}

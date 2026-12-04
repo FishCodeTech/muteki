@@ -589,6 +589,12 @@ impl Broker {
                 "description":format!("{intro}\n\n{}{}",tool["description"].as_str().unwrap_or(""),extra),
                 "input_schema":schema}));
         }
+        rows.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
         if rows.is_empty() {
             let failure = fail("chat.computer.catalog_empty", "电脑操控服务没有列出 js/js_reset 工具");
             *self.catalog_failure.lock().await = Some((plugin.manifest.clone(), Instant::now(), failure));
@@ -890,6 +896,9 @@ impl Broker {
     pub async fn abort_turn(&self, thread_id: &str, turn_id: &str) {
         let (client, session) = {
             let mut inner = self.inner.lock().await;
+            if inner.aborted.len() >= 256 {
+                inner.aborted.clear();
+            }
             inner.aborted.insert((thread_id.to_owned(),turn_id.to_owned()));
             if inner.owner.as_ref() == Some(&(thread_id.to_owned(),turn_id.to_owned())) {
                 inner.owner = None;

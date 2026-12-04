@@ -760,7 +760,7 @@ export function ThreadRail({
     const menuKey = `folder:${f.id}`;
     const folderLabel = (
       <>
-        <span className="rail-folder-ico" aria-hidden="true"><Icon name={open ? "folderOpen" : "folder"} size={13} /></span>
+        <span className="rail-folder-ico" aria-hidden="true"><Icon name={open ? "folderOpen" : "folder"} size={14} /></span>
         <span className="rail-folder-text">
           {renamingFolder === f.id ? (
             <RenameInput
@@ -817,7 +817,7 @@ export function ThreadRail({
           )}
           <div className={`row-menu ${menuFor === menuKey ? "menu-open" : ""}`}>
             <FolderMenu
-              trigger={<Button className="dots" data-tooltip={t("rail.menu.moreActions")} aria-label={t("rail.menu.moreActions")} onClick={(event) => event.stopPropagation()}><Icon name="more" size={15} /></Button>}
+              trigger={<Button className="dots" data-tooltip={t("rail.menu.moreActions")} aria-label={t("rail.menu.moreActions")} onClick={(event) => event.stopPropagation()}><Icon name="more" size={16} /></Button>}
               open={menuFor === menuKey}
               contextPosition={contextPosition?.runId === menuKey ? contextPosition : null}
               section={f.section}
@@ -851,14 +851,14 @@ export function ThreadRail({
       <div className="rail-body">
         <div className="rail-top">
           <span className="rail-title">{t("rail.navTitle")}</span>
-          <Button className="rail-close" iconOnly variant="ghost" onClick={onClose} aria-label={t("rail.close")}><Icon name="x" size={15} /></Button>
+          <Button className="rail-close" iconOnly variant="ghost" onClick={onClose} aria-label={t("rail.close")}><Icon name="x" size={16} /></Button>
         </div>
         <Button className="newsolve" onClick={onNew}>
-          <span className="newsolve-icon" aria-hidden="true"><Icon name="plus" size={15} /></span>
+          <span className="newsolve-icon" aria-hidden="true"><Icon name="plus" size={16} /></span>
           <span>{t("rail.newSolve")}</span>
         </Button>
         <Button className={`newsolve railreports ${reportsActive ? "active" : ""}`} onClick={onOpenReports} aria-current={reportsActive ? "page" : undefined}>
-          <span className="newsolve-icon" aria-hidden="true"><Icon name="file" size={15} /></span>
+          <span className="newsolve-icon" aria-hidden="true"><Icon name="file" size={16} /></span>
           <span>{t("rail.reports")}</span>
         </Button>
 
@@ -879,7 +879,7 @@ export function ThreadRail({
               onClick={() => setQuery("")}
               data-tooltip={t("rail.searchClear")}
               aria-label={t("rail.searchClear")}
-            ><Icon name="x" size={13} /></Button>
+            ><Icon name="x" size={14} /></Button>
           )}
         </div>
 
@@ -922,7 +922,7 @@ export function ThreadRail({
               onClick={async () => {
                 const folder = await onAction({ kind: "newFolder", section: "recent" });
                 if (folder && typeof folder === "object" && "id" in folder) setRenamingFolder(folder.id);
-              }}><Icon name="folderPlus" size={15} /></Button>
+              }}><Icon name="folderPlus" size={16} /></Button>
           </div>
           {recentFolders.map(renderFolder)}
           <div data-rail-recent="true" className={`thread ${dropZone === "" ? "drop" : ""}`} {...dzProps("")}>
@@ -938,7 +938,7 @@ export function ThreadRail({
 
         {noMatches && (
           <div className="rail-noresult">
-            <span className="rail-noresult-ico" aria-hidden="true"><Icon name="search" size={18} /></span>
+            <span className="rail-noresult-ico" aria-hidden="true"><Icon name="search" size={16} /></span>
             <span className="rail-noresult-title">{t("rail.searchEmpty")}</span>
             <span className="rail-noresult-hint">{t("rail.searchEmptyHint")}</span>
           </div>
@@ -976,9 +976,9 @@ export function ThreadRail({
 
         <div className="rail-foot">
           <Button className="rail-workers-btn" onClick={onOpenSettings} aria-label={t("settings.open")} data-tooltip={t("rail.workersHint")}>
-            <Icon name="cpu" size={15} />
+            <Icon name="cpu" size={16} />
             <span className="rail-workers-label">{t("settings.open")}</span>
-            <Icon name="chevronRight" size={13} className="rail-workers-chev" />
+            <Icon name="chevronRight" size={14} className="rail-workers-chev" />
           </Button>
         </div>
       </div>
@@ -1217,7 +1217,7 @@ function RailRow({
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={(e) => { e.stopPropagation(); onToggleMenu(); clearMenuPointerSoon(); }}
-          ><Icon name="more" size={15} /></Button>
+          ><Icon name="more" size={16} /></Button>
           <RowMenu
               open={menuOpen}
               contextPosition={contextPosition}
@@ -1363,7 +1363,7 @@ function StatusIcon({ status, t, mode }: { status: RunStatus; t: (k: string) => 
   };
   return (
     <span className={`tk st-${status}`} aria-label={t(`rail.status.${status}`)}>
-      <Icon name={Object.hasOwn(icon, status) ? icon[status] : "help"} size={13} />
+      <Icon name={Object.hasOwn(icon, status) ? icon[status] : "help"} size={14} />
     </span>
   );
 }

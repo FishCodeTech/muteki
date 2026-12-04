@@ -52,14 +52,14 @@ export function ScheduledTasksPill({
               "hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]",
             )}
           >
-            <Icon name="timer" size={13} className="shrink-0 text-cx-accent" />
+            <Icon name="timer" size={14} className="shrink-0 text-cx-accent" />
             <span className="truncate">{label}</span>
-            <Icon name="chevronUp" size={13} className="shrink-0 text-cx-fg-4" />
+            <Icon name="chevronUp" size={14} className="shrink-0 text-cx-fg-4" />
           </button>
         )}
       >
         <p className="px-2 pb-1.5 pt-1 text-cx-xs leading-[18px] text-cx-fg-3">
-          Agent 在会话中为自己设定的唤醒。到点后它会自动开启新回合，无需你发送消息。
+          Agent 在会话中为自己设定的唤醒。到点后它会自动开启新一轮，无需你发送消息。
         </p>
         {unconfirmed ? (
           <div className="mx-1 mb-1.5 flex items-start gap-2 rounded-md bg-cx-bg-subtle px-2 py-1.5 text-cx-xs leading-[18px] text-cx-fg-3" data-testid="scheduled-tasks-unconfirmed">

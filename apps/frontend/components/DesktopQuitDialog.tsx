@@ -61,7 +61,7 @@ export function DesktopQuitDialog() {
       testId="desktop-quit-dialog"
       footer={<>
         <span className="mr-auto flex items-center gap-1.5 text-cx-xs text-cx-fg-3 max-sm:w-full">
-          <Icon name="power" size={13} />
+          <Icon name="power" size={14} />
           本机 Runner 将停止
         </span>
         <Button ref={cancelRef} variant="ghost" disabled={!!busy} loading={busy === "cancel"} onClick={() => void answer(false)}>

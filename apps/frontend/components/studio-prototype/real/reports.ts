@@ -6,6 +6,9 @@ import type { HistoryEntry } from "../records";
 import { randomUuid } from "@/lib/browserCrypto";
 import { postCommand, querySrc } from "../../src/reviewPrimitives";
 import { recordListAll, type DomainCtx, type RealDomain } from "./domain";
+import { docSections, draftToReport, normalizeTemplateId } from "./reportDraftNormalize";
+
+export { docSections, draftToReport, normalizeTemplateId };
 
 type Api = Record<string, unknown>;
 const text = (v: unknown) => (typeof v === "string" ? v : "");
@@ -73,28 +76,6 @@ async function recordHistory(ctx: DomainCtx, undo: { op: string; params?: Record
   await postCommand(ctx.taskId, "src.workbench.history.record", { entry: { ...payload, undo, domain: "reports" } });
 }
 
-function docSections(doc: Api): StudioReport["sections"] {
-  const rawSteps = Array.isArray(doc.steps) ? doc.steps : Array.isArray(doc.reproduction_steps) ? doc.reproduction_steps : [];
-  const steps = rawSteps.map((step) => typeof step === "string" ? step : text((step as Api)?.action)).filter(Boolean);
-  const cvss = (doc.cvss ?? {}) as Api;
-  return {
-    scopeAndTarget: text(doc.scope_and_target) || text(doc.scope) || text(doc.target),
-    preconditions: text(doc.preconditions) || "",
-    mechanism: text(doc.mechanism) || text(doc.overview),
-    normalVsActual: text(doc.normal_vs_actual) || [text(doc.normal_behavior), text(doc.actual_behavior)].filter(Boolean).join("\n"),
-    steps,
-    pocScript: text(doc.poc_script) || "",
-    pocVerified: doc.poc_verified === true,
-    confirmedImpact: text(doc.confirmed_impact) || text(doc.impact) || "",
-    conditionalImpact: text(doc.conditional_impact) || "",
-    counterEvidence: text(doc.counterevidence) || text(doc.counter_evidence) || text(doc.counterEvidence) || "",
-    cvssVector: text(doc.cvss_vector) || text(cvss.vector),
-    cvssScore: num(doc.cvss_score ?? cvss.score),
-    remediation: text(doc.remediation) || "",
-    limitations: text(doc.limitations) || "",
-  };
-}
-
 const SECTION_DOC_KEYS: Record<string, string> = {
   scopeAndTarget: "scope_and_target",
   preconditions: "preconditions",
@@ -151,14 +132,14 @@ function frozenToReport(row: Api, ledger: Api | undefined, audit: Api[], project
     version: num(row.version) || num(row.report_seq) || 1,
     status: row.lifecycle === "superseded" ? "superseded" : "frozen",
     supersedesReportId: text(row.supersedes) || undefined,
-    templateId: (text(typeof row.template === "string" ? row.template : (row.template as Api)?.id) || "general_src") as ReportTemplateId,
+    templateId: normalizeTemplateId(row.template),
     createdAt: iso(row.frozen_at) || iso(row.created_at), updatedAt: iso(row.frozen_at) || iso(row.created_at),
     frozenAt: iso(row.frozen_at) || undefined, frozenBy: text(row.actor_id) || undefined,
     targetVersion: text(row.target_version) || text(doc.target_version) || "",
     scopeRef: text((row.authorization_snapshot as Api)?.record_id) || "",
     planRef: text((row.plan_snapshot as Api)?.record_id) || "",
     readiness: (text((row.review as Api)?.readiness) || "RED") as ReadinessLevel,
-    sections: docSections(doc),
+    sections: docSections(doc, row),
     evidenceIds: collectFrozenEvidenceIds(row, doc),
     materialGaps: ((row.review as Api)?.missing as string[]) ?? [],
     strangerChecklist: [],
@@ -176,30 +157,6 @@ function frozenToReport(row: Api, ledger: Api | undefined, audit: Api[], project
       auditTrail: audit.map((a) => ({ at: iso(a.at) || iso(a.created_at), by: text(a.actor_id), fromStatus: text(a.from_status), toStatus: text(a.status), note: text(a.notes) })),
     },
   } as StudioReport;
-}
-
-function draftToReport(row: Api, projectId: string): StudioReport {
-  return {
-    id: text(row.draft_id), projectId, findingId: text(row.finding_id),
-    title: text(row.title) || "未命名草稿",
-    target: text(row.target),
-    evidenceExchangeId: text(row.evidence_exchange_id),
-    draftSummary: text(row.summary),
-    draftReviewNote: text(row.review_note),
-    version: num(row.version) || 1, status: "draft",
-    supersedesReportId: text(row.base_report_id) || text(row.supersedes) || undefined,
-    templateId: (text(row.template_id) || "general_src") as ReportTemplateId,
-    createdAt: iso(row.created_at) || iso(row.updated_at), updatedAt: iso(row.updated_at),
-    targetVersion: text(row.target_version) || "",
-    scopeRef: text(row.scope_ref), planRef: text(row.plan_ref),
-    readiness: (text(row.readiness) || "RED") as ReadinessLevel,
-    sections: docSections((row.sections ?? {}) as Api),
-    evidenceIds: (row.evidence_ids as string[]) ?? [],
-    materialGaps: (row.material_gaps as string[]) ?? [],
-    strangerChecklist: [],
-    submission: { status: "not_submitted", externalTicketId: "", platformName: "", rewardStatus: "none", rewardCurrency: "CNY", notes: "", auditTrail: [] },
-    _revision: num(row.revision),
-  } as unknown as StudioReport;
 }
 
 function feedbackToItem(row: Api, projectId: string): StudioPlatformFeedback {

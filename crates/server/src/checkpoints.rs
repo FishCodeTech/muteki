@@ -312,6 +312,35 @@ pub async fn dirty_files(root: &str) -> Result<(bool, Vec<String>), CheckpointEr
     Ok((!files.is_empty(), files))
 }
 
+pub async fn purge_thread(root: &str, thread_id: &str) -> Result<usize, CheckpointError> {
+    if !safe_id(thread_id) {
+        return Ok(0);
+    }
+    let Some(scope) = scope(root).await? else {
+        return Ok(0);
+    };
+    let prefix = format!("{REF_PREFIX}/{thread_id}/");
+    let listed = git(&scope.top, &["for-each-ref", "--format=%(refname)", &prefix], None, None, true)
+        .await?
+        .stdout;
+    let refs: Vec<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(&prefix))
+        .collect();
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut stdin_buf = String::new();
+    for reference in &refs {
+        stdin_buf.push_str("delete ");
+        stdin_buf.push_str(reference);
+        stdin_buf.push('\n');
+    }
+    git(&scope.top, &["update-ref", "--stdin"], None, Some(stdin_buf), true).await?;
+    Ok(refs.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

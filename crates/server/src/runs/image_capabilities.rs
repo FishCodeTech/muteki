@@ -9,11 +9,43 @@ async fn docker(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| e.to_string())
 }
 
-static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<Value>>>> =
+const MAX_IMAGE_CAPABILITIES_CACHE: usize = 128;
+
+#[derive(Default)]
+struct ImageCapabilitiesCache {
+    entries: std::collections::HashMap<String, (Option<Value>, u64)>,
+    tick: u64,
+}
+
+impl ImageCapabilitiesCache {
+    fn get(&mut self, key: &str) -> Option<Option<Value>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.saturating_add(1);
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: String, value: Option<Value>) {
+        self.tick = self.tick.saturating_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_IMAGE_CAPABILITIES_CACHE {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.entries.insert(key, (value, self.tick));
+    }
+}
+
+static CACHE: std::sync::LazyLock<std::sync::Mutex<ImageCapabilitiesCache>> =
     std::sync::LazyLock::new(Default::default);
 /// Build-time manifest of an immutable image ID, cached for the process lifetime.
 pub(crate) async fn cached(image_id: &str) -> Result<Option<Value>, String> {
-    if let Some(value) = CACHE.lock().unwrap().get(image_id) { return Ok(value.clone()); }
+    if let Some(value) = CACHE.lock().unwrap().get(image_id) { return Ok(value); }
     let value = manifest(image_id).await?;
     if image_id.starts_with("sha256:") { CACHE.lock().unwrap().insert(image_id.to_owned(), value.clone()); }
     Ok(value)

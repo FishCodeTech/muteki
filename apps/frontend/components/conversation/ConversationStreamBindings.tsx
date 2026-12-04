@@ -73,7 +73,7 @@ export function ConversationStreamRightPanel({
   stream,
   ...props
 }: Omit<StreamBinding, "streamThreadId"> & Omit<RightPanelProps, "events" | "tools">) {
-  const { events } = useConversationStream(stream, props.view.thread.thread_id);
+  const { events } = useConversationStream(stream, props.view?.thread.thread_id);
   const tools = useMemo(() => conversationPanelTools(events, props.view), [events, props.view]);
   return <RightPanel {...props} events={events} tools={tools} />;
 }

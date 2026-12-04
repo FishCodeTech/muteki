@@ -106,6 +106,65 @@ pub fn page(
         "oldest_message_id":oldest["message_id"],"newest_message_id":newest["message_id"]});
 }
 
+const STREAM_SNAPSHOT_MAX_COMPLETED_TOOLS: usize = 64;
+const STREAM_SNAPSHOT_SUMMARY_TAIL_TOOLS: usize = 16;
+
+pub fn compact_stream_snapshot(snapshot: &mut Value) {
+    let running_turn = snapshot["state"]["running_turn_id"]
+        .as_str()
+        .map(str::to_owned);
+    let visible_turns: std::collections::HashSet<String> = snapshot["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| turn["turn_id"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(tools) = snapshot["tools"].as_array_mut() {
+        let mut retained = Vec::with_capacity(tools.len().min(STREAM_SNAPSHOT_MAX_COMPLETED_TOOLS + 16));
+        let mut completed_indices = Vec::new();
+        for tool in tools.drain(..) {
+            let is_running = tool["status"] == "running";
+            let in_running_turn = running_turn
+                .as_deref()
+                .is_some_and(|rt| tool["turn_id"].as_str() == Some(rt));
+            let in_visible_turn = tool["turn_id"]
+                .as_str()
+                .is_some_and(|tid| visible_turns.contains(tid));
+            if is_running || in_running_turn || in_visible_turn {
+                if !is_running && !in_running_turn {
+                    completed_indices.push(retained.len());
+                }
+                retained.push(tool);
+            }
+        }
+        if completed_indices.len() > STREAM_SNAPSHOT_MAX_COMPLETED_TOOLS {
+            let drop_count = completed_indices.len() - STREAM_SNAPSHOT_MAX_COMPLETED_TOOLS;
+            let drop_set: std::collections::HashSet<usize> =
+                completed_indices.into_iter().take(drop_count).collect();
+            let mut idx = 0usize;
+            retained.retain(|_| {
+                let keep = !drop_set.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+        let total = retained.len();
+        let summary_cutoff = total.saturating_sub(STREAM_SNAPSHOT_SUMMARY_TAIL_TOOLS);
+        for (idx, tool) in retained.iter_mut().enumerate() {
+            let is_running = tool["status"] == "running";
+            let in_running_turn = running_turn
+                .as_deref()
+                .is_some_and(|rt| tool["turn_id"].as_str() == Some(rt));
+            if !is_running && !in_running_turn && idx < summary_cutoff {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.remove("output_summary");
+                }
+            }
+        }
+        *tools = retained;
+    }
+}
+
 fn statistics<'a>(turns: impl Iterator<Item = &'a Value>) -> Value {
     fn millis(value: &Value) -> Option<i64> {
         chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok().map(|t| t.timestamp_millis())
@@ -161,8 +220,59 @@ pub fn timeline(value: &Value, limit: usize) -> Value {
     project(value, Some(limit))
 }
 
+fn version_chains(turns: &[Value]) -> std::collections::HashMap<String, Value> {
+    use std::collections::HashMap;
+    let parents: HashMap<&str, &str> = turns
+        .iter()
+        .filter_map(|turn| Some((turn["turn_id"].as_str()?, turn["retry_of_turn_id"].as_str()?)))
+        .collect();
+    let root = |id: &str| {
+        let mut current = id;
+        for _ in 0..turns.len() {
+            match parents.get(current) {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        current.to_owned()
+    };
+    let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
+    for turn in turns {
+        let Some(id) = turn["turn_id"].as_str() else { continue };
+        let superseded = turn["status"] == "superseded";
+        if superseded && turn["original_status"] != "completed" {
+            continue;
+        }
+        groups.entry(root(id)).or_default().push(turn);
+    }
+    let mut chains = HashMap::new();
+    for mut members in groups.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by_key(|turn| turn["seq"].as_i64().unwrap_or(0));
+        let versions: Vec<Value> = members
+            .iter()
+            .map(|turn| {
+                let superseded = turn["status"] == "superseded";
+                let mut item = select(turn, &["turn_id", "seq", "kind", "created_at", "completed_at"]);
+                item["status"] = if superseded { turn["original_status"].clone() } else { turn["status"].clone() };
+                item["live"] = json!(!superseded);
+                item
+            })
+            .collect();
+        for turn in &members {
+            if turn["status"] != "superseded" && let Some(id) = turn["turn_id"].as_str() {
+                chains.insert(id.to_owned(), json!(versions));
+            }
+        }
+    }
+    chains
+}
+
 fn project(value: &Value, limit: Option<usize>) -> Value {
     let raw_turns = value["turns"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let version_chains = version_chains(raw_turns);
     let superseded_ids: std::collections::HashSet<_> = raw_turns.iter()
         .filter(|turn| turn["status"] == "superseded")
         .filter_map(|turn| turn["turn_id"].as_str())
@@ -273,6 +383,9 @@ fn project(value: &Value, limit: Option<usize>) -> Value {
                     "historical",
                 ],
             );
+            if let Some(versions) = turn["turn_id"].as_str().and_then(|id| version_chains.get(id)) {
+                result["versions"] = versions.clone();
+            }
             if let Some(delivery) = turn.get("context_delivery") {
                 if limit.is_none() {
                     result["context_delivery"] = delivery.clone();
@@ -378,6 +491,12 @@ fn project(value: &Value, limit: Option<usize>) -> Value {
                 ],
             );
             row["runtime"] = runtime(&item["runtime"]);
+            if !row["attachments"].is_array() {
+                row["attachments"] = json!([]);
+            }
+            if !row["capability_refs"].is_array() {
+                row["capability_refs"] = json!([]);
+            }
             row
         })
         .collect();
@@ -412,4 +531,52 @@ fn project(value: &Value, limit: Option<usize>) -> Value {
             .max(value["event_seq"].as_u64().unwrap_or(0)),
         "event_watermark":value["event_watermark"].as_u64().unwrap_or(0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_stream_snapshot_bounds_completed_tools_and_strips_old_summaries() {
+        let mut tools = Vec::new();
+        for i in 0..200 {
+            tools.push(json!({
+                "tool_id": format!("old-{i}"),
+                "turn_id": "t-visible",
+                "name": "read",
+                "status": "completed",
+                "output_summary": "x".repeat(1000)
+            }));
+        }
+        tools.push(json!({
+            "tool_id": "hidden-turn-tool",
+            "turn_id": "t-hidden",
+            "name": "read",
+            "status": "completed",
+            "output_summary": "hidden"
+        }));
+        tools.push(json!({
+            "tool_id": "live-tool",
+            "turn_id": "t-running",
+            "name": "shell",
+            "status": "running",
+            "output_summary": "live output"
+        }));
+        let mut snap = json!({
+            "state": { "running_turn_id": "t-running" },
+            "turns": [
+                { "turn_id": "t-visible" },
+                { "turn_id": "t-running" }
+            ],
+            "tools": tools
+        });
+        compact_stream_snapshot(&mut snap);
+        let retained = snap["tools"].as_array().unwrap();
+        assert_eq!(retained.len(), STREAM_SNAPSHOT_MAX_COMPLETED_TOOLS + 1);
+        assert!(retained.iter().all(|t| t["tool_id"] != "hidden-turn-tool"));
+        assert!(retained.first().unwrap().get("output_summary").is_none());
+        let live = retained.iter().find(|t| t["tool_id"] == "live-tool").unwrap();
+        assert_eq!(live["output_summary"], "live output");
+    }
 }

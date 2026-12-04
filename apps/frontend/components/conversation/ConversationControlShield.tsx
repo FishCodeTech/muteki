@@ -43,29 +43,72 @@ export function ConversationControlShield({
 }) {
   const activeThread = useRef(threadId);
   activeThread.current = threadId;
+  const abortRef = useRef<AbortController | null>(null);
+  const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastFetchedAtRef = useRef(0);
   const [state, setState] = useState<ControlThreadGrant | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
 
   const refresh = useCallback(async () => {
     if (!threadId) return;
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    lastFetchedAtRef.current = Date.now();
     setLoading(true);
     try {
-      const next = await fetchControlThread(threadId);
-      if (activeThread.current === threadId) setState(next);
+      const next = await fetchControlThread(threadId, controller.signal);
+      if (!controller.signal.aborted && activeThread.current === threadId) setState(next);
     } catch {
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (!controller.signal.aborted && activeThread.current === threadId) setLoading(false);
     }
   }, [threadId]);
 
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    lastFetchedAtRef.current = 0;
     setState(null);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (throttleTimerRef.current !== null) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = null;
+      }
+    };
   }, [threadId]);
 
   useEffect(() => {
     if (!threadId) return;
-    void refresh();
+    if (lastFetchedAtRef.current === 0) {
+      void refresh();
+      return;
+    }
+    const elapsed = Date.now() - lastFetchedAtRef.current;
+    const delay = Math.max(250, 1500 - elapsed);
+    if (throttleTimerRef.current !== null) clearTimeout(throttleTimerRef.current);
+    throttleTimerRef.current = setTimeout(() => {
+      throttleTimerRef.current = null;
+      void refresh();
+    }, delay);
+    return () => {
+      if (throttleTimerRef.current !== null) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = null;
+      }
+    };
   }, [threadId, watermark, refresh]);
 
   useEffect(() => {
@@ -81,11 +124,11 @@ export function ConversationControlShield({
     state?.lifecycle?.settled || state?.lifecycle?.follow_up || state?.lifecycle?.snoozed_until,
   );
   const hasContent = hasLifecycleFlag
-    || Boolean(state?.settle_suggestion && !state.lifecycle.settled)
+    || Boolean(state?.settle_suggestion && !state.lifecycle?.settled)
     || Boolean(state?.self_settle)
     || Boolean(state?.references?.length)
     || Boolean(state?.review);
-  const needsAttention = hasSelfSettle || (state?.references.length ?? 0) > 0 || Boolean(state?.review) || hasLifecycleFlag;
+  const needsAttention = hasSelfSettle || (state?.references?.length ?? 0) > 0 || Boolean(state?.review) || hasLifecycleFlag;
 
   const handleCancelSelfSettle = async () => {
     setBusy("cancel_settle");
@@ -179,10 +222,10 @@ export function ConversationControlShield({
               </div>
             ) : null}
 
-            {state.settle_suggestion && !state.lifecycle.settled ? (
+            {state.settle_suggestion && !state.lifecycle?.settled ? (
               <div className="flex flex-col gap-2 rounded-xl border border-cx-accent-line bg-cx-accent-soft/45 p-2.5">
                 <div className="flex items-start gap-1.5">
-                  <Icon name="checkCircle" size={13} className="mt-[3px] shrink-0 text-cx-accent" />
+                  <Icon name="checkCircle" size={14} className="mt-[3px] shrink-0 text-cx-accent" />
                   <div className="min-w-0">
                     <div className="text-cx-xs font-semibold text-cx-fg">可以收尾这个线程</div>
                     <div className="text-cx-xs leading-4 text-cx-fg-3">
@@ -260,7 +303,7 @@ export function ConversationControlShield({
                             </span>
                           ) : null}
                         </div>
-                        {ref.anchors.length > 0 ? (
+                        {Array.isArray(ref.anchors) && ref.anchors.length > 0 ? (
                           <div className="truncate font-mono text-cx-2xs text-cx-fg-4">
                             {ref.anchors.join(", ")}
                           </div>

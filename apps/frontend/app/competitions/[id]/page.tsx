@@ -2,7 +2,7 @@
 
 
 import { useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams } from "@/lib/navigation";
 import { CompetitionWorkspace } from "@/components/CompetitionWorkspace";
 import type { CompetitionInfo } from "@/lib/competition-events";
 import { fetchCompetitions } from "@/lib/useCompetition";

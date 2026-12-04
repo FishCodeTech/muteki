@@ -572,7 +572,7 @@ export function CapabilityManagement({ hideIntro = false }: { hideIntro?: boolea
                         <div className="cap-service-card-head">
                           <div className="cap-service-card-brand">
                             <span className="cap-service-card-icon">
-                              <Icon name="network" size={18} />
+                              <Icon name="network" size={16} />
                             </span>
                             <div>
                               <h4 className="cap-service-card-title">{server.name}</h4>
@@ -621,7 +621,7 @@ export function CapabilityManagement({ hideIntro = false }: { hideIntro?: boolea
                           <div className="cap-service-card-head">
                             <div className="cap-service-card-brand">
                               <span className="cap-service-card-icon">
-                                <Icon name="terminal" size={18} />
+                                <Icon name="terminal" size={16} />
                               </span>
                               <div>
                                 <h4 className="cap-service-card-title">{skill.name}</h4>
@@ -703,7 +703,7 @@ export function CapabilityManagement({ hideIntro = false }: { hideIntro?: boolea
                           className={`cap-injection-chip ${item.supported ? "supported" : ""}`}
                           data-tooltip={`来源：${item.source}`}
                         >
-                          <Icon name={item.supported ? "check" : "x"} size={10} />
+                          <Icon name={item.supported ? "check" : "x"} size={12} />
                           <span>{INJECTION_NAMES[item.kind] || item.kind}</span>
                         </span>
                       ))}

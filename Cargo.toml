@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/server", "crates/desktop"]
+members = ["crates/server", "crates/desktop", "crates/channel"]
 default-members = ["crates/server"]
 exclude = ["vendor/upstream-tcode", "vendor/upstream-nsh"]
 resolver = "3"

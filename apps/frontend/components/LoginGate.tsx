@@ -5,6 +5,7 @@ import { Button, Checkbox, IconButton, Spinner, TextField } from "@muteki/ui";
 import { checkAuth, login, onAuthRequired, currentAuthGeneration, currentAuthPersistenceWarning, currentAuthNotice, currentServiceOrigin, isNativeAuth } from "@/lib/serviceAuth";
 import { useT, useLang } from "@/lib/i18n";
 import { MutekiLogo } from "@/components/MutekiLogo";
+import { useDesktopChrome } from "@/components/DesktopConnection";
 
 import { isDesktopRemote } from "@/lib/desktopEnvironment";
 
@@ -28,10 +29,12 @@ function rememberAuth(authenticated: boolean, authRequired: boolean, expiresAt: 
 export function LoginGate({ children, onAuthStateChange }: { children: React.ReactNode; onAuthStateChange?: (open: boolean) => void }) {
   const t = useT();
   const { lang } = useLang(); const en = lang === "en";
+  const desktopChrome = useDesktopChrome();
+  const isAndroid = desktopChrome?.platform === "android";
   const [ownsNotifications, setOwnsNotifications] = useState(false);
   useEffect(() => { setOwnsNotifications(!isDesktopRemote()); }, []);
   const [remember, setRemember] = useState(true);
-  const [connectionOrigin, setConnectionOrigin] = useState("");
+  const [connectionOrigin, setConnectionOrigin] = useState(() => (typeof window !== "undefined" ? currentServiceOrigin() : ""));
   const [phase, setPhase] = useState<AuthPhase>(() => (snapshotIsOpen() ? "open" : "checking"));
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -103,7 +106,7 @@ export function LoginGate({ children, onAuthStateChange }: { children: React.Rea
           rememberAuth(verified.authenticated, authRequired, verified.expiresAt);
           setExpiresAt(verified.expiresAt);
           setPhase(verified.authenticated ? "open" : "locked");
-          if (!verified.authenticated) setError(isNativeAuth() ? "桌面会话未能建立，请重新连接后重试。" : "浏览器未能保存登录，请允许本站使用 Cookie 后重试。");
+          if (!verified.authenticated) setError(isNativeAuth() ? (isAndroid ? "远程会话未能建立，请重新连接后重试。" : "桌面会话未能建立，请重新连接后重试。") : "浏览器未能保存登录，请允许本站使用 Cookie 后重试。");
         } else {
           setError(t("login.error"));
         }
@@ -113,7 +116,7 @@ export function LoginGate({ children, onAuthStateChange }: { children: React.Rea
         setBusy(false);
       }
     },
-    [password, remember, t]
+    [isAndroid, password, remember, t]
   );
 
   if (phase === "open") return <>{currentAuthPersistenceWarning() ? <div role="status" className="cx-root border-b border-cx-border-subtle px-4 py-2 text-cx-sm text-cx-fg-2">{currentAuthPersistenceWarning()}</div> : null}{ownsNotifications ? <Suspense fallback={null}><NotificationInbox /></Suspense> : null}{children}</>;
@@ -132,6 +135,7 @@ export function LoginGate({ children, onAuthStateChange }: { children: React.Rea
           : phase === "unavailable" ? <div className="login-gate-unavailable">
             <p role="alert" className="login-gate-error">{error}</p>
             <Button variant="secondary" size="lg" onClick={() => { setError(""); setPhase("checking"); void verify(); }}>{en ? "Retry connection" : "重新校验连接"}</Button>
+            {desktopChrome?.native ? <Button variant="ghost" size="lg" onClick={desktopChrome.configure}>{en ? "Switch server" : "切换远程服务"}</Button> : null}
           </div>
             : <form className="login-gate-form" aria-busy={busy} noValidate onSubmit={submit}>
               {currentAuthNotice() ? <p role="status" className="login-gate-notice">{currentAuthNotice()}</p> : null}
@@ -139,14 +143,19 @@ export function LoginGate({ children, onAuthStateChange }: { children: React.Rea
                 placeholder={en ? "Enter your access password" : "输入访问密码"} value={password}
                 onChange={event => { setPassword(event.target.value); if (error) setError(""); }} disabled={busy}
                 aria-describedby={error ? "login-error" : undefined} invalid={Boolean(error)} />
-              {error ? <p id="login-error" role="alert" className="login-gate-error">{error}</p> : null}
+              <p id="login-error" role={error ? "alert" : undefined} aria-live="polite" className={error ? "login-gate-error" : "login-gate-error login-gate-error-empty"}>
+                {error || "\u00A0"}
+              </p>
               <Checkbox checked={remember} onCheckedChange={setRemember} disabled={busy} label={en ? "Remember sign-in on this device" : "在这台设备上记住登录"} />
               <Button type="submit" variant="primary" size="lg" className="w-full" loading={busy} disabled={busy}>{busy ? t("login.checking") : (en ? "Sign in" : "登录")}</Button>
             </form>}
         <footer className="login-gate-service">
           <div><span>{en ? "Connected service" : "当前服务"}</span><span title={connectionOrigin}>{connectionOrigin}</span></div>
-          {phase !== "unavailable" ? <IconButton icon="refresh" size="sm" label={en ? "Retry connection" : "重新校验连接"}
-            disabled={busy || phase === "checking"} onClick={() => { setError(""); setPhase("checking"); void verify(); }} /> : null}
+          <div className="login-gate-service-actions">
+            {desktopChrome?.native ? <Button variant="ghost" size="sm" disabled={busy} onClick={desktopChrome.configure}>{en ? "Switch" : "切换服务"}</Button> : null}
+            {phase !== "unavailable" ? <IconButton icon="refresh" size="sm" label={en ? "Retry connection" : "重新校验连接"}
+              disabled={busy || phase === "checking"} onClick={() => { setError(""); setPhase("checking"); void verify(); }} /> : null}
+          </div>
         </footer>
       </section>
     </div>

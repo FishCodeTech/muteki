@@ -44,6 +44,7 @@ pub(super) fn finish(state:&AppState,run:&str,generation:u64,solver:Option<&str>
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_projected(state:&AppState,run:&str,generation:u64,solver:Option<&str>,solved:bool,reason:&str,detail:Option<&str>,projection:Option<(&Value,&Value)>)->Result<(),String>{
+    super::flush_run_events(state, run);
     let legacy_key=crate::runner::canonical_digest(json!([run,generation]))?;
     let receipt=state.store.document_scope(||->Result<Value,String>{
         let mut doc=state.store.get("runs",run).map_err(|e|e.to_string())?.ok_or("Run missing at terminal transition")?;

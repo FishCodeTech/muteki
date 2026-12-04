@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/cn";
 import { type RunReport } from "@/lib/reports";
@@ -89,7 +89,7 @@ export function GenerationBanner({
           }
         >
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5" title={t("reports.gen.leaveOk")}>
-            <Icon name="loader" size={13} className="cx-spin" />
+            <Icon name="loader" size={14} className="cx-spin" />
             {generation.state === "running" && (
               <span className="tabular-nums">{fmtElapsed(elapsed)}</span>
             )}
@@ -128,7 +128,7 @@ export function GenerationBanner({
                   className="inline-flex items-center gap-1 text-cx-fg-4 underline decoration-dotted underline-offset-2"
                   onClick={() => setDetailOpen((v) => !v)}
                 >
-                  <Icon name="chevronDown" size={11} className={cn("transition-transform", detailOpen && "rotate-180")} />
+                  <Icon name="chevronDown" size={12} className={cn("transition-transform", detailOpen && "rotate-180")} />
                   {t("reports.err.detail")}
                 </button>
                 {detailOpen && (

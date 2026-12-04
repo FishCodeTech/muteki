@@ -740,7 +740,8 @@ struct Account {
 /// Whether a stored account has login material, and whether that material is
 /// only an API key (which carries no subscription windows).
 pub(crate) fn stored_material(state_dir: &FsPath, id: &str, row: &Value) -> (bool, bool) {
-    let base = state_dir.join("imported-credentials/accounts").join(id);
+    let base = crate::account_material::base(state_dir, id, row)
+        .unwrap_or_else(|_| state_dir.join("imported-credentials/accounts").join(id));
     let text = |key: &str| row[key].as_str().is_some_and(|s| !s.trim().is_empty());
     let login = ["codex-home", "grok-home", "kimi-home"].iter().any(|d| base.join(d).is_dir())
         || base.join("CLAUDE_CODE_OAUTH_TOKEN").is_file()

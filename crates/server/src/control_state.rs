@@ -183,7 +183,7 @@ pub fn meta(s: &AppState, doc: &Value) -> Result<SessionMeta, Value> {
     let ctrl = control::thread_doc(s, id).map_err(|(_, b)| b.0["error"].clone())?;
     let life = control::read_lifecycle(&ctrl);
     let line = &thread["state"]["lineage"];
-    let cwd = crate::native_chat::session_cwd(s, doc, id)
+    let cwd = crate::native_chat::session_cwd_path(s, doc, id)
         .map_err(|error| json!({"code":error.code,"message":error.message}))?;
     let adapter = doc["runtime"]["adapter_id"].as_str().unwrap_or("");
     let engine = crate::agent_runtime::descriptors::for_adapter(adapter)
@@ -206,7 +206,12 @@ pub fn meta(s: &AppState, doc: &Value) -> Result<SessionMeta, Value> {
         value["follow_up"] = json!({"since":seconds(&ctrl["follow_up_since"]).unwrap_or(0),"note":life.follow_up_note});
     }
     let report = &thread["state"]["subagent_report"];
-    if let Some(state) = report["state"].as_str() {
+    if let Some(raw_state) = report["state"].as_str() {
+        let state = match raw_state {
+            "none" | "expected" | "reported" | "unreported" | "failed" => raw_state,
+            "interrupted" | "cancelled" => "failed",
+            _ => "none",
+        };
         value["expectation"] = json!({"state":state,"opened_at":seconds(&report["opened_at"]).unwrap_or(0),"reminded":report["reminded"].as_bool().unwrap_or(false),"delivered_item":report["delivered_report_id"],"undelivered":crate::control_subagents::pending_text(doc)});
     }
     if line["isolation"] == "worktree" {

@@ -69,7 +69,7 @@ export function ComposerGoalStrip({
       aria-label={`目标 · ${label}`}
       data-testid="composer-goal-strip"
     >
-      <Icon name="target" size={13} className="shrink-0 text-cx-accent" />
+      <Icon name="target" size={14} className="shrink-0 text-cx-accent" />
       <Badge tone={STATUS_TONE[status] || "neutral"}>{label}</Badge>
       <div className="min-w-0 flex-1">
         <p className="truncate text-cx-sm leading-5 text-cx-fg-2" title={goal.objective}>{goal.objective || "目标"}</p>

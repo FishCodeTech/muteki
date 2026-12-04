@@ -128,15 +128,14 @@ export function AgentActivityDock({ threadId, running }: { threadId: string; run
       )}
     >
       {pictures[item.key] ? (
-        // eslint-disable-next-line @next/next/no-img-element
         <img src={pictures[item.key]} alt="" draggable={false} className="size-full object-cover object-top" />
       ) : (
         <span className="grid size-full place-items-center text-cx-fg-4">
-          <Icon name={item.kind === "computer" ? "monitor" : "globe"} size={22} />
+          <Icon name={item.kind === "computer" ? "monitor" : "globe"} size={20} />
         </span>
       )}
       <span className="absolute inset-x-1.5 bottom-1.5 flex min-w-0 items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--cx-bg)_86%,transparent)] px-1.5 py-0.5 text-cx-2xs text-cx-fg-2 backdrop-blur-sm">
-        <Icon name={item.kind === "computer" ? "monitor" : "globe"} size={11} className="shrink-0 text-cx-fg-3" />
+        <Icon name={item.kind === "computer" ? "monitor" : "globe"} size={12} className="shrink-0 text-cx-fg-3" />
         <span className="truncate">{itemTitle(item)}</span>
       </span>
     </button>
@@ -152,7 +151,7 @@ export function AgentActivityDock({ threadId, running }: { threadId: string; run
       <div className="pointer-events-auto flex items-center gap-0.5 rounded-full ring-1 ring-cx-ring bg-cx-elevated px-1 shadow-cx-xs">
         <span className="px-1.5 text-cx-xs text-cx-fg-3">{items.length} 个正在使用</span>
         <IconButton icon={expanded ? "chevronUp" : "chevronDown"} label={expanded ? "收起" : "展开全部"} size="xs" onClick={() => setExpanded((value) => !value)} />
-        <IconButton icon="x" label="本回合不再显示" size="xs" onClick={() => setDismissed(turn)} />
+        <IconButton icon="x" label="本轮不再显示" size="xs" onClick={() => setDismissed(turn)} />
       </div>
       {expanded ? (
         <div className="pointer-events-auto flex max-h-[calc(100vh-180px)] flex-col gap-2 overflow-y-auto pb-1">

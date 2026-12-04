@@ -1,376 +1,75 @@
 "use client";
 
-import type { CSSProperties } from "react";
+import { useRef, type CSSProperties, type ReactElement } from "react";
 import type { IconName } from "./iconNames";
-import {
-  Archive,
-  ArrowDown,
-  ArrowRight,
-  ArrowUp,
-  ArrowUpRight,
-  Bell,
-  Bold,
-  ChartNoAxesCombined,
-  FileDown,
-  Heading,
-  Home,
-  Italic,
-  ListOrdered,
-  Power,
-  Redo2,
-  SquareCode,
-  Strikethrough,
-  Table,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Circle,
-  CircleAlert,
-  CircleCheckBig,
-  CircleHelp,
-  CircleX,
-  ClipboardList,
-  ClipboardPaste,
-  Clock3,
-  Code2,
-  Copy,
-  Cpu,
-  Crosshair,
-  Download,
-  Droplet,
-  Ellipsis,
-  Eraser,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FileText,
-  Flag,
-  Folder,
-  FolderOpen,
-  FolderPlus,
-  GitBranch,
-  GitFork,
-  GitMerge,
-  Globe2,
-  Grid2X2,
-  GripVertical,
-  Info,
-  Layers3,
-  List,
-  ListCollapse,
-  LoaderCircle,
-  LockKeyhole,
-  Menu,
-  MessageSquarePlus,
-  MessagesSquare,
-  Mic,
-  Minus,
-  Moon,
-  Network,
-  PanelLeft,
-  PanelRight,
-  Paperclip,
-  Pause,
-  Pencil,
-  Pin,
-  Play,
-  Plug,
-  Plus,
-  Radio,
-  RefreshCw,
-  RotateCcw,
-  Rows3,
-  Search,
-  Send,
-  Settings,
-  ShieldAlert,
-  Sparkles,
-  Square,
-  SquareTerminal,
-  Star,
-  Sun,
-  Target,
-  Trash2,
-  Trophy,
-  TriangleAlert,
-  Upload,
-  X,
-  PanelBottom,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
-  Maximize2,
-  Minimize2,
-  Columns2,
-  AlignJustify,
-  WrapText,
-  FoldVertical,
-  UnfoldVertical,
-  ChevronsUpDown,
-  ChevronsDownUp,
-  FolderTree,
-  FileCode,
-  FileDiff,
-  FilePlus,
-  FileMinus,
-  Image,
-  Monitor,
-  Smartphone,
-  Tablet,
-  RotateCw,
-  ArrowLeft,
-  ZoomIn,
-  ZoomOut,
-  MousePointerClick,
-  History,
-  Command,
-  Keyboard,
-  ThumbsUp,
-  ThumbsDown,
-  SquarePen,
-  Undo2,
-  Link,
-  Hash,
-  AtSign,
-  Slash,
-  Brain,
-  Wrench,
-  Bot,
-  User,
-  Compass,
-  SlidersHorizontal,
-  Filter,
-  ArrowUpDown,
-  Bookmark,
-  Share2,
-  PinOff,
-  CircleDashed,
-  CheckCheck,
-  ListTodo,
-  MessageCircle,
-  Quote,
-  Zap,
-  Gauge,
-  Database,
-  Package,
-  Shield,
-  GitCompare,
-  GitPullRequest,
-  GitCommitHorizontal,
-  Braces,
-  ScrollText,
-  CircleStop,
-  ArrowDownToLine,
-  EllipsisVertical,
-  Pilcrow,
-  Split,
-  Lightbulb,
-  BookOpen,
-  Timer,
-  Hourglass,
-  PencilLine,
-  CornerDownLeft,
-  FileSearch,
-  TextSearch,
-  TextSelect,
-  Workflow,
-  Activity,
-  Asterisk,
-  ListChecks,
-  CircleDot,
-  Settings2,
-  Inbox,
-  type LucideIcon,
-} from "lucide-react";
+import { GLYPHS, ICON_STROKE_WIDTH, type Glyph, type GlyphNode } from "./glyphs.generated";
 
 export type { IconName };
+export type IconSize = 12 | 14 | 16 | 20 | 24;
 
-const ICONS: Record<IconName, LucideIcon> = {
-  x: X,
-  check: Check,
-  checkCircle: CircleCheckBig,
-  xCircle: CircleX,
-  flag: Flag,
-  stop: Square,
-  crosshair: Crosshair,
-  grid: Grid2X2,
-  pencil: Pencil,
-  radio: Radio,
-  folder: Folder,
-  folderOpen: FolderOpen,
-  folderPlus: FolderPlus,
-  file: FileText,
-  pin: Pin,
-  pause: Pause,
-  paperclip: Paperclip,
-  globe: Globe2,
-  lock: LockKeyhole,
-  menu: Menu,
-  panel: PanelRight,
-  panelLeft: PanelLeft,
-  gear: Settings,
-  send: Send,
-  sendUp: ArrowUp,
-  more: Ellipsis,
-  terminal: SquareTerminal,
-  textSelect: TextSelect,
-  cpu: Cpu,
-  dot: Circle,
-  loader: LoaderCircle,
-  gripVertical: GripVertical,
-  help: CircleHelp,
-  info: Info,
-  alert: TriangleAlert,
-  circleAlert: CircleAlert,
-  clock: Clock3,
-  plug: Plug,
-  bell: Bell,
-  archive: Archive,
-  trash: Trash2,
-  download: Download,
-  externalLink: ExternalLink,
-  eraser: Eraser,
-  target: Target,
-  play: Play,
-  network: Network,
-  list: List,
-  listCollapse: ListCollapse,
-  board: ClipboardList,
-  layers: Layers3,
-  chevronDown: ChevronDown,
-  chevronUp: ChevronUp,
-  chevronLeft: ChevronLeft,
-  chevronRight: ChevronRight,
-  arrowRight: ArrowRight,
-  arrowUp: ArrowUp,
-  arrowDown: ArrowDown,
-  arrowUpRight: ArrowUpRight,
-  rows: Rows3,
-  upload: Upload,
-  code: Code2,
-  copy: Copy,
-  clipboardPaste: ClipboardPaste,
-  search: Search,
-  refresh: RefreshCw,
-  retry: RotateCcw,
-  plus: Plus,
-  minus: Minus,
-  gitBranch: GitBranch,
-  gitMerge: GitMerge,
-  gitFork: GitFork,
-  newChat: MessageSquarePlus,
-  messages: MessagesSquare,
-  mic: Mic,
-  trophy: Trophy,
-  shieldAlert: ShieldAlert,
-  sparkles: Sparkles,
-  sun: Sun,
-  moon: Moon,
-  eye: Eye,
-  eyeOff: EyeOff,
-  droplet: Droplet,
-  star: Star,
-  panelBottom: PanelBottom,
-  panelLeftClose: PanelLeftClose,
-  panelLeftOpen: PanelLeftOpen,
-  panelRightClose: PanelRightClose,
-  panelRightOpen: PanelRightOpen,
-  maximize: Maximize2,
-  minimize: Minimize2,
-  columns: Columns2,
-  alignJustify: AlignJustify,
-  wrapText: WrapText,
-  foldVertical: FoldVertical,
-  unfoldVertical: UnfoldVertical,
-  chevronsUpDown: ChevronsUpDown,
-  chevronsDownUp: ChevronsDownUp,
-  folderTree: FolderTree,
-  fileCode: FileCode,
-  fileDiff: FileDiff,
-  filePlus: FilePlus,
-  fileMinus: FileMinus,
-  image: Image,
-  monitor: Monitor,
-  smartphone: Smartphone,
-  tablet: Tablet,
-  rotateCw: RotateCw,
-  arrowLeft: ArrowLeft,
-  zoomIn: ZoomIn,
-  zoomOut: ZoomOut,
-  mousePointer: MousePointerClick,
-  history: History,
-  command: Command,
-  keyboard: Keyboard,
-  thumbsUp: ThumbsUp,
-  thumbsDown: ThumbsDown,
-  edit: SquarePen,
-  undo: Undo2,
-  link: Link,
-  hash: Hash,
-  at: AtSign,
-  slash: Slash,
-  brain: Brain,
-  wrench: Wrench,
-  bot: Bot,
-  user: User,
-  compass: Compass,
-  sliders: SlidersHorizontal,
-  filter: Filter,
-  sort: ArrowUpDown,
-  bookmark: Bookmark,
-  share: Share2,
-  pinOff: PinOff,
-  circleDashed: CircleDashed,
-  checkCheck: CheckCheck,
-  listTodo: ListTodo,
-  messageCircle: MessageCircle,
-  quote: Quote,
-  zap: Zap,
-  gauge: Gauge,
-  database: Database,
-  package: Package,
-  shield: Shield,
-  gitCompare: GitCompare,
-  gitPullRequest: GitPullRequest,
-  gitCommit: GitCommitHorizontal,
-  braces: Braces,
-  scroll: ScrollText,
-  stopCircle: CircleStop,
-  arrowDownToLine: ArrowDownToLine,
-  moreVertical: EllipsisVertical,
-  pilcrow: Pilcrow,
-  split: Split,
-  lightbulb: Lightbulb,
-  book: BookOpen,
-  timer: Timer,
-  hourglass: Hourglass,
-  pencilLine: PencilLine,
-  cornerDownLeft: CornerDownLeft,
-  fileSearch: FileSearch,
-  textSearch: TextSearch,
-  workflow: Workflow,
-  activity: Activity,
-  asterisk: Asterisk,
-  listChecks: ListChecks,
-  circleDot: CircleDot,
-  settings2: Settings2,
-  inbox: Inbox,
-  bold: Bold,
-  italic: Italic,
-  strikethrough: Strikethrough,
-  heading: Heading,
-  listOrdered: ListOrdered,
-  table: Table,
-  codeBlock: SquareCode,
-  redo: Redo2,
-  fileDown: FileDown,
-  power: Power,
-  chartCombined: ChartNoAxesCombined,
-  home: Home,
+const SIZES: readonly IconSize[] = [12, 14, 16, 20, 24];
+
+export function snapIconSize(px: number): IconSize {
+  let best: IconSize = SIZES[0];
+  for (const s of SIZES) {
+    if (Math.abs(s - px) < Math.abs(best - px) || (Math.abs(s - px) === Math.abs(best - px) && s < best)) best = s;
+  }
+  return best;
+}
+
+type MotionKind =
+  | "rotate" | "spin" | "spin-ccw" | "swing" | "turn"
+  | "nudge-right" | "nudge-left" | "nudge-up" | "nudge-down" | "nudge-ne"
+  | "pin-press" | "pop" | "shrink" | "wiggle" | "twinkle" | "beat"
+  | "part-compass" | "part-sparkles" | "part-moon" | "part-trash"
+  | "part-lock" | "part-bot" | "part-terminal" | "part-shield";
+
+const MOTIONS: Partial<Record<IconName, MotionKind>> = {
+  gear: "rotate", settings2: "rotate", sun: "rotate",
+  refresh: "spin", rotateCw: "spin", retry: "spin-ccw",
+  bell: "swing",
+  wrench: "turn",
+  arrowRight: "nudge-right", chevronRight: "nudge-right", redo: "nudge-right",
+  arrowLeft: "nudge-left", chevronLeft: "nudge-left", undo: "nudge-left", cornerDownLeft: "nudge-left",
+  arrowUp: "nudge-up", sendUp: "nudge-up", upload: "nudge-up",
+  arrowDown: "nudge-down", download: "nudge-down", arrowDownToLine: "nudge-down", fileDown: "nudge-down",
+  send: "nudge-ne", arrowUpRight: "nudge-ne", externalLink: "nudge-ne",
+  pin: "pin-press",
+  plus: "pop", zap: "pop", newChat: "pop", filePlus: "pop", folderPlus: "pop", bookmark: "pop",
+  copy: "pop", search: "pop", zoomIn: "pop", brain: "pop",
+  zoomOut: "shrink",
+  user: "wiggle",
+  star: "twinkle", flag: "twinkle", mousePointer: "twinkle",
+  shieldAlert: "beat",
+  compass: "part-compass",
+  sparkles: "part-sparkles",
+  moon: "part-moon",
+  trash: "part-trash",
+  lock: "part-lock",
+  bot: "part-bot",
+  terminal: "part-terminal",
+  shield: "part-shield",
 };
+
+function renderNode([tag, attrs, dot]: GlyphNode, i: number, solid: boolean): ReactElement {
+  const props: Record<string, string | number> = { ...attrs };
+  if (!solid) props.pathLength = 1;
+  if (dot) props["data-dot"] = "true";
+  return tag === "path" ? <path key={i} {...props} />
+    : tag === "circle" ? <circle key={i} {...props} />
+    : tag === "rect" ? <rect key={i} {...props} />
+    : tag === "line" ? <line key={i} {...props} />
+    : tag === "polyline" ? <polyline key={i} {...props} />
+    : tag === "polygon" ? <polygon key={i} {...props} />
+    : <ellipse key={i} {...props} />;
+}
+
+function pickGlyph(name: IconName, size: IconSize, filled: boolean): Glyph {
+  const set = GLYPHS[name];
+  if (filled && set.filled) return set.filled;
+  if (size <= 16 && set.small) return set.small;
+  return set.base;
+}
 
 export function Icon({
   name,
@@ -381,28 +80,43 @@ export function Icon({
   filled: filledProp,
 }: {
   name: IconName;
-  size?: number;
+  size?: IconSize;
   className?: string;
   style?: CSSProperties;
   title?: string;
   filled?: boolean;
 }) {
-  const IconComponent = ICONS[name];
+  const firstName = useRef(name);
+  const hasChanged = name !== firstName.current;
   const filled = name === "dot" || Boolean(filledProp);
+  const glyph = pickGlyph(name, size, filled);
+  const solid = Boolean(glyph.solid);
+  const motion = MOTIONS[name];
   const mergedClassName = className ? `muteki-icon ${className}` : "muteki-icon";
   return (
-    <IconComponent
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={ICON_STROKE_WIDTH}
+      strokeLinecap="round"
+      strokeLinejoin="round"
       className={mergedClassName}
-      size={size}
-      fill={filled ? "currentColor" : "none"}
-      stroke={filled ? "none" : "currentColor"}
-      strokeWidth={1.5}
-      absoluteStrokeWidth
       aria-hidden={title ? undefined : true}
       aria-label={title}
       role={title ? "img" : undefined}
       data-filled={filled ? "true" : undefined}
+      data-glyph={name}
+      data-motion={motion}
       style={{ flex: "none", display: "inline-flex", verticalAlign: "text-bottom", ...style }}
-    />
+    >
+      <g key={name} className={hasChanged ? "muteki-icon-swap" : undefined}>
+        <g className={hasChanged ? "muteki-icon-draw" : undefined} fill={solid ? "currentColor" : undefined}>
+          {glyph.nodes.map((n, i) => renderNode(n, i, solid))}
+        </g>
+      </g>
+    </svg>
   );
 }

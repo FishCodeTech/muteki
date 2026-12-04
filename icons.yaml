@@ -1,0 +1,19 @@
+product: Muteki, a multi-model agent workbench for security engineers (CTF, pentest, code audit) on web and macOS desktop
+dir: packages/muteki-ui/src/icons/set
+avoid: [letters or numbers inside icons (except text-formatting glyphs — bold, italic, heading, strikethrough, list-ordered — where the letterform is the metaphor), brand logos, duotone tint fills]
+personality: [clean, coolicons-inspired, anime]
+sizes: [12, 14, 16, 20, 24]
+dna:
+  style: outline
+  stroke: 1.8
+  grid: 24
+  padding: 3
+  keylines: { circle: 17, square: 16, portrait: [14, 18], landscape: [18, 14] }
+  corners: { family: circular, radius: { large: 2.5, small: 1.2 }, largeThreshold: 8 }
+  caps: round
+  joins: round
+  angles: [0, 45, 90]
+  detail: low
+  minGap: 2
+  badge: { position: bottom-right, size: 7, gap: 2 }
+  signature: pure hollow Coolicons-grade linework with anime cat-ear character containers (bot, terminal, user) and 4-point sparkle glints

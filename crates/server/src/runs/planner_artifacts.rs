@@ -116,7 +116,7 @@ pub(super) fn materialize_for_peek(
         if destination.exists() {
             continue;
         }
-        fs::copy(&source, &destination).map_err(|error| error.to_string())?;
+        crate::runs::link_or_copy(&source, &destination).map_err(|error| error.to_string())?;
         copied += 1;
     }
     Ok(copied)

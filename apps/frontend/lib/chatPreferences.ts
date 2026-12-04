@@ -46,7 +46,7 @@ export const DEFAULT_CHAT_PREFERENCES: ChatPreferences = {
 
 export const UI_FONT_SIZES: UiFontSize[] = [13, 14, 15];
 const MONO_FALLBACK = "ui-monospace, \"SF Mono\", SFMono-Regular, Menlo, Consolas, \"Liberation Mono\", monospace";
-const SANS_FALLBACK = "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Inter\", \"Segoe UI\", \"PingFang SC\", "
+const SANS_FALLBACK = "\"Muteki PingFang\", -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Inter\", \"Segoe UI\", \"PingFang SC\", "
   + "\"Hiragino Sans GB\", \"Microsoft YaHei\", \"Noto Sans CJK SC\", \"Helvetica Neue\", Arial, sans-serif";
 
 let cached: ChatPreferences | null = null;

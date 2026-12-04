@@ -1,6 +1,41 @@
 use super::*;
+use serde::Deserialize;
 
 pub(super) const STEER_MESSAGE_PREFIX: &str = "muteki-steer-";
+
+pub(super) fn background_snapshot(snapshot: &Value) -> AgentEvent {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Process {
+        id: String,
+        pid: u32,
+        command: String,
+        started_at_ms: u64,
+        tool_use_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        processes: Vec<Process>,
+    }
+
+    match Snapshot::deserialize(snapshot) {
+        Ok(snapshot) => AgentEvent::BackgroundTaskList {
+            tasks: snapshot.processes.into_iter().map(|process| agent::BackgroundTask {
+                id: process.id,
+                name: process.command,
+                pid: Some(process.pid),
+                kind: agent::BackgroundKind::Command,
+                item_id: process.tool_use_id,
+                started_at: process.started_at_ms / 1000,
+                started_reported: true,
+            }).collect(),
+        },
+        Err(error) => AgentEvent::Warning {
+            message: format!("Invalid Droid background process snapshot: {error}"),
+        },
+    }
+}
+
 #[derive(Default)]pub(super) struct Projection {tools:HashMap<String,(String,Value,String,bool)>,origins:HashMap<String,String>,pub(super) latest_usage:Option<Value>,pub(super) baseline:Option<Value>}
 impl Projection {
     fn usage_event(&self,raw:&Value,turn:&str,complete:bool)->AgentEvent{
@@ -11,15 +46,21 @@ impl Projection {
         }
         AgentEvent::UsageDetail{scope:"turn_snapshot".into(),usage_id:turn.into(),usage}
     }
+    pub(super) fn clear_turn_state(&mut self) {
+        self.tools.clear();
+        self.origins.clear();
+    }
     pub(super) fn settle_incomplete(&mut self,turn:&str)->AgentEvent {
         let event=self.latest_usage.as_ref().map(|usage|self.usage_event(usage,turn,false))
             .unwrap_or_else(||AgentEvent::UsageDetail{scope:"turn_snapshot".into(),usage_id:turn.into(),usage:json!({"usage_complete":false})});
         self.baseline=self.latest_usage.clone();
+        self.clear_turn_state();
         event
     }
     pub(super) fn apply(&mut self,payload:&Value,turn:&str)->Vec<AgentEvent>{
         let kind=payload["type"].as_str().unwrap_or("");let mut events=Vec::new();
         match kind {
+            "background_processes_changed" => events.push(background_snapshot(payload)),
             "tool_call"|"create_message"=>{
                 let message = &payload["message"];
                 if kind == "create_message" && message["role"] == "user"
@@ -46,15 +87,50 @@ impl Projection {
             }
             "tool_progress_update"|"tool_result"=>{
                 let Some(id)=payload["toolUseId"].as_str()else{return events};
+                let completed=kind=="tool_result";
+                let missing = !self.tools.contains_key(id);
                 let entry=self.tools.entry(id.into()).or_insert_with(||(payload["toolName"].as_str().unwrap_or("tool").into(),json!({}),String::new(),false));
                 if entry.3{return events;}
-                let completed=kind=="tool_result";
-                let output=if completed{payload["content"].as_str().map(str::to_owned).unwrap_or_else(||payload["content"].to_string())}else{
-                    let update=&payload["update"];update["text"].as_str().or_else(||update["status"].as_str()).or_else(||update["details"].as_str()).unwrap_or("").to_owned()
-                };
-                if completed{entry.2=output;}else{entry.2.push_str(&output);}entry.3=completed;
-                let item=ThreadItem{id:id.into(),parent_item_id:None,content:ItemContent::ToolCall{presentation: None,image_reads:Vec::new(),name:entry.0.clone(),input:entry.1.clone(),output:Some(entry.2.clone()),status:if completed{if payload["isError"]==true{ItemStatus::Failed}else{ItemStatus::Completed}}else{ItemStatus::InProgress}}};
-                events.push(if completed{AgentEvent::ItemCompleted(item)}else{AgentEvent::ItemUpdated(item)});
+                if missing && !completed {
+                    if !turn.is_empty() {
+                        self.origins.entry(id.into()).or_insert_with(|| turn.into());
+                    }
+                    events.push(AgentEvent::ItemStarted(ThreadItem {
+                        id: id.into(),
+                        parent_item_id: None,
+                        content: ItemContent::ToolCall {
+                            presentation: None,
+                            image_reads: Vec::new(),
+                            name: entry.0.clone(),
+                            input: entry.1.clone(),
+                            output: None,
+                            status: ItemStatus::InProgress,
+                        },
+                    }));
+                }
+                if completed {
+                    let output = payload["content"].as_str().map(str::to_owned).unwrap_or_else(||payload["content"].to_string());
+                    entry.3 = true;
+                    let name = std::mem::take(&mut entry.0);
+                    let input = std::mem::replace(&mut entry.1, Value::Null);
+                    entry.2.clear();
+                    entry.2.shrink_to_fit();
+                    let item=ThreadItem{id:id.into(),parent_item_id:None,content:ItemContent::ToolCall{presentation: None,image_reads:Vec::new(),name,input,output:Some(output),status:if payload["isError"]==true{ItemStatus::Failed}else{ItemStatus::Completed}}};
+                    events.push(AgentEvent::ItemCompleted(item));
+                    if self.tools.len() > 256 {
+                        self.tools.retain(|_, (_, _, _, done)| !*done);
+                    }
+                } else {
+                    let update=&payload["update"];
+                    let output=update["text"].as_str().or_else(||update["status"].as_str()).or_else(||update["details"].as_str()).unwrap_or("");
+                    if !output.is_empty() {
+                        events.push(AgentEvent::Delta {
+                            item_id: id.into(),
+                            kind: agent::DeltaKind::CommandOutput,
+                            text: output.to_owned(),
+                        });
+                    }
+                }
             }
             "settings_updated"=>{if let Some(model)=payload["settings"]["modelId"].as_str(){events.push(AgentEvent::ServedModel{model:model.into(),reason:None});}},
             "droid_working_state_changed"=>{if payload["newState"]=="compacting_conversation"{events.push(AgentEvent::ContextCompacted(Compaction{in_progress:true,trigger:Some("auto".into()),..Default::default()}));}},
@@ -71,8 +147,24 @@ impl Projection {
             _=>{}
         }
         events.into_iter().map(|event|{
-            let id=match &event{AgentEvent::ItemStarted(item)|AgentEvent::ItemUpdated(item)|AgentEvent::ItemCompleted(item)=>Some(item.id.as_str()),_=>None};
-            if let Some(origin)=id.and_then(|id|self.origins.get(id)){AgentEvent::Origin{turn_id:origin.clone(),agent_id:None,event:Box::new(event)}}else{event}
+            let completed_id = match &event {
+                AgentEvent::ItemCompleted(item) => Some(item.id.clone()),
+                _ => None,
+            };
+            let id=match &event{
+                AgentEvent::ItemStarted(item)|AgentEvent::ItemUpdated(item)|AgentEvent::ItemCompleted(item)=>Some(item.id.as_str()),
+                AgentEvent::Delta{item_id,..}=>Some(item_id.as_str()),
+                _=>None
+            };
+            let wrapped = if let Some(origin)=id.and_then(|id|self.origins.get(id)){
+                AgentEvent::Origin{turn_id:origin.clone(),agent_id:None,event:Box::new(event)}
+            }else{
+                event
+            };
+            if let Some(cid) = completed_id {
+                self.origins.remove(&cid);
+            }
+            wrapped
         }).collect()
     }
 }

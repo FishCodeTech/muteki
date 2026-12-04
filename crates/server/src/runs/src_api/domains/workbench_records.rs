@@ -42,20 +42,62 @@ fn repo_less_conv_dir(s: &AppState, thread_id: &str) -> Option<std::path::PathBu
     dir.is_dir().then_some(dir)
 }
 
+fn write_if_changed(path: &std::path::Path, content: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return;
+    }
+    let _ = std::fs::write(path, content);
+}
+
+pub(crate) fn normalize_memory_text(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let prev_backslash = i > 0 && chars[i - 1] == '\\';
+            if !prev_backslash {
+                if chars[i + 1] == 'r'
+                    && i + 3 < chars.len()
+                    && chars[i + 2] == '\\'
+                    && chars[i + 3] == 'n'
+                {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                if chars[i + 1] == 'n' {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 pub(in crate::runs::src_api) fn write_memory_files_to_dir(
     dir: &std::path::Path,
     preferences: &str,
     notes: &str,
 ) {
-    let _ = std::fs::write(dir.join("preferences.md"), preferences);
-    let _ = std::fs::write(dir.join("notes.md"), notes);
+    write_if_changed(&dir.join("preferences.md"), preferences);
+    write_if_changed(&dir.join("notes.md"), notes);
     let pref_hash = format!("{:x}", Sha256::digest(preferences.as_bytes()));
     let notes_hash = format!("{:x}", Sha256::digest(notes.as_bytes()));
     let sync_meta = json!({
         "preferences_sha256": pref_hash,
         "notes_sha256": notes_hash,
     });
-    let _ = std::fs::write(dir.join(".muteki_memory_sync.json"), sync_meta.to_string());
+    write_if_changed(&dir.join(".muteki_memory_sync.json"), &sync_meta.to_string());
 }
 
 pub(in crate::runs::src_api) fn project_memory_get(s: &AppState, task_id: &str) -> Api<Value> {
@@ -63,12 +105,14 @@ pub(in crate::runs::src_api) fn project_memory_get(s: &AppState, task_id: &str) 
     let (project_id, scope_key) = memory_scope_for_task(&t, task_id);
     let saved = s.store.get(PROJECT_MEMORY, &scope_key).map_err(db)?;
     let doc = saved.unwrap_or_else(|| json!({}));
+    let preferences = normalize_memory_text(doc["preferences"].as_str().unwrap_or(""));
+    let notes = normalize_memory_text(doc["notes"].as_str().unwrap_or(""));
     Ok(json!({
         "scope_key": scope_key,
         "project_id": project_id,
         "task_id": task_id,
-        "preferences": doc["preferences"].as_str().unwrap_or(""),
-        "notes": doc["notes"].as_str().unwrap_or(""),
+        "preferences": preferences,
+        "notes": notes,
         "revision": doc["revision"].as_u64().unwrap_or(0),
         "updated_by": doc["updated_by"].as_str().unwrap_or(""),
         "updated_at": doc["updated_at"].as_str().unwrap_or(""),
@@ -76,18 +120,20 @@ pub(in crate::runs::src_api) fn project_memory_get(s: &AppState, task_id: &str) 
 }
 
 fn merge_memory_field(existing: &str, incoming: &str, append: bool) -> String {
+    let existing = normalize_memory_text(existing);
+    let incoming = normalize_memory_text(incoming);
     if !append {
-        return incoming.to_owned();
+        return incoming;
     }
     let trimmed = incoming.trim();
     if trimmed.is_empty() {
-        return existing.to_owned();
+        return existing;
     }
     if existing.trim().is_empty() {
-        return incoming.to_owned();
+        return incoming;
     }
     if existing.lines().any(|line| line.trim() == trimmed) || existing.contains(trimmed) {
-        return existing.to_owned();
+        return existing;
     }
     format!("{}\n{}", existing.trim_end(), incoming)
 }
@@ -493,6 +539,553 @@ fn history_revert(
     )
 }
 
+pub(crate) fn task_thread_id(s: &AppState, task_id: &str) -> Option<String> {
+    s.store
+        .get("src_tasks", task_id)
+        .ok()
+        .flatten()
+        .and_then(|row| row["thread_id"].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned))
+}
+
+pub(crate) fn notify_workbench_domain_changed(
+    s: &AppState,
+    task_id: &str,
+    domain: &str,
+    ref_kind: &str,
+    ref_id: &str,
+) {
+    let Some(thread_id) = task_thread_id(s, task_id) else {
+        return;
+    };
+    let _ = crate::chat::notify_thread_event(
+        s,
+        &thread_id,
+        "src_workbench_changed",
+        json!({
+            "task_id": task_id,
+            "domain": domain,
+            "ref_kind": ref_kind,
+            "ref_id": ref_id,
+            "at": now(),
+        }),
+    );
+}
+
+pub(crate) fn normalize_workbench_focus_request(body: &Value) -> Api<Value> {
+    let open = body.get("open").and_then(Value::as_bool).unwrap_or(true);
+    let maximize = body.get("maximize").and_then(Value::as_bool).unwrap_or(false);
+    let raw_workspace = body
+        .get("workspace")
+        .or_else(|| body.get("tab"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_ref_kind = body
+        .get("ref_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ref_id = body
+        .get("ref_id")
+        .or_else(|| body.get("draft_id"))
+        .or_else(|| body.get("report_id"))
+        .or_else(|| body.get("finding_id"))
+        .or_else(|| body.get("asset_id"))
+        .or_else(|| body.get("todo_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let sub_tab = body
+        .get("sub_tab")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let ref_kind = match raw_ref_kind {
+        "" => {
+            if body.get("draft_id").or_else(|| body.get("report_id")).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()) {
+                "report"
+            } else if body.get("finding_id").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()) {
+                "clue"
+            } else if body.get("asset_id").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()) {
+                "source"
+            } else if body.get("todo_id").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty()) {
+                "task"
+            } else {
+                ""
+            }
+        }
+        "finding" | "clue" => "clue",
+        "asset" | "source" => "source",
+        "todo" | "task" => "task",
+        "report" | "report_draft" | "draft" => "report",
+        "evidence" | "exchange" => "evidence",
+        "run" | "plan" | "change" | "feedback" | "import" => raw_ref_kind,
+        other => {
+            return Err(Error::invalid(format!(
+                "unsupported ref_kind '{other}'; expected report, clue, source, evidence, task, run, plan, change, feedback, or import"
+            )));
+        }
+    };
+
+    let workspace = match raw_workspace {
+        "" => match ref_kind {
+            "report" | "feedback" => "reports",
+            "clue" => "findings",
+            "source" | "import" => "library",
+            "task" | "run" | "plan" | "change" => "tasks",
+            "evidence" => "findings",
+            _ => "",
+        },
+        "tasks" | "overview" | "概览" => "tasks",
+        "library" | "assets" | "资产" => "library",
+        "findings" | "clues" | "发现" => "findings",
+        "reports" | "report" | "报告" => "reports",
+        "traffic" | "流量" => "traffic",
+        other => {
+            return Err(Error::invalid(format!(
+                "unsupported workspace '{other}'; expected tasks, library, findings, reports, or traffic"
+            )));
+        }
+    };
+
+    if open && workspace.is_empty() && ref_kind.is_empty() {
+        return Err(Error::invalid(
+            "src.workbench.ui.focus requires workspace or ref_kind when open is true",
+        ));
+    }
+
+    let effective_ref_kind = if !ref_id.is_empty() && ref_kind.is_empty() {
+        match workspace {
+            "reports" => "report",
+            "findings" => "clue",
+            "library" => "source",
+            "tasks" => "task",
+            "traffic" => "evidence",
+            _ => "",
+        }
+    } else {
+        ref_kind
+    };
+
+    let reload_domain = match workspace {
+        "reports" => "reports",
+        "findings" => "findings",
+        "library" => "assets",
+        "traffic" => "traffic",
+        "tasks" => "tasks",
+        _ => "",
+    };
+
+    Ok(json!({
+        "open": open,
+        "workspace": workspace,
+        "ref_kind": effective_ref_kind,
+        "ref_id": ref_id,
+        "sub_tab": sub_tab,
+        "maximize": maximize,
+        "reload_domain": reload_domain,
+    }))
+}
+
+fn ui_focus(
+    s: &AppState,
+    task_id: &str,
+    body: &Value,
+    command_id: &str,
+    actor: &str,
+) -> Api<Value> {
+    let mut focus = normalize_workbench_focus_request(body)?;
+    let thread_id = task_thread_id(s, task_id).unwrap_or_default();
+    let timestamp = now();
+    if let Some(obj) = focus.as_object_mut() {
+        obj.insert("task_id".into(), json!(task_id));
+        obj.insert("thread_id".into(), json!(thread_id));
+        obj.insert("actor_id".into(), json!(actor));
+        obj.insert("updated_at".into(), json!(timestamp));
+    }
+    let existing = found(s, task_id, "workbench_ui_focus", "current")?;
+    let revision = existing.as_ref().and_then(|row| row["revision"].as_u64());
+    let delivered_listeners = if !thread_id.is_empty() {
+        crate::chat::notify_thread_event(s, &thread_id, "src_workbench_focus", focus.clone())
+    } else {
+        0
+    };
+    let mut output = focus.clone();
+    output["focused"] = json!(true);
+    output["delivered_listeners"] = json!(delivered_listeners);
+    commit(
+        s,
+        task_id,
+        "workbench_ui_focus",
+        "current",
+        focus,
+        revision,
+        command_id,
+        false,
+        Some(output),
+    )
+}
+
+pub(crate) fn normalize_report_template_id(raw: &str) -> String {
+    match raw.trim() {
+        "" | "generic-zh-v1" | "generic" | "general_src" => "general_src".to_owned(),
+        "enterprise-src-v1" | "enterprise_src" | "bsrc" => "bsrc".to_owned(),
+        "edusrc-v1" | "edusrc" => "edusrc".to_owned(),
+        "butian-v1" | "butian" => "butian".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn non_empty_str<'a>(value: &'a Value) -> Option<&'a str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn strip_step_prefix(step: &str) -> String {
+    let trimmed = step.trim();
+    let bytes = trimmed.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0 && digits < bytes.len() {
+        let rest = &trimmed[digits..];
+        for delim in [")", ".", "、", "）"] {
+            if let Some(after) = rest.strip_prefix(delim) {
+                let cleaned = after.trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_owned();
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn split_steps_text(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(strip_step_prefix)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() > 1 {
+        return lines;
+    }
+    let single = trimmed;
+    let bytes = single.as_bytes();
+    let mut split_points = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > j && k < bytes.len() {
+                let tail = &single[k..];
+                if tail.starts_with(')') || tail.starts_with('.') || tail.starts_with('、') || tail.starts_with('）') {
+                    split_points.push((i, j));
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if split_points.is_empty() {
+        return vec![strip_step_prefix(single)];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (ws_start, next_start) in split_points {
+        let chunk = single[start..ws_start].trim();
+        if !chunk.is_empty() {
+            parts.push(strip_step_prefix(chunk));
+        }
+        start = next_start;
+    }
+    let tail = single[start..].trim();
+    if !tail.is_empty() {
+        parts.push(strip_step_prefix(tail));
+    }
+    parts.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+fn normalize_steps_value(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => {
+                    let cleaned = strip_step_prefix(s);
+                    (!cleaned.is_empty()).then_some(cleaned)
+                }
+                Value::Object(map) => map
+                    .get("action")
+                    .or_else(|| map.get("step"))
+                    .or_else(|| map.get("text"))
+                    .and_then(Value::as_str)
+                    .map(strip_step_prefix)
+                    .filter(|s| !s.is_empty()),
+                _ => None,
+            })
+            .collect(),
+        Value::String(s) => split_steps_text(s),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_cvss_string(text: &str) -> (Option<String>, Option<f64>) {
+    let vector = text.find("CVSS:3.").map(|start| {
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '（' | '(' | ')' | '）' | ',' | '，' | '。' | ';'))
+            .map(|rel| start + rel)
+            .unwrap_or(text.len());
+        text[start..end].to_owned()
+    });
+    let remainder = match &vector {
+        Some(v) => text.replacen(v.as_str(), " ", 1),
+        None => text.to_owned(),
+    };
+    let score = remainder
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find_map(|token| {
+            if token.is_empty() {
+                return None;
+            }
+            let val: f64 = token.parse().ok()?;
+            (0.0..=10.0).contains(&val).then_some(val)
+        });
+    (vector, score)
+}
+
+pub(crate) fn normalize_report_draft_payload(raw: &Value) -> Value {
+    let mut out = object(raw);
+    let doc = out.get("document").and_then(Value::as_object).cloned().unwrap_or_default();
+    let explicit_sections = out.get("sections").and_then(Value::as_object).cloned().unwrap_or_default();
+
+    let mut sections = doc.clone();
+    for (k, v) in explicit_sections {
+        sections.insert(k, v);
+    }
+
+    let title = out
+        .get("title")
+        .and_then(non_empty_str)
+        .or_else(|| doc.get("title").and_then(non_empty_str))
+        .or_else(|| sections.get("title").and_then(non_empty_str))
+        .map(str::to_owned);
+    if let Some(title) = title {
+        out.insert("title".into(), json!(title));
+    }
+
+    let target = out
+        .get("target")
+        .and_then(non_empty_str)
+        .or_else(|| doc.get("target").and_then(non_empty_str))
+        .or_else(|| sections.get("target").and_then(non_empty_str))
+        .or_else(|| sections.get("scope_and_target").and_then(non_empty_str))
+        .map(str::to_owned);
+    if let Some(ref target) = target {
+        out.insert("target".into(), json!(target));
+    }
+
+    let raw_template = out
+        .get("template_id")
+        .and_then(non_empty_str)
+        .or_else(|| out.get("template").and_then(non_empty_str))
+        .or_else(|| out.get("template").and_then(|v| v.get("id")).and_then(non_empty_str))
+        .unwrap_or("");
+    if !raw_template.is_empty() || out.contains_key("template_id") || out.contains_key("template") {
+        out.insert("template_id".into(), json!(normalize_report_template_id(raw_template)));
+    }
+
+    if sections.get("scope_and_target").and_then(non_empty_str).is_none()
+        && let Some(val) = sections
+            .get("scope")
+            .and_then(non_empty_str)
+            .or_else(|| sections.get("target").and_then(non_empty_str))
+            .or(target.as_deref())
+            .map(str::to_owned)
+    {
+        sections.insert("scope_and_target".into(), json!(val));
+    }
+
+    if sections.get("preconditions").and_then(non_empty_str).is_none()
+        && let Some(val) = sections.get("attacker").and_then(non_empty_str).map(str::to_owned)
+    {
+        sections.insert("preconditions".into(), json!(val));
+    }
+
+    if sections.get("mechanism").and_then(non_empty_str).is_none()
+        && let Some(val) = sections.get("overview").and_then(non_empty_str).map(str::to_owned)
+    {
+        sections.insert("mechanism".into(), json!(val));
+    }
+
+    if sections.get("normal_vs_actual").and_then(non_empty_str).is_none() {
+        let parts: Vec<&str> = [
+            sections.get("normal_behavior").and_then(non_empty_str),
+            sections.get("actual_behavior").and_then(non_empty_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !parts.is_empty() {
+            sections.insert("normal_vs_actual".into(), json!(parts.join("\n\n")));
+        }
+    }
+
+    let steps = sections
+        .get("steps")
+        .map(normalize_steps_value)
+        .filter(|v| !v.is_empty())
+        .or_else(|| sections.get("reproduction_steps").map(normalize_steps_value).filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    if !steps.is_empty() {
+        sections.insert("steps".into(), json!(steps));
+    }
+
+    if sections.get("poc_script").and_then(non_empty_str).is_none()
+        && let Some(val) = sections.get("poc").and_then(non_empty_str).map(str::to_owned)
+    {
+        sections.insert("poc_script".into(), json!(val));
+    }
+
+    if sections.get("confirmed_impact").and_then(non_empty_str).is_none()
+        && let Some(val) = sections.get("impact").and_then(non_empty_str).map(str::to_owned)
+    {
+        sections.insert("confirmed_impact".into(), json!(val));
+    }
+
+    if sections.get("counterevidence").and_then(non_empty_str).is_none()
+        && let Some(val) = sections
+            .get("counter_evidence")
+            .and_then(non_empty_str)
+            .or_else(|| sections.get("counterEvidence").and_then(non_empty_str))
+            .map(str::to_owned)
+    {
+        sections.insert("counterevidence".into(), json!(val));
+    }
+
+    let top_cvss = out.get("cvss");
+    let sec_cvss = sections.get("cvss");
+    let mut cvss_vector = sections
+        .get("cvss_vector")
+        .and_then(non_empty_str)
+        .or_else(|| sec_cvss.and_then(|v| v.get("vector")).and_then(non_empty_str))
+        .or_else(|| top_cvss.and_then(|v| v.get("vector")).and_then(non_empty_str))
+        .map(str::to_owned);
+    let mut cvss_score = sections
+        .get("cvss_score")
+        .and_then(Value::as_f64)
+        .or_else(|| sec_cvss.and_then(|v| v.get("score")).and_then(Value::as_f64))
+        .or_else(|| top_cvss.and_then(|v| v.get("score")).and_then(Value::as_f64));
+    if (cvss_vector.is_none() || cvss_score.is_none())
+        && let Some(cvss_text) = sec_cvss.and_then(non_empty_str).or_else(|| top_cvss.and_then(non_empty_str))
+    {
+        let (parsed_vec, parsed_score) = parse_cvss_string(cvss_text);
+        if cvss_vector.is_none() {
+            cvss_vector = parsed_vec;
+        }
+        if cvss_score.is_none() {
+            cvss_score = parsed_score;
+        }
+    }
+    if let Some(vector) = cvss_vector {
+        sections.insert("cvss_vector".into(), json!(vector));
+    }
+    if let Some(score) = cvss_score {
+        sections.insert("cvss_score".into(), json!(score));
+    }
+
+    let limitations = sections.get("limitations").and_then(non_empty_str).map(str::to_owned);
+    let restoration = sections.get("restoration").and_then(non_empty_str).map(str::to_owned);
+    match (limitations, restoration) {
+        (Some(lim), Some(rest)) if !lim.contains(&rest) => {
+            sections.insert("limitations".into(), json!(format!("{lim}\n\n环境恢复：{rest}")));
+        }
+        (None, Some(rest)) => {
+            sections.insert("limitations".into(), json!(rest));
+        }
+        _ => {}
+    }
+
+    if !sections.is_empty() {
+        out.insert("sections".into(), Value::Object(sections));
+    }
+
+    let mut evidence_ids: Vec<String> = Vec::new();
+    let mut push_evidence = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !evidence_ids.iter().any(|existing| existing == trimmed) {
+            evidence_ids.push(trimmed.to_owned());
+        }
+    };
+    if let Some(existing_ids) = out.get("evidence_ids").and_then(Value::as_array) {
+        for item in existing_ids {
+            if let Some(id) = item.as_str() {
+                push_evidence(id);
+            }
+        }
+    }
+    if let Some(ex_id) = out.get("evidence_exchange_id").and_then(non_empty_str).map(str::to_owned) {
+        push_evidence(&ex_id);
+    }
+    if let Some(refs) = out.get("evidence_refs").and_then(Value::as_array) {
+        for item in refs {
+            if let Some(id) = item.as_str() {
+                push_evidence(id);
+            } else if let Some(obj) = item.as_object() {
+                if let Some(id) = obj.get("exchange_id").and_then(Value::as_str) {
+                    push_evidence(id);
+                }
+                if let Some(id) = obj.get("artifact_id").and_then(Value::as_str) {
+                    push_evidence(id);
+                }
+            }
+        }
+    }
+    if !evidence_ids.is_empty() {
+        if out.get("evidence_exchange_id").and_then(non_empty_str).is_none()
+            && let Some(first_ex) = evidence_ids.iter().find(|id| id.starts_with("sexchange-"))
+        {
+            out.insert("evidence_exchange_id".into(), json!(first_ex));
+        }
+        out.insert("evidence_ids".into(), json!(evidence_ids));
+    }
+
+    Value::Object(out)
+}
+
+fn has_meaningful_draft_content(payload: &Value) -> bool {
+    let non_empty_field = |k: &str| payload.get(k).and_then(non_empty_str).is_some();
+    if non_empty_field("title") || non_empty_field("target") || non_empty_field("finding_id") || non_empty_field("summary") {
+        return true;
+    }
+    payload
+        .get("sections")
+        .and_then(Value::as_object)
+        .is_some_and(|sections| {
+            sections.values().any(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(items) => !items.is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+        })
+}
+
 fn draft_save(
     s: &AppState,
     task_id: &str,
@@ -500,7 +1093,8 @@ fn draft_save(
     command_id: &str,
     actor: &str,
 ) -> Api<Value> {
-    let data = object(&body["payload"]);
+    let incoming_raw = Value::Object(object(&body["payload"]));
+    let incoming = object(&normalize_report_draft_payload(&incoming_raw));
     let draft_id = text(field(body, "draft_id"));
     let draft_id = if draft_id.is_empty() {
         id("wrptd")
@@ -517,24 +1111,47 @@ fn draft_save(
     }
     let mut merged = existing
         .as_ref()
-        .map(|row| object(&row["payload"]))
+        .map(|row| object(&normalize_report_draft_payload(&row["payload"])))
         .unwrap_or_default();
-    merged.extend(data);
-    merged.insert("draft_id".into(), json!(draft_id));
-    merged.insert("lifecycle".into(), json!("draft"));
-    merged.insert("updated_by".into(), json!(actor));
-    merged.insert("updated_at".into(), json!(now()));
-    commit(
+    let existing_sections = merged
+        .get("sections")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in incoming {
+        if key == "sections"
+            && let Value::Object(next_sections) = value
+        {
+            let mut combined = existing_sections.clone();
+            combined.extend(next_sections);
+            merged.insert(key, Value::Object(combined));
+        } else {
+            merged.insert(key, value);
+        }
+    }
+    let mut normalized = object(&normalize_report_draft_payload(&Value::Object(merged)));
+    if existing.is_none() && !has_meaningful_draft_content(&Value::Object(normalized.clone())) {
+        return Err(Error::invalid(
+            "report draft requires title, finding_id, or non-empty sections",
+        ));
+    }
+    normalized.insert("draft_id".into(), json!(draft_id));
+    normalized.insert("lifecycle".into(), json!("draft"));
+    normalized.insert("updated_by".into(), json!(actor));
+    normalized.insert("updated_at".into(), json!(now()));
+    let saved = commit(
         s,
         task_id,
         "workbench_report_draft",
         &draft_id,
-        Value::Object(merged),
+        Value::Object(normalized),
         Some(revision),
         command_id,
         true,
         None,
-    )
+    )?;
+    notify_workbench_domain_changed(s, task_id, "reports", "report", &draft_id);
+    Ok(saved)
 }
 
 fn draft_discard(
@@ -1386,18 +2003,33 @@ pub(super) fn apply_command_inner(
         return Ok(marker["output"].clone());
     }
     match kind {
-        "src.workbench.todo.save" => todo_save(s, task_id, body, command_id, actor),
+        "src.workbench.todo.save" => {
+            let res = todo_save(s, task_id, body, command_id, actor)?;
+            let todo_id = res["todo_id"].as_str().unwrap_or("");
+            notify_workbench_domain_changed(s, task_id, "tasks", "task", todo_id);
+            Ok(res)
+        }
         "src.workbench.question.status" => question_status(s, task_id, body, command_id, actor),
         "src.workbench.history.record" => history_record(s, task_id, body, command_id, actor),
         "src.workbench.history.revert" => history_revert(s, task_id, body, command_id, actor),
         "src.workbench.report.draft.save" => draft_save(s, task_id, body, command_id, actor),
-        "src.workbench.report.draft.discard" => draft_discard(s, task_id, body, command_id, actor),
+        "src.workbench.report.draft.discard" => {
+            let res = draft_discard(s, task_id, body, command_id, actor)?;
+            let draft_id = res["draft_id"].as_str().unwrap_or("");
+            notify_workbench_domain_changed(s, task_id, "reports", "report", draft_id);
+            Ok(res)
+        }
         "src.workbench.suggestion.propose" => {
-            suggestion_propose(s, task_id, body, command_id, actor)
+            let res = suggestion_propose(s, task_id, body, command_id, actor)?;
+            notify_workbench_domain_changed(s, task_id, "suggestions", "", "");
+            Ok(res)
         }
         "src.workbench.suggestion.resolve" => {
-            suggestion_resolve(s, task_id, body, command_id, actor)
+            let res = suggestion_resolve(s, task_id, body, command_id, actor)?;
+            notify_workbench_domain_changed(s, task_id, "suggestions", "", "");
+            Ok(res)
         }
+        "src.workbench.ui.focus" => ui_focus(s, task_id, body, command_id, actor),
         "src.workbench.asset.link" => asset_link(s, task_id, body, command_id, actor),
         "src.workbench.object.link" => object_link(s, task_id, body, command_id, actor),
         "src.workbench.asset.tasklink" => task_asset_link(s, task_id, body, command_id, actor),
@@ -1411,7 +2043,12 @@ pub(super) fn apply_command_inner(
         }
         "src.workbench.asset.importance" => asset_importance(s, task_id, body, command_id, actor),
         "src.asset.version.pin" => pin_asset_version(s, task_id, body, command_id, actor),
-        "src.feedback.record" => feedback_record(s, task_id, body, command_id, actor),
+        "src.feedback.record" => {
+            let res = feedback_record(s, task_id, body, command_id, actor)?;
+            let fb_id = res["feedback_id"].as_str().unwrap_or("");
+            notify_workbench_domain_changed(s, task_id, "reports", "feedback", fb_id);
+            Ok(res)
+        }
         "src.project.memory.save" => project_memory_save_direct(s, task_id, body, Some(command_id), actor),
         _ => Err(Error::invalid("unsupported SRC workbench command")),
     }
@@ -1464,7 +2101,11 @@ pub(super) fn query(s: &AppState, task_id: &str, kind: &str, body: &Value) -> Ap
         "src.workbench.report.drafts" => {
             Ok(json!({"items":stored(s, task_id, "workbench_report_draft")?
             .into_iter().filter(|row| row["payload"]["lifecycle"] != "discarded")
-            .map(|row| { let mut value = row["payload"].clone(); value["revision"] = row["revision"].clone(); value })
+            .map(|row| {
+                let mut value = normalize_report_draft_payload(&row["payload"]);
+                value["revision"] = row["revision"].clone();
+                value
+            })
             .collect::<Vec<_>>() }))
         }
         "src.workbench.suggestions" => Ok(json!({"items":stored(s, task_id, "workbench_suggestion")?

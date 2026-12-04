@@ -35,7 +35,7 @@ export function ComposerAsyncUserInput({
       data-testid="composer-async-user-input"
     >
       <header className="flex h-9 items-center gap-2 pl-3 pr-1.5">
-        <Icon name="messageCircle" size={13} className="shrink-0 text-cx-accent" />
+        <Icon name="messageCircle" size={14} className="shrink-0 text-cx-accent" />
         <h2 className="shrink-0 text-cx-sm font-medium text-cx-fg-2">来自模型的问题</h2>
         <p className="min-w-0 flex-1 truncate text-cx-xs text-cx-fg-4">{title}</p>
         <Button size="xs" variant="ghost" icon={expanded ? "chevronUp" : "chevronDown"} onClick={() => setExpanded((value) => !value)}>

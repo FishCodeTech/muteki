@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://muteki.codes/">官网</a> · <a href="https://muteki.codes/docs/">在线文档</a> · <a href="https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3">下载 v0.5.3</a> · <a href="DISCLAIMER.md">免责声明</a> · <a href="CHANGELOG.md">更新日志</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://muteki.codes/">官网</a> · <a href="https://muteki.codes/docs/">在线文档</a> · <a href="https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4">下载 v0.5.4</a> · <a href="DISCLAIMER.md">免责声明</a> · <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 ---
@@ -48,28 +48,28 @@
 
 ## 快速启动
 
-当前公开正式版本为 **[v0.5.3](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3)**（Rust 服务 + Next.js 前端 + macOS 原生壳）。完整安装说明、Desktop/Web 模式对比、远程访问与 Worker/Planner 配置请查阅 **[官网安装与运行指南](https://muteki.codes/docs/installation/)**。
+当前公开正式版本为 **[v0.5.4](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4)**（单二进制 Rust 服务 + Vite 静态前端 + macOS 原生壳）。完整安装说明、Desktop/Web 模式对比、远程访问与 Worker/Planner 配置请查阅 **[官网安装与运行指南](https://muteki.codes/docs/installation/)**。
 
 ### macOS 桌面端（Apple Silicon）
 
-从 [v0.5.3 Release](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.3) 下载 `Muteki-0.5.3-arm64.zip`，解压后将 `Muteki.app` 拖入 `/Applications` 打开。首次打开若提示未公证，前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**。
+从 [v0.5.4 Release](https://github.com/FishCodeTech/muteki/releases/tag/v0.5.4) 下载 `Muteki-0.5.4-arm64.zip`，解压后将 `Muteki.app` 拖入 `/Applications` 打开。首次打开若提示未公证，前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**。
 
 ### 独立 Web 包（Linux / macOS）
 
-从 Release 下载对应平台压缩包（如 `Muteki-Web-0.5.3-linux-amd64.tar.gz`，自带 Node 与 Rust 服务），解压启动后访问 `http://127.0.0.1:3101`：
+从 Release 下载对应平台压缩包（如 `Muteki-Web-0.5.4-linux-amd64.tar.gz`，内置 `muteki-server` 与静态前端资源，无需 Node.js 运行时），解压启动后访问 `http://127.0.0.1:3101`：
 
 ```bash
-tar -xzf Muteki-Web-0.5.3-linux-amd64.tar.gz
-cd muteki-web-0.5.3
-MUTEKI_STATE_DIR="$HOME/.muteki-state" ./bin/node ./launcher.mjs web
+tar -xzf Muteki-Web-0.5.4-linux-amd64.tar.gz
+cd muteki-web-0.5.4
+MUTEKI_STATE_DIR="$HOME/.muteki-state" ./bin/muteki-server web
 ```
 
 ### Docker Compose（推荐用于服务器 / Windows WSL2）
 
 ```bash
 MUTEKI_HOST_DATA_ROOT=/opt/muteki/data \
-MUTEKI_WEB_IMAGE=ghcr.io/fishcodetech/muteki-web:v0.5.3 \
-MUTEKI_WORKER_IMAGE=ghcr.io/fishcodetech/muteki-worker:v0.5.3 \
+MUTEKI_WEB_IMAGE=ghcr.io/fishcodetech/muteki-web:v0.5.4 \
+MUTEKI_WORKER_IMAGE=ghcr.io/fishcodetech/muteki-worker:v0.5.4 \
 MUTEKI_WEB_PASSWORD='replace-with-a-strong-password' \
   docker compose -f docker-compose.release.yml up -d --wait
 ```

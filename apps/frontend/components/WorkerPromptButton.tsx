@@ -23,7 +23,7 @@ function PromptBody({ record }: { record: WorkerPromptRecord }) {
       {record.model && <span className="[overflow-wrap:anywhere]">{record.model}</span>}
       {record.intentId && <span className="[overflow-wrap:anywhere]" title={record.intentId}>{record.intentId}</span>}
       <Button size="sm" variant="ghost" className="ml-auto" onClick={() => copy(record.prompt)} aria-label={t("worker.prompt.copy")}>
-        <MotionIcon active={copied} from="copy" to="check" size={13} />{t(copied ? "common.copied" : "worker.prompt.copy")}
+        <MotionIcon active={copied} from="copy" to="check" size={14} />{t(copied ? "common.copied" : "worker.prompt.copy")}
       </Button>
     </div>
     {record.redacted && <p className="text-cx-xs leading-relaxed text-cx-fg-3">{t("worker.prompt.redacted")}</p>}
@@ -49,7 +49,7 @@ export function WorkerPromptButton({ deck, workerId, name, compact = false, clas
       <Button size="sm" variant="ghost" iconOnly={compact} className={className}
         aria-label={t("worker.prompt.open", { name })} data-tooltip={t("worker.prompt.title")}
         onClick={() => setOpen(true)}>
-        <Icon name="file" size={13} />{!compact && t("worker.prompt.title")}
+        <Icon name="file" size={14} />{!compact && t("worker.prompt.title")}
       </Button>
     </span>
     <Dialog

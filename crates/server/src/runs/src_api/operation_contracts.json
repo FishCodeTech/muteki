@@ -227,8 +227,11 @@
         "enum": [
           "browser",
           "http_tool",
+          "http_send",
           "proxy",
-          "import"
+          "import",
+          "replay",
+          "manual"
         ]
       },
       "actor_ref": {
@@ -3654,7 +3657,13 @@
         "type": "string"
       },
       "status": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "observed",
+          "supported_inference",
+          "unverified"
+        ],
+        "description": "Claim verification status: observed (requires environmental evidence), supported_inference, or unverified"
       },
       "finding_id": {
         "type": "string"
@@ -3665,6 +3674,13 @@
       "evidence_refs": {
         "type": "array",
         "items": {}
+      },
+      "exchange_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional HTTP exchange_ids whose immutable response/request artifacts back this claim"
       },
       "counterevidence_refs": {
         "type": "array",
@@ -5370,13 +5386,64 @@
     "type": "object",
     "properties": {
       "draft_id": {
-        "type": "string"
+        "type": "string",
+        "description": "可选：草稿 ID；新建时可省略自动生成或传入自定义稳定 ID，更新已有草稿时必填"
       },
       "payload": {
         "anyOf": [
           {
             "type": "object",
-            "additionalProperties": {}
+            "description": "报告草稿主体。推荐顶层填 title / target / finding_id / template_id / evidence_ids / sections（后端亦兼容 document 结构与字符串 steps，并统一规范化）。",
+            "properties": {
+              "title": { "type": "string", "description": "漏洞报告标题" },
+              "target": { "type": "string", "description": "受影响目标 URL 或资产标识" },
+              "finding_id": { "type": "string", "description": "关联的发现 ID（sfind-...）" },
+              "template_id": {
+                "type": "string",
+                "description": "模板 ID：general_src / bsrc / butian / edusrc / hackerone-en-v1 / bugcrowd-en-v1 / bilingual-src-v1（亦兼容 generic-zh-v1 / enterprise-src-v1 / edusrc-v1）"
+              },
+              "evidence_exchange_id": { "type": "string", "description": "主决定性 HTTP 流量 ID（sexchange-...）" },
+              "evidence_ids": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "关联的原始证据 ID 列表（exchange_id / artifact_id / screenshot_id）"
+              },
+              "scope_ref": { "type": "string", "description": "关联授权快照 ID" },
+              "plan_ref": { "type": "string", "description": "关联研究计划 ID" },
+              "target_version": { "type": "string", "description": "受影响目标版本" },
+              "readiness": { "type": "string", "enum": ["RED", "YELLOW", "GREEN"] },
+              "summary": { "type": "string", "description": "草稿摘要" },
+              "review_note": { "type": "string", "description": "复核备注" },
+              "material_gaps": { "type": "array", "items": { "type": "string" } },
+              "sections": {
+                "type": "object",
+                "description": "报告正文结构化章节（工作台报告面板直接渲染这些字段）",
+                "properties": {
+                  "scope_and_target": { "type": "string", "description": "受影响目标范围与端点" },
+                  "preconditions": { "type": "string", "description": "攻击者最低权限与前提条件" },
+                  "mechanism": { "type": "string", "description": "漏洞根因与技术机制" },
+                  "normal_vs_actual": { "type": "string", "description": "预期安全行为 vs 实际越界行为对照" },
+                  "steps": {
+                    "anyOf": [
+                      { "type": "array", "items": { "type": "string" } },
+                      { "type": "string" }
+                    ],
+                    "description": "逐步复现步骤数组（每项一步；传字符串时后端自动拆分）"
+                  },
+                  "poc_script": { "type": "string", "description": "可独立运行验证的 PoC 脚本或请求命令" },
+                  "poc_verified": { "type": "boolean" },
+                  "confirmed_impact": { "type": "string", "description": "已证实的安全影响" },
+                  "conditional_impact": { "type": "string", "description": "条件性扩展影响" },
+                  "counterevidence": { "type": "string", "description": "反证与已排除替代解释" },
+                  "cvss_vector": { "type": "string", "description": "CVSS 3.1 向量串" },
+                  "cvss_score": { "type": "number", "description": "CVSS 3.1 分值（0-10）" },
+                  "remediation": { "type": "string", "description": "代码级修复建议" },
+                  "limitations": { "type": "string", "description": "测试边界、限制与环境恢复确认" }
+                },
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true
           },
           {
             "type": "null"
@@ -5385,7 +5452,8 @@
       },
       "base_revision": {
         "type": "integer",
-        "minimum": 0
+        "minimum": 0,
+        "description": "更新已有草稿时必须等于当前 revision；新建时可传 0 或省略"
       }
     },
     "required": [],
@@ -5393,6 +5461,54 @@
     "auto_payload": true,
     "binary_aliases": {},
     "source": "assets_workbench.py:546"
+  },
+  "src.workbench.ui.focus": {
+    "type": "object",
+    "properties": {
+      "workspace": {
+        "type": "string",
+        "enum": ["tasks", "library", "findings", "reports", "traffic"],
+        "description": "要打开并切换到的右侧 SRC 工作台页签：tasks（概览/待办/计划/Run/授权范围）、library（资产）、findings（发现与证据）、reports（报告与草稿）、traffic（流量）。若传入 ref_kind 或 draft_id/report_id/finding_id 可省略并自动推断。"
+      },
+      "ref_kind": {
+        "type": "string",
+        "enum": ["report", "clue", "finding", "source", "asset", "evidence", "task", "todo", "run", "plan", "change", "feedback", "import"],
+        "description": "可选：要聚焦的工作台对象类型"
+      },
+      "ref_id": {
+        "type": "string",
+        "description": "可选：要聚焦打开的对象 ID（如 draft-dom-xss-www-search / sfind-... / wtodo_... / sexchange-...）"
+      },
+      "draft_id": {
+        "type": "string",
+        "description": "可选快捷参数：直接聚焦打开指定报告草稿 ID（等价 workspace=reports, ref_kind=report, ref_id=draft_id）"
+      },
+      "report_id": {
+        "type": "string",
+        "description": "可选快捷参数：直接聚焦打开指定正式报告 ID"
+      },
+      "finding_id": {
+        "type": "string",
+        "description": "可选快捷参数：直接聚焦打开指定发现 ID"
+      },
+      "sub_tab": {
+        "type": "string",
+        "description": "可选：子页签（如 tasks 下的 todo/plan/runs/monitors/scope；reports 下的 reports/feedbacks；findings 下的 list/evidences）"
+      },
+      "open": {
+        "type": "boolean",
+        "description": "默认 true（打开右侧工作台侧边栏）；传 false 可收起关闭右侧工作台"
+      },
+      "maximize": {
+        "type": "boolean",
+        "description": "默认 false；传 true 将右侧工作台最大化聚焦展示"
+      }
+    },
+    "required": [],
+    "additionalProperties": false,
+    "auto_payload": false,
+    "binary_aliases": {},
+    "source": "workbench_records.rs:ui_focus"
   },
   "src.workbench.report.draft.discard": {
     "type": "object",
@@ -6881,14 +6997,25 @@
   "src.artifact.read": {
     "type": "object",
     "properties": {
+      "artifact_id": {
+        "type": "string",
+        "description": "可选快捷参数：读取当前 SRC Task 自有工件 ID（sart_...），服务端自动补全 task_id 并校验 SHA-256 完整性"
+      },
       "ref_data": {
         "type": "object",
-        "additionalProperties": {}
+        "description": "工件引用对象；跨 Task 共享工件必须提供完整冻结字段（task_id/artifact_id/size/version/sha256）",
+        "properties": {
+          "artifact_id": { "type": "string", "description": "工件 ID（sart_...）" },
+          "task_id": { "type": "string", "description": "所属 SRC Task ID（当前 Task 可省略）" },
+          "size": { "type": "integer", "minimum": 0, "description": "工件字节长度（跨 Task 冻结引用必填）" },
+          "version": { "type": "integer", "minimum": 1, "description": "工件版本号（默认 1）" },
+          "sha256": { "type": "string", "description": "可选：预期 SHA-256 摘要校验值" },
+          "media_type": { "type": "string", "description": "可选：预期 MIME 类型" }
+        },
+        "additionalProperties": true
       }
     },
-    "required": [
-      "ref_data"
-    ],
+    "required": [],
     "additionalProperties": false,
     "auto_payload": false,
     "binary_aliases": {},
@@ -7408,11 +7535,34 @@
       "context_id": {
         "type": "string"
       },
+      "role": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
       "domain": {
         "type": "string"
       },
       "raw_cookie_header": {
         "type": "string"
+      },
+      "cookie_string": {
+        "type": "string"
+      },
+      "cookies_json": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        ]
       },
       "cookies": {
         "type": "array",
@@ -7452,7 +7602,7 @@
             "name",
             "value"
           ],
-          "additionalProperties": false
+          "additionalProperties": true
         }
       },
       "headers": {
@@ -9068,6 +9218,132 @@
     "required": [],
     "additionalProperties": true,
     "auto_payload": true,
+    "binary_aliases": {}
+  },
+  "src.run.deep_dive": {
+    "type": "object",
+    "properties": {
+      "target_url": { "type": "string" },
+      "target": { "type": "string" },
+      "goal": { "type": "string" },
+      "question": { "type": "string" },
+      "focus_targets": { "type": "array", "items": { "type": "string" } },
+      "exclude_paths": { "type": "array", "items": { "type": "string" } },
+      "identity_contexts": { "type": "array", "items": { "type": "string" } },
+      "identity_refs": { "type": "array", "items": { "type": "string" } },
+      "seed_exchange_ids": { "type": "array", "items": { "type": "string" } },
+      "seed_fact_seqs": { "type": "array", "items": { "type": "integer" } },
+      "seed_refs": { "type": "array", "items": {} },
+      "budget": { "type": "object", "additionalProperties": true },
+      "sandbox": { "type": "object", "additionalProperties": true },
+      "binding_key": { "type": "string" },
+      "auto_start": { "type": "boolean" },
+      "scope_all_task_targets": { "type": "boolean" }
+    },
+    "required": [],
+    "additionalProperties": false,
+    "auto_payload": false,
+    "binary_aliases": {}
+  },
+  "src.http.send": {
+    "type": "object",
+    "properties": {
+      "url": { "type": "string" },
+      "method": { "type": "string" },
+      "headers": {
+        "anyOf": [
+          { "type": "object", "additionalProperties": true },
+          { "type": "array", "items": {} }
+        ]
+      },
+      "body": {},
+      "body_b64": { "type": "string" },
+      "context_id": { "type": "string" },
+      "mutator_id": { "type": "string" },
+      "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000 },
+      "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
+      "follow_redirects": { "type": "boolean" },
+      "actor_ref": { "type": "string" }
+    },
+    "required": ["url"],
+    "additionalProperties": false,
+    "auto_payload": false,
+    "binary_aliases": {}
+  },
+  "src.identity.diff": {
+    "type": "object",
+    "properties": {
+      "url": { "type": "string" },
+      "exchange_id": { "type": "string" },
+      "method": { "type": "string" },
+      "headers": {
+        "anyOf": [
+          { "type": "object", "additionalProperties": true },
+          { "type": "array", "items": {} }
+        ]
+      },
+      "body": {},
+      "body_b64": { "type": "string" },
+      "contexts": { "type": "array", "items": { "type": "string" } },
+      "baseline_context": { "type": "string" },
+      "mutator_id": { "type": "string" },
+      "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000 },
+      "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 }
+    },
+    "required": [],
+    "additionalProperties": false,
+    "auto_payload": false,
+    "binary_aliases": {}
+  },
+  "src.graph.commit": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string",
+        "enum": ["fact", "observation", "dead_end", "hypothesis", "intent", "directive"]
+      },
+      "entry_kind": { "type": "string" },
+      "text": { "type": "string" },
+      "fact": { "type": "string" },
+      "detail": { "type": "string" },
+      "title": { "type": "string" },
+      "reason": { "type": "string" },
+      "tested_scope": { "type": "string" },
+      "observed_result": { "type": "string" },
+      "goal": { "type": "string" },
+      "hypothesis_id": { "type": "string" },
+      "intent_id": { "type": "string" },
+      "route_hash": { "type": "string" },
+      "coverage_key": { "type": "string" },
+      "target": { "type": "string" },
+      "action": { "type": "string" },
+      "standing": { "type": "boolean" },
+      "directive_id": { "type": "string" },
+      "artifact_refs": { "type": "array", "items": {} },
+      "exchange_ids": { "type": "array", "items": { "type": "string" } },
+      "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+      "actor": { "type": "string" },
+      "worker_class": { "type": "string" },
+      "expected_observable": { "type": "string" },
+      "stop_condition": { "type": "string" },
+      "entries": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
+    },
+    "required": [],
+    "additionalProperties": false,
+    "auto_payload": false,
+    "binary_aliases": {}
+  },
+  "src.graph.query": {
+    "type": "object",
+    "properties": {
+      "kind": { "type": "string" },
+      "query": { "type": "string" },
+      "q": { "type": "string" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+    },
+    "required": [],
+    "additionalProperties": false,
+    "auto_payload": false,
     "binary_aliases": {}
   }
 }

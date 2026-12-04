@@ -74,7 +74,7 @@ export function RelationInspector({
           <button type="button" aria-label={t("collab.action.selectAgent", { name: sourceName })} onClick={() => onSelectAgent(source.id)}>
             <b>{sourceName}</b><small>{roleLabel(source, t)}</small>
           </button>
-          <i><Icon name="arrowRight" size={15} /></i>
+          <i><Icon name="arrowRight" size={16} /></i>
           <button type="button" aria-label={t("collab.action.selectAgent", { name: targetName })} onClick={() => onSelectAgent(target.id)}>
             <b>{targetName}</b><small>{roleLabel(target, t)}</small>
           </button>

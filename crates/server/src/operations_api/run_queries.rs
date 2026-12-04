@@ -94,6 +94,30 @@ pub(super) fn list(state: &AppState, params: &Value, principal: &str, actor: &Va
         ),
         _ => true,
     };
+    let caller = principal
+        .strip_prefix("binding:")
+        .and_then(|s| s.strip_suffix(":live"))
+        .filter(|s| !s.is_empty());
+    let allowed_src_task_ids: Option<HashSet<String>> = if let Some(owner) = caller
+        && crate::control::is_src_scoped_caller(state, owner)
+    {
+        match crate::runs::src_api::resolve_authorized_src_caller(state, owner) {
+            Ok(Some(src_caller)) => Some(
+                crate::runs::src_api::same_src_project_task_ids(&state.store, &src_caller.task)
+                    .map_err(|error| {
+                        (
+                            error.status,
+                            Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+                        )
+                    })?
+                    .into_iter()
+                    .collect(),
+            ),
+            Ok(None) | Err(_) => Some(HashSet::new()),
+        }
+    } else {
+        None
+    };
     let mut rows = crate::runs::list_runs(state, include_archived)
         .map_err(|error| {
             fail(
@@ -107,6 +131,12 @@ pub(super) fn list(state: &AppState, params: &Value, principal: &str, actor: &Va
             run["started"]
                 .as_bool()
                 .unwrap_or(text(run, "status") != "draft")
+                && allowed_src_task_ids.as_ref().is_none_or(|ids| {
+                    run["src_task_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|tid| !tid.is_empty() && ids.contains(tid))
+                })
         })
         .map(|run| summary(&run))
         .collect::<Vec<_>>();

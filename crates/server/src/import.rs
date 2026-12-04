@@ -74,7 +74,7 @@ fn put(
     store.put(
         "import_origins",
         &marker,
-        &json!({"source":"legacy_python"}),
+        &json!({"source":"ccb-ctf"}),
     )?;
     Ok(true)
 }
@@ -114,7 +114,7 @@ fn copy_tree(
                 store.put(
                     "import_files",
                     &key,
-                    &json!({"source":"legacy_python"}),
+                    &json!({"source":"ccb-ctf"}),
                 )?;
                 summary.files += 1;
             }
@@ -151,7 +151,7 @@ fn account(dir: &Path, id: &str) -> Result<Value> {
         "connection":if base.is_some(){"custom"}else{"official"},"base_url":base,
         "provider":text(dir,"PROVIDER"),"revision":text(dir,"REVISION").unwrap_or_else(||"imported".into()),
         "secret":secret,"models":models,"default_model":text(dir,"DEFAULT_MODEL").or_else(||text(dir,"MODEL")),
-        "present":true,"status":"imported","import_source":"legacy_python","import_account":id}),
+        "present":true,"status":"imported","import_source":"ccb-ctf","import_account":id}),
     )
 }
 /// The caller must supply the source project explicitly; only its state directory is read.

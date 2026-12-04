@@ -1158,9 +1158,16 @@ pub fn stage_local_pi_workspace(
             upload_lines.join("\n")
         }
     );
-    let _ = std::fs::write(workspace.join("CHALLENGE.md"), challenge_md);
+    let challenge_path = workspace.join("CHALLENGE.md");
+    if std::fs::read_to_string(&challenge_path).ok().as_deref() != Some(challenge_md.as_str()) {
+        let _ = std::fs::write(&challenge_path, challenge_md);
+    }
 
     Ok((workspace, loaded_skills))
+}
+
+pub fn build_stable_challenge_brief(run_doc: &Value, workspace: &Path) -> String {
+    build_challenge_brief(run_doc, workspace)
 }
 
 fn build_challenge_brief(run_doc: &Value, workspace: &Path) -> String {
@@ -1214,11 +1221,6 @@ fn build_challenge_brief(run_doc: &Value, workspace: &Path) -> String {
     }
     if !description.trim().is_empty() {
         prompt.push_str(&format!("\n## Description\n{}\n", description.trim()));
-    }
-    if let Some(card) = read_state_card(workspace) {
-        prompt.push_str(&format!(
-            "\n## 上次保存的状态卡 (`./work/STATE_CARD.md`)\n{card}\n"
-        ));
     }
     prompt
 }
@@ -1750,12 +1752,14 @@ async fn start_chat_backed_session(
         }
     }
 
-    let binding = json!({
+    let initial_brief = build_challenge_brief(&run_doc, &workspace);
+    let mut binding = json!({
         "run_id": run_id,
         "cwd": workspace.to_string_lossy(),
         "env": env_pairs.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "extra_args": extra_args,
         "execution_generation": opts.execution_generation,
+        "challenge_brief": initial_brief,
     });
 
     let tid = prior_thread
@@ -1806,6 +1810,12 @@ async fn start_chat_backed_session(
     {
         let _guard = state.chat.active.lock().await;
         let bound = crate::chat::load(state, &tid).and_then(|mut v| {
+            if let Some(existing_brief) = v["ctf_binding"]["challenge_brief"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                binding["challenge_brief"] = json!(existing_brief);
+            }
             v["ctf_binding"] = binding;
             v["thread"]["ctf_run_id"] = json!(run_id);
             crate::chat::save(state, &tid, &mut v)
@@ -2027,10 +2037,16 @@ pub(crate) fn apply_chat_start(
     };
     let run_id = binding["run_id"].as_str().unwrap_or("");
     let workspace = PathBuf::from(binding["cwd"].as_str().unwrap_or(""));
-    let run_doc = load_run_doc(state, run_id).unwrap_or_else(|| json!({}));
+    let brief = binding["challenge_brief"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let run_doc = load_run_doc(state, run_id).unwrap_or_else(|| json!({}));
+            build_challenge_brief(&run_doc, &workspace)
+        });
     request.instructions = Some(format!(
-        "{LOCAL_PI_SYSTEM_PROMPT}\n\n---\n\n{}",
-        build_challenge_brief(&run_doc, &workspace)
+        "{LOCAL_PI_SYSTEM_PROMPT}\n\n---\n\n{brief}"
     ));
     request.mcp_servers.clear();
     for row in binding["env"].as_array().into_iter().flatten() {
@@ -2088,7 +2104,6 @@ fn write_tool_artifact(
         "exit_code": exit_code,
         "duration_ms": duration_ms,
         "input": input,
-        "output": output,
         "content": output,
         "referenced_files": referenced,
         "turn_index": turn_index,
@@ -2096,7 +2111,7 @@ fn write_tool_artifact(
     });
     let _ = std::fs::write(
         workspace.join(&rel_art),
-        serde_json::to_string_pretty(&record).unwrap_or_default(),
+        serde_json::to_string(&record).unwrap_or_default(),
     );
     record_tool_artifact_on_run(state, run_id, seq, &rel_art, item_id, tool_name, &referenced);
     let preview = output.chars().take(500).collect::<String>();
@@ -2975,7 +2990,7 @@ pub fn build_inspector_snapshot(state: &AppState, run_id: &str, run_doc: &Value)
             },
             "preview": parsed
                 .as_ref()
-                .and_then(|p| p.get("output"))
+                .and_then(|p| p.get("content").or_else(|| p.get("output")))
                 .and_then(Value::as_str)
                 .map(|s| s.chars().take(240).collect::<String>()),
             "referenced_files": verified_refs,
@@ -3007,7 +3022,7 @@ pub fn build_inspector_snapshot(state: &AppState, run_id: &str, run_doc: &Value)
                 "status": if content.is_some() { "ok" } else { "unreadable" },
                 "preview": parsed
                     .as_ref()
-                    .and_then(|p| p.get("output"))
+                    .and_then(|p| p.get("content").or_else(|| p.get("output")))
                     .and_then(Value::as_str)
                     .map(|s| s.chars().take(240).collect::<String>()),
                 "referenced_files": [],
@@ -4265,16 +4280,18 @@ pub async fn build_full_local_pi_catalog(state: &Arc<AppState>) -> Result<Value,
     if use_agent_credentials
         && let Ok(cred_rows) = state.store.list("credential_accounts")
     {
+        let state_dir = crate::native_chat::state_dir(state);
         for row in cred_rows {
-                let eng = row
-                    .get("engine")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let eng = crate::compat::account_engine(&row);
                 if eng != "pi" && eng != "cli-pi" {
                     continue;
                 }
-                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                let id = row
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("id").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim();
                 if id.is_empty() {
                     continue;
                 }
@@ -4283,6 +4300,9 @@ pub async fn build_full_local_pi_catalog(state: &Arc<AppState>) -> Result<Value,
                 } else {
                     format!("account:{id}")
                 };
+                let usable = row.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                    && crate::compat::account_present(&row, Some(&state_dir))
+                    && !matches!(row["status"].as_str(), Some("failed" | "missing"));
                 credential_account_rows.push(row.clone());
                 accounts.push(json!({
                     "id": account_key,
@@ -4291,7 +4311,7 @@ pub async fn build_full_local_pi_catalog(state: &Arc<AppState>) -> Result<Value,
                     "connection": row.get("connection").and_then(Value::as_str).unwrap_or("official"),
                     "endpoint": row.get("base_url").and_then(Value::as_str).unwrap_or(""),
                     "default_model": row.get("default_model").and_then(Value::as_str).unwrap_or(""),
-                    "usable": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    "usable": usable,
                     "detail": row.get("base_url").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("已配置 Pi 凭据账号"),
                 }));
         }
@@ -4771,8 +4791,8 @@ pub async fn run_local_pi_compatibility_probe(state: &Arc<AppState>, req: &Value
             }
         }
         let mut err_buf = String::new();
-        if let Some(mut err) = stderr {
-            let _ = err.read_to_string(&mut err_buf).await;
+        if let Some(err) = stderr {
+            let _ = err.take(1024 * 1024).read_to_string(&mut err_buf).await;
         }
         let status = child.wait().await;
         (status, lines, err_buf, first_token_ms)

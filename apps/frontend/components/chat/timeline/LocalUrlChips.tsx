@@ -53,7 +53,7 @@ export function LocalUrlChips({
           title="在预览面板中打开（⌘/Ctrl+点击在新标签页打开）"
           className="cx-press group inline-flex h-7 max-w-full items-center gap-1.5 rounded-full ring-1 ring-cx-ring bg-cx-elevated pl-2 pr-2.5 text-cx-xs font-medium text-cx-fg-2 shadow-cx-xs hover:ring-cx-ring-strong hover:text-cx-fg"
         >
-          <Icon name="globe" size={13} className="shrink-0 text-cx-accent" />
+          <Icon name="globe" size={14} className="shrink-0 text-cx-accent" />
           <span className="text-cx-fg-3 group-hover:text-cx-fg-2">在预览中打开</span>
           <span className="min-w-0 truncate font-cx-mono text-cx-xs">{previewUrlLabel(url)}</span>
           <Icon name="arrowUpRight" size={12} className="shrink-0 text-cx-fg-4 group-hover:text-cx-fg-3" />

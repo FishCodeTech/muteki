@@ -147,10 +147,9 @@ pub(super) fn list(s: &AppState, id: &str) -> Api<Value> {
 }
 
 fn find_node() -> Option<String> {
-    if let Ok(path) = std::env::var("MUTEKI_NODE") {
-        if !path.is_empty() && std::path::Path::new(&path).is_file() {
-            return Some(path);
-        }
+    let resolved = crate::host_process::node_path();
+    if resolved.is_file() {
+        return Some(resolved.to_string_lossy().into_owned());
     }
     for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
         if std::path::Path::new(candidate).is_file() {

@@ -57,7 +57,7 @@ export function ChoiceCards<V extends string>({
                 selected ? "border-cx-accent bg-cx-accent text-cx-accent-fg" : "border-cx-border-strong bg-cx-elevated",
               )}
             >
-              {selected ? <Icon name="check" size={10} /> : null}
+              {selected ? <Icon name="check" size={12} /> : null}
             </span>
           </button>
         );

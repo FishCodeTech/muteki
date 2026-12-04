@@ -105,7 +105,7 @@ def extract_native(archive_path: Path, destination: Path, version: str) -> None:
         release = json.loads((candidate / "release.json").read_text(encoding="utf-8"))
         if release.get("schema_version") != 1 or release.get("version") != version:
             raise RuntimeError("原生升级资产版本与发布清单不匹配")
-        for relative in ("bin/node", "bin/muteki-server", "frontend/server.js", "launcher.mjs"):
+        for relative in ("bin/muteki-server", "frontend/index.html"):
             if not (candidate / relative).is_file():
                 raise RuntimeError(f"原生升级资产缺少 {relative}")
         os.replace(candidate, destination)
@@ -212,13 +212,13 @@ def main() -> int:
     native = ensure_native(root, metadata)
     managed_root = install_root(root)
     state = prepare_native_state(native, managed_root)
-    node = native / "bin" / "node"
-    launcher = native / "launcher.mjs"
+    server = native / "bin" / "muteki-server"
     environment = os.environ.copy()
     environment["MUTEKI_INSTALL_ROOT"] = str(managed_root)
     environment["MUTEKI_RELEASE_ROOT"] = str(native)
     environment["MUTEKI_STATE_DIR"] = str(state)
-    os.execve(node, [str(node), str(launcher), *sys.argv[1:]], environment)
+    args = sys.argv[1:] or ["web"]
+    os.execve(server, [str(server), *args], environment)
     return 0
 
 

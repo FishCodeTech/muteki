@@ -1067,6 +1067,7 @@ impl PiMapper {
     fn complete_turn(&mut self) -> Vec<AgentEvent> {
         self.assistant_ids.clear();
         self.finalized_messages.clear();
+        self.tool_items.clear();
         self.streaming_assistant = None;
         let last_stop = self.last_stop_reason.take();
         let compact_err = self.compaction_failed_reason.take();
@@ -1351,6 +1352,9 @@ impl PiMapper {
                     .and_then(|r| r.get("content"))
                     .unwrap_or(&Value::Null),
             );
+        }
+        if status != ItemStatus::InProgress {
+            self.tool_items.remove(&id);
         }
         vec![match status {
             ItemStatus::InProgress if has_result => AgentEvent::ItemUpdated(item),

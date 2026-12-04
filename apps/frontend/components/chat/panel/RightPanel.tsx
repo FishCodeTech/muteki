@@ -44,6 +44,7 @@ import {
 import type { SurfaceContext } from "./types";
 import { SurfaceRenderer } from "./SurfaceRenderer";
 import {
+  ExtensionSurfaceHost,
   PanelSheetContext,
   extensionPanelRatio,
   extensionSurface,
@@ -53,6 +54,7 @@ import {
   usePanelExtensions,
   type PanelExtensionConfig,
 } from "./extensions";
+import type { ConversationView } from "@/lib/useConversation";
 
 interface LauncherEntry {
   id: string;
@@ -97,7 +99,7 @@ interface LauncherItem {
 }
 
 const LAUNCHER: LauncherItem[] = [
-  { kind: "diff", label: "变更", description: "按回合或工作树审查代码改动", icon: "gitCompare", key: "D", needsWorkspace: true },
+  { kind: "diff", label: "变更", description: "按轮次或工作树审查代码改动", icon: "gitCompare", key: "D", needsWorkspace: true },
   { kind: "preview", label: "预览", description: "在面板内打开本地服务或网页", icon: "globe", key: "B" },
   { kind: "files", label: "文件", description: "浏览、搜索和预览工作区文件", icon: "folderTree", key: "F", needsWorkspace: true },
   { kind: "terminal", label: "终端", description: "在工作区打开持久交互终端", icon: "terminal", key: "T", needsWorkspace: true },
@@ -130,8 +132,7 @@ function Favicon({ url }: { url: string | null }) {
       return null;
     }
   }, [url]);
-  if (!src || failed) return <Icon name="globe" size={13} />;
-  // eslint-disable-next-line @next/next/no-img-element
+  if (!src || failed) return <Icon name="globe" size={14} />;
   return <img src={src} alt="" width={13} height={13} className="size-[13px] rounded-[3px]" onError={() => setFailed(true)} />;
 }
 const SurfaceTab = memo(function SurfaceTab({
@@ -197,7 +198,7 @@ const SurfaceTab = memo(function SurfaceTab({
         )}
       >
         <span className={cn("grid size-4 shrink-0 place-items-center", active ? "text-cx-fg-2" : "text-cx-fg-4")}>
-          {surface.kind === "preview" ? <Favicon url={surface.url} /> : <Icon name={surfaceIcon(surface, extensions)} size={13} />}
+          {surface.kind === "preview" ? <Favicon url={surface.url} /> : <Icon name={surfaceIcon(surface, extensions)} size={14} />}
         </span>
         <span className="min-w-0 truncate">{title}</span>
         <button
@@ -210,7 +211,7 @@ const SurfaceTab = memo(function SurfaceTab({
             active ? "opacity-100" : "opacity-0 group-hover/tab:opacity-100",
           )}
         >
-          <Icon name="x" size={11} />
+          <Icon name="x" size={12} />
         </button>
       </div>
       {ctx.render(
@@ -299,7 +300,8 @@ function Launcher({ threadId, entries, title, description }: { threadId: string;
   );
 }
 
-export interface RightPanelProps extends Omit<SurfaceContext, "active"> {
+export interface RightPanelProps extends Omit<SurfaceContext, "active" | "view"> {
+  view: ConversationView | null;
   sheet: boolean;
   sidebarWidth: number;
   instant?: boolean;
@@ -328,28 +330,40 @@ export function RightPanel({
   onAttachToComposer,
   onDiffAnnotationSend,
 }: RightPanelProps) {
-  const ownsView = view.thread.thread_id === threadId;
-  const domId = `workspace-surface${useId()}`;
   const extensions = usePanelExtensions();
+  const ownsView = Boolean(extensions?.exclusive) || view?.thread.thread_id === threadId;
+  const domId = `workspace-surface${useId()}`;
   const entries = useMemo(() => launcherEntries(extensions, hasWorkspace), [extensions, hasWorkspace]);
   const panel = useChatPanel(threadId);
   const storedWidth = useChatPanelWidth();
   const ratioConfig = extensions?.widthRatio;
   const storedRatio = useExtensionPanelRatio();
   const [dragging, setDragging] = useState(false);
-  const [viewport, setViewport] = useState(1440);
+  const [transitionsArmed, setTransitionsArmed] = useState(false);
+  const [viewport, setViewport] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 1440));
   const dragId = useRef<string | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
   const draftWidth = useRef<number | null>(null);
 
+  useEffect(() => {
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => setTransitionsArmed(true));
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, []);
+
   const stableOpenDetails = useLatestCallback(onOpenDetails)!;
   const stableCite = useLatestCallback(onCiteToComposer);
   const stableAttach = useLatestCallback(onAttachToComposer);
   const stableDiffSend = useLatestCallback(onDiffAnnotationSend);
-  const baseCtx = useMemo<Omit<SurfaceContext, "active">>(
-    () => ({
+  const baseCtx = useMemo<Omit<SurfaceContext, "active"> | null>(
+    () => (view ? {
       threadId,
       view,
       events,
@@ -359,11 +373,11 @@ export function RightPanel({
       onCiteToComposer: stableCite,
       onAttachToComposer: stableAttach,
       onDiffAnnotationSend: stableDiffSend,
-    }),
+    } : null),
     [threadId, view, events, tools, hasWorkspace, stableOpenDetails, stableCite, stableAttach, stableDiffSend],
   );
-  const activeCtx = useMemo<SurfaceContext>(() => ({ ...baseCtx, active: true }), [baseCtx]);
-  const inactiveCtx = useMemo<SurfaceContext>(() => ({ ...baseCtx, active: false }), [baseCtx]);
+  const activeCtx = useMemo<SurfaceContext | null>(() => (baseCtx ? { ...baseCtx, active: true } : null), [baseCtx]);
+  const inactiveCtx = useMemo<SurfaceContext | null>(() => (baseCtx ? { ...baseCtx, active: false } : null), [baseCtx]);
 
   const draggingRef = useRef(false);
   const rawDragWidth = useRef<number | null>(null);
@@ -412,7 +426,7 @@ export function RightPanel({
     setDragging(active);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const update = () => setViewport(window.innerWidth);
     update();
     window.addEventListener("resize", update);
@@ -551,7 +565,9 @@ export function RightPanel({
             onClick={() => chatPanel.setMaximized(threadId, !panel.maximized)}
           />
         ) : null}
-        <IconButton icon="panelRightClose" label="关闭面板" shortcut="mod+alt+b" size="md" className={control} onClick={() => chatPanel.close(threadId)} />
+        {sheet ? (
+          <IconButton icon="panelRightClose" label="关闭面板" shortcut="mod+alt+b" size="md" className={control} onClick={() => chatPanel.close(threadId)} />
+        ) : null}
       </div>
     </div>
   );
@@ -564,7 +580,7 @@ export function RightPanel({
         <Launcher threadId={threadId} entries={entries} title={extensions?.launcherTitle} description={extensions?.launcherDescription} />
       ) : null}
       {(ownsView ? panel.surfaces : []).map((surface) => {
-        const active = !showLauncher && surface.id === panel.activeId;
+        const active = open && !showLauncher && surface.id === panel.activeId;
         return (
           <div
             key={surface.id}
@@ -575,7 +591,11 @@ export function RightPanel({
             inert={!active}
             className="absolute inset-0 flex flex-col"
           >
-            <SurfaceRenderer surface={surface} ctx={active ? activeCtx : inactiveCtx} />
+            {surface.kind === "extension" ? (
+              <ExtensionSurfaceHost surface={surface} threadId={threadId} active={active} />
+            ) : activeCtx && inactiveCtx ? (
+              <SurfaceRenderer surface={surface} ctx={active ? activeCtx : inactiveCtx} />
+            ) : null}
           </div>
         );
       })}
@@ -602,6 +622,7 @@ export function RightPanel({
 
   const dockedFocus = maximized && docked;
   const shownWidth = effectiveWidth;
+  const disableMotion = dragging || instant || !transitionsArmed;
   return (
     <aside
       ref={asideRef}
@@ -611,11 +632,11 @@ export function RightPanel({
       data-open={open}
       data-maximized={maximized || undefined}
       data-docked={dockedFocus || undefined}
-      data-instant={instant ? "true" : undefined}
+      data-instant={instant || !transitionsArmed ? "true" : undefined}
       {...{ [REFLOW_PANEL_ATTR]: "" }}
       className={cn(
         "cx-panel-aside flex shrink-0 border-l border-l-transparent bg-cx-bg",
-        !(dragging || instant) && "transition-[width,left,bottom] duration-[240ms] ease-cx-drawer motion-reduce:transition-none",
+        !disableMotion && "transition-[width,left,bottom] duration-[240ms] ease-cx-drawer motion-reduce:transition-none",
         dockedFocus
           ? "absolute right-0 top-0 z-30 border-b border-b-cx-border-subtle border-l-0 shadow-cx-md"
           : maximized ? "absolute inset-y-0 right-0 z-30 h-full" : "relative h-full",
@@ -642,7 +663,7 @@ export function RightPanel({
           ref={columnRef}
           className={cn(
             "flex h-full min-w-0 flex-col [contain:layout_paint]",
-            !(dragging || instant) && "transition-[opacity,transform] duration-[160ms] ease-cx-out motion-reduce:transition-none",
+            !disableMotion && "transition-[opacity,transform] duration-[160ms] ease-cx-out motion-reduce:transition-none",
             !open && "opacity-0 translate-x-2",
           )}
           style={{ width: maximized ? "100%" : shownWidth }}

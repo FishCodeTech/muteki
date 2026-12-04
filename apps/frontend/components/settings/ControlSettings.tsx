@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { ControlReviewRecords } from "./ControlReviewRecords";
 import { DEFAULT_SUBAGENT_POLICY, SubagentPolicySettings } from "./SubagentPolicySettings";
 import { useCallback, useEffect, useMemo, useState } from "react";

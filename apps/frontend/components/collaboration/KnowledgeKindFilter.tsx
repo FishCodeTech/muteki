@@ -45,7 +45,7 @@ export function KnowledgeKindChips({
             aria-pressed={on}
             onClick={() => onToggle(kind)}
           >
-            <Icon name={knowledgeIcon(kind)} size={11} />
+            <Icon name={knowledgeIcon(kind)} size={12} />
             <span>{knowledgeLabel(kind, t, mode)}</span>
             <span className="cx-tabular opacity-75">{count}</span>
           </Chip>

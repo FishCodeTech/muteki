@@ -8,6 +8,10 @@ import { flushConversationPersistence } from "@/lib/conversationPersistence";
 import { AgentPageContext, useAgentPage } from "./AgentPageContext";
 import { ConversationRouteLink } from "@/components/conversation/ConversationNavigation";
 import { reportVisibleThread } from "@/lib/desktopShell";
+import { listSrcTasks, srcTasksSnapshot } from "@/lib/srcApi";
+import { srcTaskThreadId, type SrcTask } from "@/lib/srcTypes";
+import { resolveConversationRoute } from "@/lib/threadRoute";
+import { isSameAppOrigin, resolveAppUrl } from "@/lib/appOrigin";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Button, Callout, Checkbox, Dialog, IconButton, Popover, TextArea, TextField, Toaster, toast, ResizeHandle } from "@muteki/ui";
@@ -16,12 +20,24 @@ import {
   chatPanel,
   useChatPanel,
 } from "@/lib/chatPanelStore";
-import { countPanes, paneLayoutStore, usePaneLayout } from "@/lib/paneLayoutStore";
+import {
+  countPanes,
+  findPaneLeaf,
+  paneDraftId,
+  paneLayoutStoreFor,
+  PRIMARY_PANE_ID,
+  usePaneLayout,
+  type PaneLeaf,
+  type PaneTarget,
+} from "@/lib/paneLayoutStore";
 import {
   ConversationPaneWorkspace,
+  focusPane,
   PaneLayoutMenu,
+  PaneLayoutSubmenu,
   type PaneChildContext,
 } from "./ConversationPaneWorkspace";
+import { openableDelegatedThreadIds } from "./conversationAgentTree";
 import { cn } from "@/lib/cn";
 import {
   allCredentialModels,
@@ -84,12 +100,12 @@ import {
   writeChatLastSelection,
 } from "@/lib/conversationDefaults";
 import { resolveNewConversationSelection } from "@/lib/newConversationSelection";
-import { useChatPreferences, sendKeyHint, type RunningSendDefault } from "@/lib/chatPreferences";
+import { useChatPreferences, type RunningSendDefault } from "@/lib/chatPreferences";
 import { projectDefaultPersistFeedback } from "@/lib/projectDefaultPersistFeedback";
 import { resolveComposerRuntimeBind } from "@/lib/conversationComposerBind";
 import { isInternalCtfThread, upsertConversationThread } from "@/lib/conversationInbox";
 import { resolveComposerBindingRestore } from "@/lib/composerRestoreBinding";
-import { providerNoticeScope, providerSwitchPreview, runtimeHandoffNoticeUpdate } from "@/lib/providerSwitchNotice";
+import { providerNoticeScope, providerSwitchPreview, runtimeHandoffNoticeUpdate, threadMoveNotice } from "@/lib/providerSwitchNotice";
 import {
   pushJumpBackFromThread,
   shouldRestoreReadingPosition,
@@ -221,7 +237,8 @@ import { SIDE_CHAT_KEY, createSideChat, discardSideChat, queueSideChatQuote, req
 import type { RunSideChatTarget } from "@/components/run-side/runSideChatStore";
 import { ConversationSidebar, type ConversationSidebarLabels } from "./ConversationSidebar";
 import { ConversationHeader } from "./ConversationHeader";
-import { ConversationThreadDetails, useThreadDetailsState } from "./ConversationThreadDetails";
+import { ThreadChangesButton } from "./ThreadChangesButton";
+import { ThreadHeaderMenu } from "./ThreadHeaderMenu";
 import { ConversationHome, type ConversationHomeProps, type ConversationHomeSuggestion } from "./ConversationHome";
 import {
   ConversationStreamBottomPanel,
@@ -251,7 +268,7 @@ import { ConversationNavigationContext, type ConversationNavigation } from "./Co
 import { ConversationLocalPreviewContext } from "@/lib/conversationPreviewMode";
 export type { ConversationNavigation } from "./ConversationNavigation";
 import { ConversationModelPicker, type ProjectDefaultControl } from "./ConversationModelPicker";
-import { ConversationComposerModes, type ConversationComposerModesHandle } from "./ConversationComposerModes";
+import { ComposerPlanModeHint, ConversationComposerModes, type ConversationComposerModesHandle } from "./ConversationComposerModes";
 import { credentialForRuntime, effectiveServiceTier, modelThinkingControls, readPreferredServiceTier, rememberedModelEffort, rememberModelEffort, validModelEffort } from "@/lib/modelReasoning";
 import { ComposerContextStrip } from "./ComposerContextStrip";
 import { ComposerStashModal } from "./ComposerStashModal";
@@ -277,7 +294,8 @@ import {
   nextFocusableIndex,
 } from "@/lib/mobileSidebarFocus";
 import { ConversationShortcutsHelp } from "./ConversationShortcutsHelp";
-import { desktopChatBridge } from "@/lib/desktopChatBridge";
+import { pullPendingNativeShare, registerShareConsumer, restoreSharedAttachments } from "@/lib/androidShare";
+import { desktopChatBridge, isAndroidClient } from "@/lib/desktopChatBridge";
 import {
   capabilitiesFor, descriptorForEngine, loadProviderDescriptors, readyCatalog, runtimeScopesModelCatalog,
   useProviderDescriptors, type ProviderDescriptorCatalog,
@@ -476,6 +494,96 @@ function experienceDraftKey(threadId: string, draftId: string, scope?: string): 
   return composerDraftKey(threadId, draftId);
 }
 
+function hrefPath(href: string): string {
+  return href.split(/[?#]/)[0] || "/";
+}
+
+function hrefWithSearch(href: string, search: string): string {
+  if (!search) return href;
+  return `${href}${href.includes("?") ? "&" : "?"}${search}`;
+}
+
+function threadIdFromHref(threadHref: (threadId: string) => string, href: string): string {
+  const marker = "__muteki_pane_thread__";
+  const template = hrefPath(threadHref(marker));
+  const at = template.indexOf(marker);
+  if (at < 0) return "";
+  const prefix = template.slice(0, at);
+  const suffix = template.slice(at + marker.length);
+  const path = hrefPath(href);
+  if (!path.startsWith(prefix) || !path.endsWith(suffix) || path.length <= prefix.length + suffix.length) return "";
+  const raw = path.slice(prefix.length, path.length - suffix.length);
+  if (raw.includes("/")) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return "";
+  }
+}
+
+type PaneShellContext = PaneChildContext & { openInPrimary: (target: PaneTarget) => void };
+
+function SecondaryPaneShell({ leaf, ctx, navigation, experience, mainContentId, sidebarId }: {
+  leaf: PaneLeaf;
+  ctx: PaneShellContext;
+  navigation: ConversationNavigation;
+  experience?: ConversationExperience;
+  mainContentId: string;
+  sidebarId: string;
+}) {
+  const threadHref = experience?.threadHref ?? defaultThreadHref;
+  const newThreadHref = experience?.newThreadHref ?? defaultNewThreadHref;
+  const { store } = ctx;
+  const search = leaf.search || "";
+  const paneNavigation = useMemo<ConversationNavigation>(() => {
+    const newPath = hrefPath(newThreadHref("pane"));
+    const ownPath = leaf.threadId ? hrefPath(threadHref(leaf.threadId)) : newPath;
+    const go = (href: string, replace: boolean, options?: { scroll?: boolean }) => {
+      const url = resolveAppUrl(href);
+      const delegate = () => (replace ? navigation.router.replace(href, options) : navigation.router.push(href, options));
+      if (!isSameAppOrigin(url)) { delegate(); return; }
+      const params = new URLSearchParams(url.search);
+      let target: PaneTarget | null = null;
+      if (url.pathname === newPath) {
+        const draft = params.get("draft") || (replace && !leaf.threadId ? paneDraftId(search) : "") || String(Date.now());
+        params.set("draft", draft);
+        target = { threadId: "", search: params.toString() };
+      } else {
+        params.delete("draft");
+        const resolved = url.pathname === ownPath && leaf.threadId ? leaf.threadId : threadIdFromHref(threadHref, url.pathname);
+        if (resolved) target = { threadId: resolved, search: params.toString() };
+      }
+      if (!target) { delegate(); return; }
+      const next = target;
+      const changesConversation = next.threadId !== leaf.threadId || paneDraftId(next.search) !== paneDraftId(search);
+      const apply = () => {
+        const shown = store.openInPane(leaf.id, next);
+        if (shown && shown !== leaf.id) focusPane(store.workspace, shown);
+      };
+      if (!replace && changesConversation) store.recordNavigation(apply);
+      else apply();
+    };
+    return {
+      pathname: ownPath,
+      searchParams: new URLSearchParams(search),
+      router: {
+        push: (href: string, options?: { scroll?: boolean }) => go(href, false, options),
+        replace: (href: string, options?: { scroll?: boolean }) => go(href, true, options),
+      },
+    };
+  }, [leaf.id, leaf.threadId, search, navigation, threadHref, newThreadHref, store]);
+  return (
+    <ConversationShell
+      threadId={leaf.threadId}
+      navigation={paneNavigation}
+      experience={experience}
+      mainContentId={mainContentId}
+      sidebarId={sidebarId}
+      paneChild={ctx}
+    />
+  );
+}
+
 export function ConversationShell({ threadId = "", navigation, experience, mainContentId = CONVERSATION_MAIN_CONTENT_ID, sidebarId = "conversation-sidebar", sideOf, paneChild }: {
   threadId?: string;
   navigation: ConversationNavigation;
@@ -483,19 +591,19 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   mainContentId?: string;
   sidebarId?: string;
   sideOf?: { threadId: string; title: string; overlay: boolean; onClose: () => void; sideChat?: { parentStatus: SideChatParentStatus; runOwned?: boolean; runTargets?: RunSideChatTarget[] } };
-  paneChild?: PaneChildContext;
+  paneChild?: PaneShellContext;
 }) {
   const sideChat = sideOf?.sideChat;
   const runSideChat = Boolean(sideChat?.runOwned);
   const isolatedChrome = Boolean(sideOf || paneChild);
-  const paneLayout = usePaneLayout();
+  const paneStore = paneLayoutStoreFor(experience?.draftScope || "chat");
+  const paneLayout = usePaneLayout(paneStore);
   const paneCount = countPanes(paneLayout.root);
-  useEffect(() => {
-    if (!isolatedChrome) {
-      paneLayoutStore.setPrimaryThread(threadId);
-    }
-  }, [isolatedChrome, threadId]);
   const { router, pathname, searchParams } = navigation;
+  const routeDraft = searchParams.get("draft") || "";
+  useEffect(() => {
+    if (!isolatedChrome) paneStore.setPrimaryTarget(threadId, routeDraft);
+  }, [isolatedChrome, threadId, routeDraft, paneStore]);
   const parentAgentPage = useAgentPage();
   const [agentPage, setAgentPage] = useState<string | null>(null);
   const [agentPageWidth, setAgentPageWidth] = useState(520);
@@ -534,7 +642,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
           if (sideId && !active) return null;
           if (!sideId) {
             return <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-              <Icon name="messages" size={22} className="text-cx-fg-3" />
+              <Icon name="messages" size={20} className="text-cx-fg-3" />
               <p className="text-cx-sm text-cx-fg-3">这个标签来自旧版侧边聊天，不包含主对话上下文。</p>
               <Button size="md" onClick={() => { chatPanel.closeSurface(ownerId, surface.id); void startSideChat(ownerId); }}>开启新的侧边聊天</Button>
             </div>;
@@ -555,7 +663,8 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   });
   const liveRefreshList = liveThreads.refresh;
   const liveMarkThreadsRead = liveThreads.markThreadsRead;
-  const liveConversation = useConversation(preview ? "" : threadId);
+  const mainChat = !preview && !sideChat && !experience;
+  const liveConversation = useConversation(preview ? "" : threadId, mainChat);
   useEffect(() => {
     if (!threadId || preview) return;
     return reportVisibleThread(threadId);
@@ -582,6 +691,61 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     loadOlderMessages: async () => false,
     jumpToLatestMessages: async () => false,
   } : liveConversation, [liveConversation, preview, previewView]);
+  useEffect(() => {
+    if (preview || sideOf || experience || paneChild || !threadId) return;
+    if (!pathname.startsWith("/chat/")) return;
+    let routeThreadId = "";
+    try {
+      routeThreadId = decodeURIComponent(pathname.split("/")[2] || "");
+    } catch {
+      return;
+    }
+    if (routeThreadId !== threadId) return;
+    const loaded = conversation.view?.thread.thread_id === threadId ? conversation.view.thread : undefined;
+    const loadedState = conversation.view?.thread.thread_id === threadId ? conversation.view.state : undefined;
+    const listed = liveThreads.threads.find((item) => item.thread_id === threadId);
+    const mode = loaded?.mode || listed?.mode;
+    const knownSrcTaskId = loaded?.src_task_id || listed?.src_task_id || "";
+    if (mode !== "src" && !knownSrcTaskId) return;
+    const lineage = loadedState?.lineage ?? listed?.state?.lineage;
+    const rootThreadId = lineage?.root_thread_id || "";
+    const matchTask = (task: SrcTask) => {
+      const bound = srcTaskThreadId(task);
+      return bound === threadId || (Boolean(rootThreadId) && bound === rootThreadId);
+    };
+    const immediateTaskId = knownSrcTaskId || srcTasksSnapshot()?.find(matchTask)?.task_id || "";
+    if (immediateTaskId) {
+      router.replace(resolveConversationRoute(
+        { thread_id: threadId, mode, src_task_id: immediateTaskId, lineage },
+        { preserveSubagentQuery: true },
+      ));
+      return;
+    }
+    let cancelled = false;
+    void listSrcTasks(false)
+      .then((tasks) => {
+        if (cancelled) return;
+        const foundTaskId = tasks.find(matchTask)?.task_id || "";
+        router.replace(resolveConversationRoute(
+          { thread_id: threadId, mode, src_task_id: foundTaskId, lineage },
+          { preserveSubagentQuery: true },
+        ));
+      })
+      .catch(() => {
+        if (!cancelled) router.replace("/src");
+      });
+    return () => { cancelled = true; };
+  }, [
+    preview,
+    sideOf,
+    experience,
+    paneChild,
+    threadId,
+    pathname,
+    conversation.view,
+    liveThreads.threads,
+    router,
+  ]);
   const draftParam = searchParams.get("draft") || "";
   const draftScope = experience?.draftScope;
   const draftKey = experienceDraftKey(threadId, draftParam, draftScope);
@@ -631,9 +795,9 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     },
   );
   useEffect(() => {
-    if (!latestListEventKey) return;
+    if (!latestListEventKey || preview || sideChat || liveThreads.inboxStatus === "connected") return;
     void refreshList();
-  }, [latestListEventKey, refreshList]);
+  }, [latestListEventKey, liveThreads.inboxStatus, preview, refreshList, sideChat]);
 
   const [credentialRows, setCredentials] = useState<ConversationCredential[]>([]);
   const [credentialSource, setCredentialSource] = useState<SourceState>(sourceLoading());
@@ -960,9 +1124,11 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     window.addEventListener("pointerdown", clear, true);
     return () => window.removeEventListener("pointerdown", clear, true);
   }, [rightPanelInstant]);
-  const [panelSheet, setPanelSheet] = useState(false);
   const sheetBreakpoint = panelExtensions?.sheetBreakpoint ?? PANEL_SHEET_BREAKPOINT;
-  useEffect(() => {
+  const [panelSheet, setPanelSheet] = useState(() => (
+    typeof window !== "undefined" ? window.matchMedia(`(max-width: ${sheetBreakpoint}px)`).matches : false
+  ));
+  useLayoutEffect(() => {
     const mq = window.matchMedia(`(max-width: ${sheetBreakpoint}px)`);
     const sync = () => setPanelSheet(mq.matches);
     sync();
@@ -1021,15 +1187,17 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     if (modelPickerOpen) setCompactComposerScope("");
   }, [modelPickerOpen]);
   const panelControlsRef = useRef<HTMLDivElement | null>(null);
-  const detailsButtonRef = useRef<HTMLButtonElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
-  const threadDetails = useThreadDetailsState(mainRef);
-  const [mainLeft, setMainLeft] = useState(0);
-  useEffect(() => {
+  const [mainLeft, setMainLeft] = useState<number | null>(null);
+  useLayoutEffect(() => {
     const shell = shellRef.current;
     const main = mainRef.current;
     if (!shell || !main || typeof ResizeObserver === "undefined") return;
-    const measure = () => { if (!paneResizing()) setMainLeft(main.offsetLeft); };
+    const measure = () => {
+      if (paneResizing()) return;
+      const offset = Math.max(0, Math.round(main.getBoundingClientRect().left - shell.getBoundingClientRect().left));
+      setMainLeft((prev) => (prev === offset ? prev : offset));
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(shell);
@@ -1091,21 +1259,26 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     toggleSidebarCollapsed,
     sidebarWidth,
     setSidebarWidth,
+    compactScreen,
     mobileSidebarOpen,
     setMobileSidebarOpen,
     headerSlot,
     previewSidebarWidth,
   } = useConversationChrome();
-  const renderHeader = (header: React.ReactNode) => (headerSlot && !isolatedChrome && paneCount <= 1 ? createPortal(header, headerSlot) : header);
+  const effectiveMainLeft = mainLeft ?? (isolatedChrome || compactScreen || sidebarCollapsed ? 0 : sidebarWidth);
+  const activePaneLeaf = paneCount > 1 && paneLayout.activePaneId !== PRIMARY_PANE_ID ? findPaneLeaf(paneLayout.root, paneLayout.activePaneId) : null;
+  const sidebarActiveThreadId = activePaneLeaf ? activePaneLeaf.threadId : threadId;
+  const headerPortaled = Boolean(headerSlot) && !isolatedChrome && paneCount <= 1;
+  const renderHeader = (header: React.ReactNode) => (headerPortaled && headerSlot ? createPortal(header, headerSlot) : header);
   const openAgentPage = useCallback((id: string) => {
     if (sideOf && parentAgentPage) { parentAgentPage(id); return; }
     if (id === threadId) return;
     const width = shellRef.current?.clientWidth || window.innerWidth;
-    if (panelSheet || width - (sidebarCollapsed ? 0 : sidebarWidth) < 1280) chatPanel.close(threadId);
+    if (panelSheet || width - (sidebarCollapsed || isolatedChrome ? 0 : sidebarWidth) < 1280) chatPanel.close(threadId);
     setAgentPage(id);
     const params = new URLSearchParams(searchParams.toString()); params.set("agent", id);
     router.replace(`${pathname}?${params}`, {scroll: false});
-  }, [sideOf, parentAgentPage, threadId, panelSheet, sidebarCollapsed, sidebarWidth, searchParams, pathname, router]);
+  }, [sideOf, parentAgentPage, threadId, panelSheet, sidebarCollapsed, sidebarWidth, isolatedChrome, searchParams, pathname, router]);
   const closeAgentPage = useCallback(() => {
     setAgentPage(null);
     const params = new URLSearchParams(searchParams.toString()); params.delete("agent");
@@ -1117,7 +1290,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     const root = shellRef.current;
     if (!root) return;
     const measure = () => {
-      const body = root.clientWidth - (sidebarCollapsed ? 0 : sidebarWidth);
+      const body = root.clientWidth - (sidebarCollapsed || isolatedChrome ? 0 : sidebarWidth);
       setAgentPageSheet(body < 760);
       setAgentPageMax(Math.max(360, body - 360));
     };
@@ -1128,7 +1301,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     });
     observer.observe(root); measure();
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [sideOf, sidebarCollapsed, sidebarWidth]);
+  }, [sideOf, sidebarCollapsed, sidebarWidth, isolatedChrome]);
   useEffect(() => {
     if (!sideOf || !conversation.view) return;
     if (sideChat && !takeSideChatFocus(threadId)) return;
@@ -1228,8 +1401,31 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     return () => window.clearTimeout(timer);
   }, [requestPathInput]);
 
+  const navigateSecondaryPane = useCallback((target: PaneTarget): boolean => {
+    if (isolatedChrome) return false;
+    const snap = paneStore.getSnapshot();
+    if (countPanes(snap.root) <= 1) return false;
+    const showing = paneStore.paneShowing(target);
+    const paneId = showing || snap.activePaneId;
+    if (paneId === PRIMARY_PANE_ID) {
+      if (snap.activePaneId !== PRIMARY_PANE_ID) {
+        paneStore.setActivePane(PRIMARY_PANE_ID);
+        focusPane(paneStore.workspace, PRIMARY_PANE_ID);
+      }
+      return false;
+    }
+    paneStore.recordNavigation(() => {
+      const shown = paneStore.openInPane(paneId, target);
+      if (shown) focusPane(paneStore.workspace, shown);
+    });
+    return true;
+  }, [isolatedChrome, paneStore]);
+
   const startNewChat = useCallback((nextProjectId = "", preserveRuntime = false) => {
     const nextDraft = String(Date.now());
+    const draftTarget: PaneTarget = { threadId: "", search: `draft=${encodeURIComponent(nextDraft)}` };
+    const inSecondaryPane = !isolatedChrome && countPanes(paneStore.getSnapshot().root) > 1 && paneStore.getSnapshot().activePaneId !== PRIMARY_PANE_ID;
+    if (inSecondaryPane && nextProjectId) preserveRuntime = true;
     pendingProjectIdRef.current = nextProjectId;
     const current = composerSnapshotRef.current;
     writeChatLastSelection({
@@ -1246,8 +1442,9 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       flushComposerDraftStore();
     }
     setMobileSidebarOpen(false);
+    if (inSecondaryPane && navigateSecondaryPane(draftTarget)) return;
     router.push(newThreadHref(nextDraft));
-  }, [router, newThreadHref, draftScope]);
+  }, [router, newThreadHref, draftScope, isolatedChrome, paneStore, navigateSecondaryPane]);
 
   useDesktopMenuAcceleratorSync();
 
@@ -1268,20 +1465,36 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       const owner = (e.target instanceof Element ? e.target : document.activeElement)?.closest(".ai-conv-shell");
       if ((owner && owner !== shellRef.current) || (!owner && isolatedChrome)) return;
       const mod = e.metaKey || e.ctrlKey;
-      if (!isolatedChrome && mod && !e.altKey && (e.key === "\\" || e.code === "Backslash")) {
+      const paneShortcuts = !sideOf;
+      const shortcutPaneId = paneChild?.paneId || (owner ? PRIMARY_PANE_ID : paneStore.getSnapshot().activePaneId);
+      if (paneShortcuts && mod && !e.altKey && (e.key === "\\" || e.key === "|" || e.code === "Backslash")) {
         e.preventDefault();
-        const activeId = paneLayoutStore.getSnapshot().activePaneId;
-        paneLayoutStore.splitPane(activeId, e.shiftKey ? "vertical" : "horizontal");
+        const created = paneStore.splitPane(shortcutPaneId, e.shiftKey ? "vertical" : "horizontal");
+        if (created) focusPane(paneStore.workspace, created);
         return;
       }
-      if (!isolatedChrome && !inTextField(e.target) && mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+      if (paneShortcuts && !inTextField(e.target) && mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        paneLayoutStore.toggleZoomPane();
+        paneStore.toggleZoomPane(shortcutPaneId);
+        focusPane(paneStore.workspace, shortcutPaneId);
         return;
       }
-      if (!isolatedChrome && mod && e.shiftKey && !e.altKey && (e.key === "[" || e.key === "]")) {
+      const bracket = e.code === "BracketLeft" || e.key === "[" || e.key === "{" ? "prev" : e.code === "BracketRight" || e.key === "]" || e.key === "}" ? "next" : null;
+      if (paneShortcuts && mod && e.shiftKey && !e.altKey && bracket) {
         e.preventDefault();
-        paneLayoutStore.focusDirection(e.key === "]" ? "next" : "prev");
+        if (paneStore.getSnapshot().activePaneId !== shortcutPaneId) paneStore.setActivePane(shortcutPaneId);
+        const next = paneStore.focusDirection(bracket);
+        if (next) focusPane(paneStore.workspace, next);
+        return;
+      }
+      const escapeTarget = e.target instanceof Element ? e.target : null;
+      if (paneShortcuts && e.key === "Escape" && !mod && !e.altKey && !e.defaultPrevented && paneStore.getSnapshot().zoomedPaneId
+        && (!inTextField(escapeTarget) || Boolean(escapeTarget?.closest("[data-c34-composer]")))
+        && !document.querySelector("[role='menu'], [role='listbox'], [role='dialog'][aria-modal='true']")
+        && !shortcutsHelpOpen && !detailsPayload && !readingPrefsOpen && !mobileSidebarOpen) {
+        e.preventDefault();
+        const restored = paneStore.unzoom();
+        if (restored) focusPane(paneStore.workspace, restored);
         return;
       }
       const mac = isMacPlatform();
@@ -1358,10 +1571,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
         if (shortcutsHelpOpen) { setShortcutsHelpOpen(false); return; }
         if (detailsPayload) { setDetailsPayload(null); focusComposer(); return; }
         if (readingPrefsOpen) { setReadingPrefsOpen(false); focusComposer(); return; }
-        if (!isolatedChrome && paneLayoutStore.getSnapshot().zoomedPaneId) {
-          paneLayoutStore.unzoom();
-          return;
-        }
         if (infoDrawerOpen) { setInfoDrawerOpen(false); focusComposer(); return; }
         if (bottomPanelOpen) { setBottomPanelOpen(false); focusComposer(); return; }
         if (dockRepliesOpen) { setDockRepliesOpen(false); return; }
@@ -1382,7 +1591,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [startNewChat, shortcutsHelpOpen, detailsPayload, infoDrawerOpen, readingPrefsOpen, rightPanelOpen, bottomPanelOpen, mobileSidebarOpen, threadId, panel, toggleSidebarCollapsed, panelExtensions, experience?.panelExtensions, dockRepliesOpen]);
+  }, [startNewChat, shortcutsHelpOpen, detailsPayload, infoDrawerOpen, readingPrefsOpen, rightPanelOpen, bottomPanelOpen, mobileSidebarOpen, threadId, panel, toggleSidebarCollapsed, panelExtensions, experience?.panelExtensions, dockRepliesOpen, paneStore, paneChild?.paneId, sideOf]);
 
   useEffect(() => {
     const wasOpen = shortcutsHelpWasOpenRef.current;
@@ -1514,7 +1723,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
         pendingProjectIdRef.current = "";
         restoredBindingContextRef.current = { draftKey, projectId: draft.projectId || "" };
       }
-      if (restoredNeedsReselect && !desktopChatBridge()) {
+      if (restoredNeedsReselect && !desktopChatBridge()?.restoreAttachment) {
         setNotice("部分附件无法恢复本地文件，请重新选择后再发送");
       }
     } else {
@@ -1556,7 +1765,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   }, [draftKey, threadId, storageScope, draftRuntimeFields, defaultMode]);
 
   useEffect(() => {
-    if (!desktopChatBridge()) return;
+    if (!desktopChatBridge()?.restoreAttachment) return;
     const { attachments: nextAttachments } = hydrateComposerDraft(draftKey);
     let restoring = true;
     void restoreComposerDraftAttachments(draftKey).then((restored) => {
@@ -2734,6 +2943,30 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     latestRuntimeHandoffNotice, setHandoffNotice,
   ]);
 
+  const latestMove = useConversationStreamSelector(
+    conversation.stream,
+    streamThreadId,
+    (snapshot) => {
+      for (let index = snapshot.events.length - 1; index >= 0; index--) {
+        const event = snapshot.events[index];
+        if (event.event_type === "core.turn.started") return "";
+        if (event.event_type === "core.thread.moved") {
+          return `${event.seq}\n${threadMoveNotice(event.payload as Record<string, unknown> | undefined)}`;
+        }
+      }
+      return "";
+    },
+  );
+  const [dismissedMove, setDismissedMove] = useThreadScopedString(commandScope);
+  const moveNotice = latestMove && dismissedMove !== latestMove ? latestMove.slice(latestMove.indexOf("\n") + 1) : "";
+  const seenMoveRef = useRef<{ threadId: string; move: string } | null>(null);
+  const refreshConversation = conversation.refresh;
+  useEffect(() => {
+    const seen = seenMoveRef.current;
+    seenMoveRef.current = { threadId: streamThreadId || "", move: latestMove };
+    if (seen && seen.threadId === streamThreadId && latestMove && seen.move !== latestMove) void refreshConversation();
+  }, [latestMove, streamThreadId, refreshConversation]);
+
   const running = Boolean(conversation.view?.state.running_turn_id);
   const backgroundTurnId = String(conversation.view?.runtime_connection?.background_turn_id || "");
   const steerEnabled = canInvoke(threadMatrix, "steer");
@@ -2822,7 +3055,11 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   const handleCreateProjectFromDirectory = useCallback(async (): Promise<string | null> => {
     if (desktopChatBridge()) {
       setPreferPathInput(true); setRequestPathInput(true);
-      setDirectoryIssue({ message: "请明确选择桌面本机目录或输入服务宿主路径；本机目录须确认服务可访问后才能用作项目目录" });
+      setDirectoryIssue({
+        message: isAndroidClient()
+          ? "请输入远程服务宿主上的项目目录路径，服务端将直接校验可访问性"
+          : "请明确选择桌面本机目录或输入服务宿主路径；本机目录须确认服务可访问后才能用作项目目录",
+      });
       return null;
     }
     if (projectCreating) return null;
@@ -4012,13 +4249,13 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   const rewindDisable = disableCopy(threadMatrix, "rewind");
   const rewindDisabled = !canInvoke(threadMatrix, "rewind");
   const rewindReason = [
-    rewindDisable.reason || conversation.view?.rewind_capability?.reason || "原生回退不可用",
+    rewindDisable.reason || conversation.view?.rewind_capability?.reason || "当前模型不支持回退",
     (rewindDisable.alternative
       || conversation.view?.rewind_capability?.alternative
-      || "可改用 Fork（保留源历史）或重新执行本轮（保留文件）")
+      || "可用「从这里分叉」或「编辑」代替")
       ? `替代：${rewindDisable.alternative
         || conversation.view?.rewind_capability?.alternative
-        || "可改用 Fork（保留源历史）或重新执行本轮（保留文件）"}`
+        || "可用「从这里分叉」或「编辑」代替"}`
       : "",
   ].filter(Boolean).join("；");
 
@@ -4032,12 +4269,12 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   const openImpact = async (
     mode: ImpactMode,
     turnId: string,
-    options?: { text?: string; sourceThreadId?: string },
-  ) => {
+    options?: { text?: string; sourceThreadId?: string; direct?: boolean },
+  ): Promise<boolean> => {
     const previewThreadId = mode === "fork"
       ? (options?.sourceThreadId || impactForkSource?.threadId || threadId)
       : threadId;
-    if (!previewThreadId || !turnId) return;
+    if (!previewThreadId || !turnId) return false;
     const generation = ++impactGenerationRef.current;
     const ownerScope = conversationStorageScope();
     const ownerDraft = draftKey;
@@ -4069,37 +4306,45 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       const preview = await fetchImpactPreview(previewThreadId, turnId, mode, {
         text: options?.text,
       }) as ImpactPreviewResponse;
-      if (generation !== impactGenerationRef.current || composerSnapshotRef.current.draftKey !== ownerDraft || ownerScope !== conversationStorageScope()) return;
-      setImpactPreview(preview as ImpactPreview);
+      if (generation !== impactGenerationRef.current || composerSnapshotRef.current.draftKey !== ownerDraft || ownerScope !== conversationStorageScope()) return false;
+      const impact = preview as ImpactPreview;
+      setImpactPreview(impact);
+      const editedSeed = mode === "edit_resend"
+        ? (options?.direct ? options.text : readEditBuffer(previewThreadId, turnId)?.text ?? options?.text) ?? preview.target_text_preview ?? ""
+        : "";
       if (mode === "edit_resend") {
-        const seed = readEditBuffer(previewThreadId, turnId)?.text ?? options?.text ?? preview.target_text_preview ?? "";
-        setImpactEditedText(seed);
-        writeEditBuffer(previewThreadId, turnId, seed);
+        setImpactEditedText(editedSeed);
+        writeEditBuffer(previewThreadId, turnId, editedSeed);
       }
+      let commandId: string;
       if (mode === "retry") {
         const retryIntent = await ensureRetryIntent(previewThreadId, turnId);
-        setImpactCommandId(retryIntent.commandId);
+        commandId = retryIntent.commandId;
       } else {
-        setImpactCommandId(
-          `cmd_c11_${mode}_${turnId}_${Date.now().toString(36)}`,
-        );
+        commandId = `cmd_c11_${mode}_${turnId}_${Date.now().toString(36)}`;
+      }
+      setImpactCommandId(commandId);
+      const touchesFiles = Boolean(impact.checkpoint?.available && (impact.checkpoint.changes?.length ?? 0) > 0);
+      if (options?.direct && (mode === "retry" || mode === "edit_resend") && !touchesFiles) {
+        setImpactLoading(false);
+        return await runImpact({ preview: impact, editedText: editedSeed, commandId, fileMode: "keep_files" });
       }
       setImpactOpen(true);
+      return true;
     } catch (exc) {
-      if (generation !== impactGenerationRef.current || composerSnapshotRef.current.draftKey !== ownerDraft || ownerScope !== conversationStorageScope()) return;
+      if (generation !== impactGenerationRef.current || composerSnapshotRef.current.draftKey !== ownerDraft || ownerScope !== conversationStorageScope()) return false;
       setError(exc instanceof Error ? exc.message : String(exc));
+      return false;
     } finally {
       if (generation === impactGenerationRef.current) setImpactLoading(false);
     }
   };
 
   const handleRetry = (turnId: string) => {
-    void openImpact("retry", turnId);
+    void openImpact("retry", turnId, { direct: true });
   };
 
-  const handleEditTurn = (turnId: string, text: string) => {
-    void openImpact("edit_resend", turnId, { text });
-  };
+  const handleEditTurn = (turnId: string, text: string) => openImpact("edit_resend", turnId, { text, direct: true });
 
   const handleRewindTurn = (turnId: string) => {
     void openImpact("native_rewind", turnId);
@@ -4176,20 +4421,31 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   };
 
   const confirmImpact = () => {
+    if (!impactPreview || impactLoading) return;
+    void runImpact({ preview: impactPreview, editedText: impactEditedText, commandId: impactCommandId || undefined });
+  };
+
+  const runImpact = async (input: {
+    preview: ImpactPreview;
+    editedText: string;
+    commandId?: string;
+    fileMode?: ImpactFileMode;
+  }): Promise<boolean> => {
+    const { preview: impactPreview, editedText: impactEditedText } = input;
     const owner = impactOwnerRef.current;
-    if (!impactPreview || impactLoading || !owner || owner.draftKey !== draftKey || owner.scope !== conversationStorageScope()) return;
-    if (impactPreview.target_turn_id !== owner.turnId || (impactPreview.mode === "edit_resend" && !impactEditedText.trim())) return;
+    if (!owner || owner.draftKey !== draftKey || owner.scope !== conversationStorageScope()) return false;
+    if (impactPreview.target_turn_id !== owner.turnId || (impactPreview.mode === "edit_resend" && !impactEditedText.trim())) return false;
     const mode = String(impactPreview.mode || "retry") as ImpactMode;
     const turnId = impactPreview.target_turn_id;
-    const commandId = impactCommandId || undefined;
-    const fileMode: ImpactFileMode = impactPreview.checkpoint?.available ? impactFileMode : "keep_files";
+    const commandId = input.commandId;
+    const fileMode: ImpactFileMode = input.fileMode ?? (impactPreview.checkpoint?.available ? impactFileMode : "keep_files");
     const filesNote = fileMode === "restore_files" ? "文件已回退到该轮开始前" : "文件保持原状";
     const commandThreadId = impactCommandThreadId({
       mode,
       currentThreadId: threadId,
       frozenSourceThreadId: impactForkSource?.threadId,
     });
-    if (!commandThreadId) return;
+    if (!commandThreadId) return false;
     const generation = impactGenerationRef.current;
     const isCurrent = () => generation === impactGenerationRef.current && impactOwnerRef.current === owner && owner.scope === conversationStorageScope() && owner.draftKey === composerSnapshotRef.current.draftKey;
     const confirmReceipt = (state: string) => {
@@ -4197,7 +4453,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       if (state !== "completed") { setNotice("原操作已受理但尚未确认完成；编辑内容和原命令身份保留，请核对回执后继续", "accepted"); return false; }
       return true;
     };
-    void execute(async () => {
+    return execute(async () => {
       if (mode === "fork") {
         const receipt = await sendConversationCommand(
           commandThreadId,
@@ -4346,7 +4602,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   const archiveImpactLines = (thread: ConversationThread): string[] => {
     const lines: string[] = [];
     const state = thread.state;
-    if (state.running_turn_id) lines.push("正在运行的回合将被停止");
+    if (state.running_turn_id) lines.push("正在运行的一轮将被停止");
     if (state.pending_approval) lines.push("待审批请求将随归档关闭会话");
     if (state.pending_user_input) lines.push("待用户输入将无法继续提交");
     if ((state.queue_count || 0) > 0) {
@@ -4520,11 +4776,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
 
   const sidebarSelectThread = useLatestCallback((id: string) => {
     setMobileSidebarOpen(false);
-    const snap = paneLayoutStore.getSnapshot();
-    if (countPanes(snap.root) > 1 && !paneLayoutStore.isPrimaryPane(snap.activePaneId)) {
-      paneLayoutStore.setPaneThread(snap.activePaneId, id);
-      return;
-    }
+    if (navigateSecondaryPane({ threadId: id, search: "" })) return;
     if (id === threadId && !searchParams.size) return;
     const href = threadHref(id);
     if (!experience && !isolatedChrome && /^\/chat\/[^/]+$/.test(pathname)) {
@@ -4537,6 +4789,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     const previousDraft = threadId ? latestNewComposerDraftId({ scope: draftScope }) : null;
     if (previousDraft !== null) {
       setMobileSidebarOpen(false);
+      if (navigateSecondaryPane({ threadId: "", search: `draft=${encodeURIComponent(previousDraft)}` })) return;
       router.push(newThreadHref(previousDraft));
       return;
     }
@@ -4546,6 +4799,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     const previousDraft = threadId ? latestNewComposerDraftId({ scope: draftScope, projectId: nextProjectId }) : null;
     if (previousDraft !== null) {
       setMobileSidebarOpen(false);
+      if (navigateSecondaryPane({ threadId: "", search: `draft=${encodeURIComponent(previousDraft)}` })) return;
       router.push(newThreadHref(previousDraft));
       return;
     }
@@ -4567,14 +4821,17 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   });
   const sidebarForkThread = useLatestCallback((t: ConversationThread) => handleFork(t.thread_id, t.state.running_turn_id || undefined));
   const sidebarArchiveThread = useLatestCallback((t: ConversationThread) => handleArchive(t.thread_id));
+  const sidebarUnarchiveThread = useLatestCallback((t: ConversationThread) => handleArchive(t.thread_id));
+  const sidebarThreadDeleted = useLatestCallback((deletedId: string) => {
+    if (deletedId === threadId) startNewChat();
+  });
+  const sidebarOpenSearch = useLatestCallback(() => {
+    setCommandSessionsInstant(false);
+    setCommandSessionsOpen(true);
+  });
   const sidebarArchiveProjectThreads = useLatestCallback(handleArchiveProjectThreads);
   const sidebarDeleteProject = useLatestCallback(handleDeleteProject);
   const sidebarDeleteEmptyProjects = useLatestCallback(handleDeleteEmptyProjects);
-  const sidebarSelectMessageHit = useLatestCallback((nextThreadId: string, messageId: string) => {
-    pushJumpBackFromThread(threadId);
-    setMobileSidebarOpen(false);
-    router.push(threadMessageHref(nextThreadId, messageId));
-  });
 
   const handleApprovalDecision = (
     approvalId: string,
@@ -4784,6 +5041,32 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
 
   const appendComposerTextRef = useRef(appendComposerText);
   appendComposerTextRef.current = appendComposerText;
+  const handleAddFilesRef = useRef(handleAddFiles);
+  handleAddFilesRef.current = handleAddFiles;
+  const setErrorRef = useRef(setError);
+  setErrorRef.current = setError;
+  useEffect(() => {
+    if (preview) return;
+    let active = true;
+    const unregister = registerShareConsumer((payload) => {
+      if (!active) return;
+      if (payload.text && payload.text.trim()) {
+        appendComposerTextRef.current(payload.text);
+      }
+      if (payload.attachments && payload.attachments.length > 0) {
+        void restoreSharedAttachments(payload.attachments).then(({ files, errors }) => {
+          if (!active) return;
+          if (files.length > 0) handleAddFilesRef.current(files);
+          if (errors.length > 0) setErrorRef.current(`分享附件加载失败：${errors.join("；")}`);
+        });
+      }
+    });
+    void pullPendingNativeShare();
+    return () => {
+      active = false;
+      unregister();
+    };
+  }, [preview]);
   const dockFocusRef = useRef(dockFocus);
   dockFocusRef.current = dockFocus;
   const composerHandle = previewHost?.composerHandle;
@@ -4919,46 +5202,48 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
     setRightPanelInstant(false);
     chatPanel.open(threadId, "agents");
   };
-  const delegatedThreadIds = useMemo(
-    () => (conversation.view?.state.subagents || []).map((node) => node.agent_id).filter(Boolean),
-    [conversation.view?.state.subagents],
-  );
+  const delegatedThreadIds = useMemo(() => openableDelegatedThreadIds(conversation.view, threadId), [conversation.view, threadId]);
+  const openInPrimary = useCallback((target: PaneTarget) => {
+    const draft = paneDraftId(target.search);
+    const params = new URLSearchParams(target.search);
+    params.delete("draft");
+    const href = target.threadId ? hrefWithSearch(threadHref(target.threadId), params.toString()) : newThreadHref(draft || String(Date.now()));
+    if (paneChild) paneChild.openInPrimary(target);
+    else router.push(href);
+  }, [paneChild, threadHref, newThreadHref, router]);
+  const paneLayoutMenu = !sideOf ? (
+    <PaneLayoutMenu
+      store={paneStore}
+      paneId={paneChild?.paneId || PRIMARY_PANE_ID}
+      delegatedThreadIds={delegatedThreadIds}
+      compact={Boolean(paneChild)}
+      onPromote={openInPrimary}
+    />
+  ) : null;
+  const paneLayoutSubmenu = !sideOf ? (
+    <PaneLayoutSubmenu
+      store={paneStore}
+      paneId={paneChild?.paneId || PRIMARY_PANE_ID}
+      delegatedThreadIds={delegatedThreadIds}
+      onPromote={openInPrimary}
+    />
+  ) : null;
+  const paneCloseButton = paneChild && !paneChild.isPrimary ? (
+    <IconButton
+      size="sm"
+      icon="x"
+      label="关闭此窗格"
+      onClick={paneChild.onClose}
+      data-testid={`pane-close-${paneChild.paneId}`}
+    />
+  ) : null;
   const panelControls = conversation.view && threadId ? (
     <div ref={panelControlsRef} className="flex items-center gap-1" data-testid="conversation-panel-controls">
       {experience?.headerActions}
-      {!sideOf ? (
-        <PaneLayoutMenu
-          paneId={paneChild?.paneId || "pane-primary"}
-          currentThreadId={threadId}
-          delegatedThreadIds={delegatedThreadIds}
-          compact={Boolean(paneChild)}
-        />
-      ) : null}
-      {paneChild && !paneChild.isPrimary ? (
-        <IconButton
-          size="sm"
-          icon="x"
-          label="关闭此窗格"
-          onClick={paneChild.onClose}
-          data-testid={`pane-close-${paneChild.paneId}`}
-        />
-      ) : null}
-      <IconButton
-        size="md"
-        ref={detailsButtonRef}
-        icon="alignJustify"
-        label={threadDetails.visible ? "隐藏对话详情" : "显示对话详情"}
-        active={threadDetails.visible}
-        aria-expanded={threadDetails.visible}
-        data-testid="thread-details-toggle"
-        onClick={threadDetails.toggle}
-      />
+      {paneCloseButton}
       {!panelExtensions?.exclusive ? (
-        <IconButton
-          size="md"
-          icon="gitCompare"
-          label="变更"
-          shortcut="mod+alt+d"
+        <ThreadChangesButton
+          view={conversation.view}
           active={rightPanelOpen && activeSurface?.kind === "diff"}
           disabled={!hasWorkspace && !(conversation.view.artifacts || []).length}
           onClick={() => { setDetailsPayload(null); setRightPanelInstant(false); chatPanel.toggle(threadId, "diff"); }}
@@ -4990,6 +5275,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
           else chatPanel.toggle(threadId);
         }}
       />
+      <ThreadHeaderMenu rootPath={conversation.view.workspace?.root_path || ""} paneLayout={paneLayoutSubmenu} />
     </div>
   ) : null;
 
@@ -5031,26 +5317,24 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
         threadHref={threadHref}
         labels={experience?.sidebarLabels}
         preferencesScope={projectScope}
-        restrictSearchToThreads
-        includeSrcInSearch={defaultMode === "src"}
         projectNavigationOnly={Boolean(experience?.projectNavigationOnly)}
         threads={sidebarThreads}
         projects={sidebarProjects}
-        activeThreadId={threadId}
+        activeThreadId={sidebarActiveThreadId}
         onSelectThread={sidebarSelectThread}
         onNewChat={sidebarNewChat}
         onNewChatForProject={experience?.hideProjects ? undefined : sidebarNewChatForProject}
         onCreateFolder={experience?.hideProjects ? undefined : (projectScope === "src" ? openRepoLessProjectDialog : sidebarCreateFolder)}
         onDeleteProject={experience?.hideProjects || preview ? undefined : sidebarDeleteProject}
         onDeleteEmptyProjects={experience?.hideProjects || preview ? undefined : sidebarDeleteEmptyProjects}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
+        onOpenSearch={sidebarOpenSearch}
         onRenameThread={preview ? undefined : sidebarRenameThread}
         onRenameThreadTitle={preview ? undefined : sidebarRenameThreadTitle}
         onForkThread={experience?.allowFork === false ? undefined : sidebarForkThread}
         onArchiveThread={experience?.projectNavigationOnly || preview ? undefined : sidebarArchiveThread}
+        onUnarchiveThread={experience?.projectNavigationOnly || preview ? undefined : sidebarUnarchiveThread}
+        onThreadDeleted={sidebarThreadDeleted}
         onArchiveProjectThreads={experience?.projectNavigationOnly || experience?.hideProjects ? undefined : sidebarArchiveProjectThreads}
-        onSelectMessageHit={sidebarSelectMessageHit}
         onMarkThreadsRead={markThreadsRead}
         collapsed={sidebarCollapsed}
         onCollapse={toggleSidebarCollapsed}
@@ -5080,15 +5364,24 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             id={paneChild ? `${mainContentId}-${paneChild.paneId}` : mainContentId}
             tabIndex={-1}
             className={cn("ai-conv-main relative flex min-w-0 flex-1 flex-col overflow-hidden bg-cx-bg", !isolatedChrome && agentPage && agentPageSheet && "invisible") }
-            style={headerSlot && !isolatedChrome && paneCount <= 1 ? ({ "--cx-header-h": "0px" } as React.CSSProperties) : undefined}
+            style={headerPortaled ? ({ "--cx-header-h": "0px" } as React.CSSProperties) : undefined}
             aria-label="对话主内容"
             inert={mobileSidebarOpen || panelMaximized || undefined}
             aria-hidden={mobileSidebarOpen || panelMaximized || undefined}
           >
+        {paneChild && !paneChild.isPrimary && !(conversation.view && threadId) ? (
+          <header className="flex h-10 shrink-0 items-center gap-1 border-b border-cx-border-subtle px-3" data-testid={`pane-placeholder-header-${paneChild.paneId}`}>
+            <span className="min-w-0 flex-1 truncate text-cx-sm text-cx-fg-2">
+              {!threadId ? "新对话" : firstThreadLoadFailed ? "无法打开对话" : "正在载入对话…"}
+            </span>
+            {paneLayoutMenu}
+            {paneCloseButton}
+          </header>
+        ) : null}
         {conversation.view ? (
           <>
             {sideChat ? <header className="flex h-9 shrink-0 items-center gap-1.5 border-b border-cx-border-subtle px-3 text-cx-xs text-cx-fg-3" data-testid="side-chat-header">
-              <Icon name="gitFork" size={13} className="shrink-0 text-cx-fg-4" />
+              <Icon name="gitFork" size={14} className="shrink-0 text-cx-fg-4" />
               <span className="min-w-0 truncate" title={sideOf?.title}>
                 {runSideChat ? (
                   conversation.view?.thread.side_chat?.target_kind === "worker" && conversation.view?.thread.side_chat?.worker_id
@@ -5136,19 +5429,9 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                 setBottomPanelInstant(false);
                 setBottomPanelOpen((open) => !open);
               }}
-              className={headerSlot ? "h-full border-b-0 bg-transparent pr-0 sm:pr-0" : undefined}
+              className={headerPortaled ? "h-full border-b-0 bg-transparent pr-0 sm:pr-0" : undefined}
               sidebarId={sidebarId}
               threadHref={threadHref}
-              sidebarToggle={sidebarCollapsed && !headerSlot ? (
-                <IconButton
-                  icon="panelLeft"
-                  label="展开对话导航"
-                  aria-expanded={false}
-                  aria-controls={sidebarId}
-                  onClick={toggleSidebarCollapsed}
-                  className="max-md:hidden"
-                />
-              ) : undefined}
               onOpenPendingSend={openPendingSend}
               onNewInProject={() => startNewChat(conversation.view?.thread.project_id || undefined)}
               onOpenInfo={() => setInfoDrawerOpen(true)}
@@ -5164,26 +5447,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
               onArchive={experience?.projectNavigationOnly || preview ? undefined : () => handleArchive(threadId)}
               busy={interactionBusy}
             />)}
-            <ConversationThreadDetails
-              view={conversation.view}
-              projectName={activeProjectName}
-              state={threadDetails}
-              anchorRef={detailsButtonRef}
-              onOpenInfo={() => setInfoDrawerOpen(true)}
-              onOpenArtifact={(artifact) => openDetails({
-                type: "artifact",
-                title: artifact.name || "上下文",
-                subtitle: artifact.artifactId,
-                artifact: {
-                  artifactId: artifact.artifactId,
-                  name: artifact.name,
-                  kind: artifact.kind,
-                  mediaType: artifact.mediaType,
-                  size: artifact.size,
-                  threadId: conversation.view?.thread.thread_id,
-                },
-              })}
-            />
             <Popover
               open={readingPrefsOpen}
               onOpenChange={setReadingPrefsOpen}
@@ -5252,7 +5515,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                     href="/settings/agents"
                     className="mt-1 flex w-fit items-center gap-1.5 text-cx-fg-2 hover:text-cx-fg hover:underline"
                   >
-                    <Icon name="plug" size={13} />
+                    <Icon name="plug" size={14} />
                     检查 Agent 接入
                   </ConversationRouteLink>
                 ) : null}
@@ -5391,47 +5654,63 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             {...stashRecallProps}
           />
         ) : firstThreadLoadFailed ? (
-          <div
-            className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center gap-4 px-6 py-16 text-center"
-            role="alert"
-            data-testid="thread-load-error"
-            data-thread-id={threadId}
-          >
-            <span className="grid size-11 place-items-center rounded-2xl bg-cx-danger-soft text-cx-danger">
-              <Icon name="circleAlert" size={22} />
-            </span>
-            <div className="flex flex-col gap-2">
-              <h2 className="text-cx-md font-semibold text-cx-fg">无法打开对话</h2>
-              <p className="text-cx-sm leading-relaxed text-cx-fg-2">
-                {conversation.error || "加载对话失败，请重试。"}
-              </p>
-              <p className="font-mono text-cx-xs text-cx-fg-4 break-all">{threadId}</p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                data-testid="thread-load-error-retry"
-                disabled={conversation.loading}
-                onClick={() => void conversation.refresh()}
-              >
-                重试
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="thread-load-error-back"
-                onClick={() => startNewChat()}
-              >
-                返回新对话
-              </Button>
+          <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+            <div
+              key="thread-load-error"
+              className="mx-auto flex w-full max-w-md flex-col items-center justify-center gap-4 px-6 py-16 text-center"
+              role="alert"
+              data-testid="thread-load-error"
+              data-thread-id={threadId}
+            >
+              <span className="grid size-11 place-items-center rounded-2xl bg-cx-danger-soft text-cx-danger">
+                <Icon name="circleAlert" size={20} />
+              </span>
+              <div className="flex flex-col gap-2">
+                <h2 className="text-cx-md font-semibold text-cx-fg">无法打开对话</h2>
+                <p className="text-cx-sm leading-relaxed text-cx-fg-2">
+                  {conversation.error || "加载对话失败，请重试。"}
+                </p>
+                <p className="font-mono text-cx-xs text-cx-fg-4 break-all">{threadId}</p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  data-testid="thread-load-error-retry"
+                  disabled={conversation.loading}
+                  onClick={() => void conversation.refresh()}
+                >
+                  重试
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="thread-load-error-back"
+                  onClick={() => startNewChat()}
+                >
+                  返回新对话
+                </Button>
+                {paneChild && !paneChild.isPrimary ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="thread-load-error-replace"
+                    onClick={paneChild.onReplace}
+                  >
+                    选择其他对话
+                  </Button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : conversation.loading && !conversation.view ? (
-          <div className="flex flex-1 items-center justify-center text-cx-fg-3">
-            <LoadingState label="正在载入对话…" variant="Orbit" />
+          <div className="flex min-h-0 w-full flex-1 items-center justify-center text-cx-fg-3">
+            <div key="thread-loading" className="mx-auto flex w-full max-w-md flex-col items-center justify-center px-6 py-16 text-center">
+              <LoadingState label="正在载入对话…" variant="Orbit" />
+            </div>
           </div>
         ) : conversation.view ? (
           <>
@@ -5460,7 +5739,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
           ) : null}
           {experience?.emptyThread && conversation.view && conversation.view.messages.length === 0 ? (
             <div className="pointer-events-none absolute inset-0 z-10 mx-auto flex w-full max-w-md flex-col items-center justify-center gap-3 px-6 text-center">
-              <Icon name={experience.emptyThread.icon ?? "compass"} size={22} className="text-cx-fg-3" />
+              <Icon name={experience.emptyThread.icon ?? "compass"} size={20} className="text-cx-fg-3" />
               <h2 className="text-cx-md font-semibold text-cx-fg">{experience.emptyThread.title}</h2>
               {experience.emptyThread.hint ? <p className="text-cx-sm leading-5 text-cx-fg-3">{experience.emptyThread.hint}</p> : null}
               {experience.emptyThread.suggestions?.length ? (
@@ -5510,7 +5789,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             onEditTurn={preview ? undefined : handleEditTurn}
             onRewindTurn={preview ? undefined : handleRewindTurn}
             rewindDisabled={rewindDisabled}
-            rewindReason={rewindReason}
             showSuperseded={showSuperseded}
             onToggleSuperseded={preview ? undefined : handleToggleSuperseded}
             supersededTurns={auditTurns}
@@ -5532,21 +5810,47 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             }}
             highlightedMessageId={highlightedMessageId}
             suppressRestore={!shouldRestoreReadingPosition(rawMessageParam) || deepLinkDismissed}
+            openAtLatest={mainChat}
             onEnsureMessageVisible={ensureMessageVisible}
             onOpenThread={openAgentPage}
             composerCompact={composerCompact}
             onComposerCompactChange={handleComposerCompactChange}
             turnAccessory={previewHost?.turnAccessory}
             footer={
-              <div ref={composerDockRef} className={cn("w-full", dockFocus && "bg-cx-bg")}>
-                {!preview && readinessForBanner.blockers.length ? (
-                  <ConversationReadinessBanner
-                    readiness={readinessForBanner}
-                    probing={probing}
-                    onRetry={() => void reloadReadiness({ fresh: true })}
-                    onProbe={() => void handleProbeAgent()}
-                    onDismissGuide={handleDismissGuide}
-                  />
+              <div ref={composerDockRef} className={cn("relative w-full", dockFocus && "bg-cx-bg")}>
+                {(providerSwitchNotice || moveNotice) && !nativeMirror ? (
+                  <div
+                    data-provider-switch-delta="true"
+                    className="absolute inset-x-0 bottom-full z-10 mb-2"
+                  >
+                    <Callout
+                      tone="accent"
+                      role="status"
+                      onDismiss={() => {
+                        if (!providerSwitchNotice) {
+                          setDismissedMove(latestMove);
+                          return;
+                        }
+                        setDismissedProviderPreview(providerPreviewKey);
+                        setHandoffNotice("");
+                      }}
+                      className="px-3 py-2 text-cx-sm leading-5"
+                    >
+                      {providerSwitchNotice || moveNotice}
+                    </Callout>
+                  </div>
+                ) : null}
+                {!preview ? (
+                  <div className="mb-2 min-h-8">
+                    <ConversationReadinessBanner
+                      compactSlot
+                      readiness={readinessForBanner}
+                      probing={probing}
+                      onRetry={() => void reloadReadiness({ fresh: true })}
+                      onProbe={() => void handleProbeAgent()}
+                      onDismissGuide={handleDismissGuide}
+                    />
+                  </div>
                 ) : null}
             <ConversationStreamQuotaResume
               stream={conversation.stream}
@@ -5696,21 +6000,18 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                   onSubmit={() => void handleSend()}
                   onSubmitOpposite={() => void handleSend(runningSend === "queue" ? "steer" : "queue")}
                   submitLabel={running ? runningSend === "steer" ? "引导当前运行" : "加入后续队列" : undefined}
+                  submitHint={running ? `Shift+Enter ${runningSend === "queue" ? "引导当前运行" : "加入队列"} · ${sendKey === "mod-enter" ? "Enter" : "Alt+Enter"} 换行` : undefined}
+                  planMode={interactionMode === "plan"}
                   onStop={handleStop}
                   running={running}
-                  capabilityBanner={providerSwitchNotice}
-                  onDismissCapabilityBanner={() => {
-                    setDismissedProviderPreview(providerPreviewKey);
-                    setHandoffNotice("");
-                  }}
                   busy={interactionBusy}
                   submitDisabled={threadArchived || nativeMirror}
                   placeholder={
                     nativeMirror ? "原生子代理记录 · 只读" : threadArchived
                       ? "已归档 — 取消归档后可继续发送；草稿已保留"
                       : running
-                        ? `输入消息，${sendKeyHint(sendKey, isMacPlatform())} ${runningSend === "queue" ? "排队" : "引导"}，Shift+Enter ${runningSend === "queue" ? "引导" : "排队"}，Alt+Enter 换行…`
-                        : previewHost?.composerPlaceholder || "输入消息，按 Enter 发送…"
+                        ? `继续输入，发送后${runningSend === "queue" ? "加入队列" : "引导当前运行"}`
+                        : previewHost?.composerPlaceholder || "继续追问，或输入 / 使用命令"
                   }
                   localMentions={previewHost?.localMentions}
                   customDrop={previewHost?.composerDrop}
@@ -5784,21 +6085,21 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                         onInteractionModeChange={handleInteractionModeChange}
                         onSelect={handleSelectModelParams}
                       />
-                      {(
+                      {!(isAndroidClient() && speech.state === "unsupported") ? (
                         <IconButton
                           size="md"
                           icon={speech.state === "listening" ? "pause" : "mic"}
-                          label={speech.state === "listening" && desktopChatBridge() ? "完成录音" : ["listening", "requesting", "processing"].includes(speech.state) ? "取消录音" : "语音输入"}
+                          label={speech.state === "listening" && desktopChatBridge()?.startSpeech && (desktopChatBridge()?.finishSpeech || desktopChatBridge()?.stopSpeech) ? "完成录音" : ["listening", "requesting", "processing"].includes(speech.state) ? "取消录音" : "语音输入"}
                           tooltip={
-                            speech.state === "unsupported" ? "当前桌面环境不支持语音转文字，可继续键盘输入或粘贴文字" : speech.state === "error" && speech.errorMessage
+                            speech.state === "unsupported" ? "当前环境不支持语音转文字，可继续键盘输入或粘贴文字" : speech.state === "error" && speech.errorMessage
                               ? speech.errorMessage
                               : speech.state === "listening"
-                                ? desktopChatBridge() ? "结束录音并将识别结果追加到草稿" : "取消录音（不清空草稿）"
+                                ? desktopChatBridge()?.startSpeech && (desktopChatBridge()?.finishSpeech || desktopChatBridge()?.stopSpeech) ? "结束录音并将识别结果追加到草稿" : "取消录音（不清空草稿）"
                                 : speech.state === "processing" ? "正在整理识别结果，点击可取消"
                                 : speech.state === "requesting" ? "正在申请语音权限，点击可取消"
                                 : "语音转文字：结果追加到草稿末尾，不会自动发送"
                           }
-                          onClick={() => speech.state === "listening" && desktopChatBridge() ? void speech.finish() : ["listening", "requesting", "processing"].includes(speech.state) ? speech.cancel() : void speech.start()}
+                          onClick={() => speech.state === "listening" && desktopChatBridge()?.startSpeech && (desktopChatBridge()?.finishSpeech || desktopChatBridge()?.stopSpeech) ? void speech.finish() : ["listening", "requesting", "processing"].includes(speech.state) ? speech.cancel() : void speech.start()}
                           className={cn(
                             "rounded-xl",
                             speech.state === "listening" && "bg-cx-danger-soft text-cx-danger hover:text-cx-danger animate-pulse",
@@ -5806,12 +6107,12 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                           )}
                           data-testid="composer-mic-button"
                         />
-                      )}
-                      {speech.state === "listening" && desktopChatBridge() ? <button type="button" className="cx-press inline-flex h-8 items-center rounded-xl px-2.5 text-cx-sm font-medium text-cx-fg-3 hover:bg-cx-hover hover:text-cx-fg" onClick={speech.cancel}>取消</button> : null}
+                      ) : null}
+                      {speech.state === "listening" && desktopChatBridge()?.startSpeech && (desktopChatBridge()?.finishSpeech || desktopChatBridge()?.stopSpeech) ? <button type="button" className="cx-press inline-flex h-8 items-center rounded-xl px-2.5 text-cx-sm font-medium text-cx-fg-3 hover:bg-cx-hover hover:text-cx-fg" onClick={speech.cancel}>取消</button> : null}
                     </div>
                   )}
                 />}
-                {desktopChatBridge() && (speech.state === "listening" || speech.state === "processing") ? <p role="status" className="mt-2 whitespace-pre-wrap break-words text-cx-xs text-cx-fg-3">{speech.state === "processing" ? "正在整理识别结果…" : "正在使用 macOS 设备端语音识别；说完后点「完成录音」。"}{speech.partialTranscript ? `\n${speech.partialTranscript}` : ""}</p> : null}
+                {desktopChatBridge()?.startSpeech && (desktopChatBridge()?.finishSpeech || desktopChatBridge()?.stopSpeech) && (speech.state === "listening" || speech.state === "processing") ? <p role="status" className="mt-2 whitespace-pre-wrap break-words text-cx-xs text-cx-fg-3">{speech.state === "processing" ? "正在整理识别结果…" : isAndroidClient() ? "正在使用设备端语音识别；说完后点「完成录音」。" : "正在使用 macOS 设备端语音识别；说完后点「完成录音」。"}{speech.partialTranscript ? `\n${speech.partialTranscript}` : ""}</p> : null}
                 {(speech.state === "error" || speech.state === "unsupported") && speech.errorMessage ? (
                   <p role="alert" className="mt-2 whitespace-pre-wrap break-words text-cx-xs text-cx-warning" data-testid="composer-speech-error">
                     {speech.errorMessage}
@@ -5836,6 +6137,12 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                   onUnboundRecover={hasWorkspace ? undefined : () => startNewChat()}
                   trailing={(
                     <>
+                      <ComposerPlanModeHint
+                        interactionMode={interactionMode}
+                        planModeAvailable={planModeSupport.available}
+                        planModeReason={planModeSupport.reason}
+                        onInteractionModeChange={handleInteractionModeChange}
+                      />
                       <ConversationStatsBar
                         variant="inline"
                         threadId={threadId}
@@ -5880,17 +6187,18 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
         if (isolatedChrome) return primaryMain;
         return (
           <ConversationPaneWorkspace
+            store={paneStore}
             primaryPane={primaryMain}
             threads={sidebarThreads}
             renderSecondaryPane={(leaf, ctx) => (
-              <ConversationShell
+              <SecondaryPaneShell
                 key={leaf.id}
-                threadId={leaf.threadId}
+                leaf={leaf}
+                ctx={{ ...ctx, openInPrimary }}
                 navigation={navigation}
                 experience={experience}
                 mainContentId={mainContentId}
                 sidebarId={sidebarId}
-                paneChild={ctx}
               />
             )}
           />
@@ -5910,14 +6218,14 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
           sideOf={{threadId, title: conversation.view?.thread.title || "主对话", overlay: agentPageSheet, onClose: closeAgentPage}} />
       </aside> : null}
 
-      {(!sideOf || runSideChat) && conversation.view && threadId ? (
+      {(!sideOf || runSideChat) && (conversation.view || panelExtensions?.exclusive) && threadId ? (
         <ConversationStreamRightPanel
           stream={conversation.stream}
           threadId={threadId}
           view={conversation.view}
           hasWorkspace={hasWorkspace}
           sheet={panelSheet}
-          sidebarWidth={mainLeft}
+          sidebarWidth={effectiveMainLeft}
           instant={rightPanelInstant}
           onOpenDetails={openDetails}
           onCiteToComposer={(excerpt) => {

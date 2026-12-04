@@ -206,19 +206,19 @@ fn normalize_credential_for_engine(s: &AppState, norm_engine: &str, raw: &str) -
         return parsed.id();
     }
     if let Ok(accounts) = s.store.list("credential_accounts") {
+        let state_dir = crate::native_chat::state_dir(s);
         for acc in accounts {
-            let eng = normalize_engine(
-                acc["worker_engine"]
-                    .as_str()
-                    .or_else(|| acc["engine"].as_str())
-                    .unwrap_or(""),
-            );
-            let id = acc["id"]
+            let eng = normalize_engine(&crate::compat::account_engine(&acc));
+            let id = acc["account_id"]
                 .as_str()
-                .or_else(|| acc["account_id"].as_str())
+                .or_else(|| acc["id"].as_str())
                 .unwrap_or("")
                 .trim();
-            if eng == norm_engine && !id.is_empty() {
+            if eng == norm_engine
+                && !id.is_empty()
+                && crate::compat::account_present(&acc, Some(&state_dir))
+                && !matches!(acc["status"].as_str(), Some("failed" | "missing"))
+            {
                 return format!("account:{id}");
             }
         }

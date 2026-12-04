@@ -67,7 +67,7 @@ function ActionChip({ icon, label, tip, tone = "default", minor, disabled, busy,
           TONE[tone],
         )}
       >
-        <Icon name={icon} size={13} className={cn("shrink-0", icon === "loader" && "cx-spin")} />
+        <Icon name={icon} size={14} className={cn("shrink-0", icon === "loader" && "cx-spin")} />
         <span className="cc-chip-label truncate">{label}</span>
       </button>
     </Tooltip>

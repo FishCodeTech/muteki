@@ -65,6 +65,22 @@ fn start_thread_schema() -> Value {
     schema
 }
 
+fn list_providers_schema() -> Value {
+    let mut schema = serde_json::to_value(schemars::schema_for!(ListProvidersParams))
+        .expect("ListProvidersParams schema serializes");
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert(
+            "provider".into(),
+            json!({"type":["string","null"],"description":"Optional provider/engine id filter (e.g. claude, codex, pi, agy, acp)."}),
+        );
+        props.insert(
+            "include_models".into(),
+            json!({"type":["boolean","null"],"description":"Include full per-provider models[] array (defaults to true; set false for lightweight availability and profile check)."}),
+        );
+    }
+    schema
+}
+
 fn patch_settings_schema() -> Value {
     let mut schema = serde_json::to_value(schemars::schema_for!(PatchSettingsParams))
         .expect("PatchSettingsParams schema serializes");
@@ -84,7 +100,7 @@ pub fn catalog() -> Vec<Value> {
         json!({"name":"muteki_file_history","description":"Every edit a thread made to one file, in order, each with its anchor, and the project root the path is relative to; past the budget the oldest diff heads and then the oldest edits are left out, as the response says. Reads only.","target_kind":"query","operation":"control.file_history","aggregate":"thread","input_schema":schemars::schema_for!(FileHistoryParams)}),
         json!({"name":"muteki_get_git","description":"Git state of a thread's checkout or a project root: status, the working-tree diff, or the branch list. Reads only.","target_kind":"query","operation":"control.get_git","aggregate":"thread","input_schema":schemars::schema_for!(GetGitParams)}),
         json!({"name":"muteki_get_pull_request","description":"A linked pull request's state, checks and reviews as the host last read them. Reads only.","target_kind":"query","operation":"control.get_pull_request","aggregate":"thread","input_schema":schemars::schema_for!(GetPullRequestParams)}),
-        json!({"name":"muteki_list_providers","description":"Providers, their models and profiles (without secrets), capabilities such as MCP, fork and manual compaction, status and usage. Reads only.","target_kind":"query","operation":"control.list_providers","aggregate":"thread","input_schema":schemars::schema_for!(ListProvidersParams)}),
+        json!({"name":"muteki_list_providers","description":"Providers, their models and profiles (without secrets), capabilities such as MCP, fork and manual compaction, status and usage. Supports optional provider filter and include_models=false for compact output. Reads only.","target_kind":"query","operation":"control.list_providers","aggregate":"thread","input_schema":list_providers_schema()}),
         json!({"name":"muteki_get_settings","description":"Muteki's settings, including settlement rules and per-project overrides, optionally limited to top-level keys. Secrets, environment variable values and keys this Muteki build does not know are left out, and token-shaped strings are redacted and counted. Reads only.","target_kind":"query","operation":"control.get_settings","aggregate":"thread","input_schema":schemars::schema_for!(GetSettingsParams)}),
         json!({"name":"muteki_read_terminal","description":"A snapshot of one terminal's screen. Reads only.","target_kind":"query","operation":"control.read_terminal","aggregate":"thread","input_schema":schemars::schema_for!(ReadTerminalParams)}),
         json!({"name":"muteki_review_candidates","description":"The facts a conversation review needs for the threads in scope: pending input and approvals, unsettled older threads, threads held active by a manual unsettle, dirty worktrees that cannot be tied to one thread, settlement explanations and pull request state. Changes nothing; group and judge the evidence yourself, then record_review.","target_kind":"query","operation":"control.review_candidates","aggregate":"thread","input_schema":schemars::schema_for!(ReviewCandidatesParams)}),

@@ -128,7 +128,7 @@ export function CanvasBar({
       ))}
       {layoutStale && (
         <button type="button" className="collab-relayout" onClick={onRelayout}>
-          <Icon name="refresh" size={11} />{t("collab.relayout")}
+          <Icon name="refresh" size={12} />{t("collab.relayout")}
         </button>
       )}
       <button
@@ -151,7 +151,7 @@ export function MiniMapToggle({ open, onToggle }: { open: boolean; onToggle: () 
   return (
     <Panel position="bottom-right" className="collab-minimap-toggle">
       <button type="button" className={open ? "on" : ""} aria-pressed={open} aria-label={label} title={label} onClick={onToggle}>
-        <Icon name="grid" size={13} />
+        <Icon name="grid" size={14} />
       </button>
     </Panel>
   );

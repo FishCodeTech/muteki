@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@muteki/ui";
 import { cn } from "@/lib/cn";
 import { useLang } from "@/lib/i18n";
-import { desktopChatBridge } from "@/lib/desktopChatBridge";
+import { desktopChatBridge, isAndroidClient } from "@/lib/desktopChatBridge";
 import { nativeCapability, nativeDisplayMessage, openNativeWorkspaceFile, selectNativeWorkspaceRoot, useNativeDesktopState, useNativeWorkspaceGrant, workspaceRelativePath } from "@/lib/nativeDesktop";
 
 export function NativeWorkspaceFileActions({ threadId, workspaceId, serviceRoot, relativePath, className }: { threadId: string; workspaceId: string; serviceRoot: string; relativePath?: string; className?: string }) {
@@ -23,7 +23,7 @@ export function NativeWorkspaceFileActions({ threadId, workspaceId, serviceRoot,
   currentOwnerRef.current = ownerKey;
   const operationRef = useRef(0);
   useEffect(() => { setError(""); setStatus(""); setBusy(false); }, [threadId, workspaceId, serviceRoot, relativePath, state?.connectionVersion, state?.serviceId, state?.identityId]);
-  if (!desktop) return null;
+  if (!desktop || (isAndroidClient(state) && !available)) return null;
   let pathError = "";
   if (relativePath) { try { workspaceRelativePath(relativePath); } catch (cause) { pathError = nativeDisplayMessage(cause instanceof Error ? cause : { message: String(cause) }, en); } }
   const select = async () => {

@@ -1,11 +1,10 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
-  Callout,
   Collapse,
   IconButton,
   Input,
@@ -19,6 +18,7 @@ import {
 import { Icon } from "@muteki/ui";
 import { SettingsRow, SettingsSection } from "@/components/settings/primitives";
 import { SaveBar } from "@/components/worker-roster/SaveBar";
+import { readCacheIdentity } from "@/lib/readCache";
 import {
   fetchLocalPiCatalog,
   fetchLocalPiProviderModels,
@@ -114,26 +114,46 @@ export function envCheckBadge(status?: string): { tone: Tone; label: string } {
   return { tone: "warning", label: "未验证" };
 }
 
+let cachedLocalPiCatalog: { identity: string; data: LocalPiCatalogResponse } | null = null;
+
+function readCachedLocalPiCatalog(): LocalPiCatalogResponse | null {
+  const identity = readCacheIdentity();
+  return cachedLocalPiCatalog?.identity === identity ? cachedLocalPiCatalog.data : null;
+}
+
 export function LocalPiSection({
   onNotice,
 }: {
   onNotice?: (msg: string) => void;
 }) {
-  const [catalog, setCatalog] = useState<LocalPiCatalogResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialCatalog = readCachedLocalPiCatalog();
+  const [catalog, setCatalog] = useState<LocalPiCatalogResponse | null>(initialCatalog);
+  const [loading, setLoading] = useState(!initialCatalog);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<LocalPiProbeResult | null>(null);
+  const [probeResult, setProbeResult] = useState<LocalPiProbeResult | null>(() => initialCatalog?.latest_probe ?? null);
   const [probeOpen, setProbeOpen] = useState(false);
+  const [systemModelsOpen, setSystemModelsOpen] = useState(false);
 
-  const [enabled, setEnabled] = useState(true);
-  const [useAgentCredentials, setUseAgentCredentials] = useState(false);
-  const [modelKey, setModelKey] = useState("");
-  const [endpoint, setEndpoint] = useState("");
-  const [accessMode, setAccessMode] = useState<LocalPiSettings["default_access_mode"]>("full-access");
-  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
-  const [offlineEnv, setOfflineEnv] = useState(true);
-  const [providers, setProviders] = useState<ProviderDraft[]>([]);
+  const [enabled, setEnabled] = useState(() => initialCatalog?.settings?.enabled ?? true);
+  const [useAgentCredentials, setUseAgentCredentials] = useState(() => initialCatalog?.settings?.use_agent_credentials ?? false);
+  const [modelKey, setModelKey] = useState(() => {
+    const models = initialCatalog?.models ?? [];
+    const savedModel = initialCatalog?.settings?.default_model || "";
+    const savedSource = initialCatalog?.settings?.default_account_id || "";
+    const match = models.find((m) => m.id === savedModel && (m.source_ref || "system_login") === (savedSource || m.source_ref || "system_login"))
+      ?? models.find((m) => m.id === savedModel);
+    return match?.key ?? "";
+  });
+  const [endpoint, setEndpoint] = useState(() => initialCatalog?.settings?.default_endpoint || "");
+  const [accessMode, setAccessMode] = useState<LocalPiSettings["default_access_mode"]>(() => initialCatalog?.settings?.default_access_mode || "full-access");
+  const [selectedSkills, setSelectedSkills] = useState<string[]>(() => (
+    Array.isArray(initialCatalog?.settings?.default_skills)
+      ? initialCatalog.settings.default_skills
+      : (initialCatalog?.skills ?? []).map((s) => s.id)
+  ));
+  const [offlineEnv, setOfflineEnv] = useState(() => initialCatalog?.settings?.offline_env ?? true);
+  const [providers, setProviders] = useState<ProviderDraft[]>(() => (initialCatalog?.settings?.providers ?? []).map(draftFromServer));
   const [dirty, setDirty] = useState(false);
 
   const applySettings = useCallback((data: LocalPiCatalogResponse) => {
@@ -162,6 +182,7 @@ export function LocalPiSection({
     setLoading(true);
     try {
       const data = await fetchLocalPiCatalog();
+      cachedLocalPiCatalog = { identity: readCacheIdentity(), data };
       setCatalog(data);
       if (data.latest_probe) setProbeResult(data.latest_probe);
       if (!preserveDraft) applySettings(data);
@@ -282,13 +303,16 @@ export function LocalPiSection({
   const runtime = catalog?.runtime;
   const probe = probeResult;
   const skills = catalog?.skills ?? [];
+  const runtimeStatusSummary = !loading && !runtime
+    ? "无法读取本地 Pi 状态，请确认服务在线后刷新"
+    : loading && !runtime
+      ? "正在检测本地 Pi 运行状态…"
+      : runtime?.ready
+        ? `Pi CLI ${runtime.pi_version ? `v${runtime.pi_version} ` : ""}已就绪`
+        : "未检测到 pi CLI，请先在宿主机安装或刷新重试";
 
   return (
     <div className="flex min-h-full flex-col gap-8" data-testid="local-pi-settings-section">
-      {!loading && !runtime ? (
-        <Callout tone="danger" icon="alert" title="无法读取本地 Pi 状态，请确认服务在线后刷新" />
-      ) : null}
-
       <SettingsSection title="本地 Pi 单会话">
         <SettingsRow
           title="启用本地 Pi 单会话"
@@ -310,24 +334,28 @@ export function LocalPiSection({
         <>
           <SettingsSection
             title="运行状态"
+            description={runtimeStatusSummary}
             actions={
               <div className="flex items-center gap-2">
                 <IconButton icon="refresh" label="刷新本地 Pi 状态" disabled={loading} onClick={() => void loadCatalog(true)} />
                 <Button size="sm" variant="secondary" icon="activity" loading={probing} disabled={probing || !runtime?.ready} onClick={() => void handleProbe()}>
-                  {probing ? "正在检查…" : "兼容性检查"}
+                  <span className="inline-grid">
+                    <span className={probing ? "col-start-1 row-start-1" : "invisible col-start-1 row-start-1"} aria-hidden={!probing || undefined}>正在检查…</span>
+                    <span className={probing ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"} aria-hidden={probing || undefined}>兼容性检查</span>
+                  </span>
                 </Button>
               </div>
             }
           >
-            <div className="px-5 py-3.5">
-              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-cx-xs">
-                <span className="inline-flex items-center gap-1.5">
-                  <StatusDot tone={runtime?.ready ? "success" : "danger"} />
-                  <span className="text-cx-fg-3">Pi CLI</span>
-                  <span className="font-medium text-cx-fg">
-                    {runtime?.ready ? `已就绪${runtime.pi_version ? ` ${runtime.pi_version}` : ""}` : "未检测到 pi CLI"}
+            <div className="p-4">
+              <div className="grid gap-2 text-cx-xs @[560px]:grid-cols-3">
+                <div className="flex min-h-[36px] min-w-0 items-center gap-2 rounded-lg border border-cx-border-subtle bg-cx-bg px-3 py-1.5">
+                  <StatusDot tone={loading && !runtime ? "neutral" : runtime?.ready ? "success" : "danger"} />
+                  <span className="shrink-0 text-cx-fg-3">Pi CLI</span>
+                  <span className="min-w-0 flex-1 truncate text-right font-medium text-cx-fg" title={runtime?.ready ? `已就绪${runtime.pi_version ? ` ${runtime.pi_version}` : ""}` : runtime ? "未检测到 pi CLI" : "状态未知"}>
+                    {loading && !runtime ? "检查中…" : runtime?.ready ? `已就绪${runtime.pi_version ? ` ${runtime.pi_version}` : ""}` : runtime ? "未检测到 pi CLI" : "不可用"}
                   </span>
-                </span>
+                </div>
                 <Tooltip
                   content={
                     <span className="block max-w-[300px] whitespace-pre-wrap break-words">
@@ -336,28 +364,30 @@ export function LocalPiSection({
                     </span>
                   }
                 >
-                  <span tabIndex={0} className="inline-flex items-center gap-1.5 outline-none focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-                    <StatusDot tone={runtime?.ollama_status?.reachable ? "success" : "neutral"} />
-                    <span className="text-cx-fg-3">Ollama</span>
-                    <span className="font-medium text-cx-fg">
-                      {runtime?.ollama_status?.reachable ? `在线 · ${runtime.ollama_status.model_count} 个模型` : "未连接"}
+                  <div tabIndex={0} className="flex min-h-[36px] min-w-0 items-center gap-2 rounded-lg border border-cx-border-subtle bg-cx-bg px-3 py-1.5 outline-none focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
+                    <StatusDot tone={loading && !runtime ? "neutral" : runtime?.ollama_status?.reachable ? "success" : "neutral"} />
+                    <span className="shrink-0 text-cx-fg-3">Ollama</span>
+                    <span className="min-w-0 flex-1 truncate text-right font-medium text-cx-fg">
+                      {loading && !runtime ? "检查中…" : runtime?.ollama_status?.reachable ? `在线 · ${runtime.ollama_status.model_count} 个模型` : "未连接"}
                     </span>
-                  </span>
+                  </div>
                 </Tooltip>
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 text-left"
-                  onClick={() => setProbeOpen((open) => !open)}
-                  aria-expanded={probeOpen}
+                  className="flex min-h-[36px] min-w-0 items-center gap-2 rounded-lg border border-cx-border-subtle bg-cx-bg px-3 py-1.5 text-left"
+                  onClick={() => { if (probe) setProbeOpen((open) => !open); }}
+                  aria-expanded={probe ? probeOpen : undefined}
                 >
                   <StatusDot tone={probe ? (probe.ok ? "success" : "danger") : "neutral"} />
-                  <span className="text-cx-fg-3">兼容性检查</span>
-                  <span className="font-medium text-cx-fg">
-                    {probe
-                      ? `${probe.ok ? "通过" : "未通过"}（${probe.served_model || probe.requested_model || "default"}）`
-                      : "尚未检查"}
+                  <span className="shrink-0 text-cx-fg-3">兼容性</span>
+                  <span className="min-w-0 flex-1 truncate text-right font-medium text-cx-fg">
+                    {loading && !catalog
+                      ? "检查中…"
+                      : probe
+                        ? `${probe.ok ? "通过" : "未通过"}（${probe.served_model || probe.requested_model || "default"}）`
+                        : "尚未检查"}
                   </span>
-                  {probe ? <Icon name="chevronDown" size={11} className={probeOpen ? "rotate-180 transition-transform" : "transition-transform"} /> : null}
+                  {probe ? <Icon name="chevronDown" size={12} className={probeOpen ? "shrink-0 rotate-180 transition-transform" : "shrink-0 transition-transform"} /> : null}
                 </button>
               </div>
               <Collapse open={probeOpen && Boolean(probe)}>
@@ -371,9 +401,29 @@ export function LocalPiSection({
             description="本地 Pi 可选用的模型来自以下接入点。"
           >
             <div className="px-5 py-3.5">
-              <div className="mb-2 text-cx-xs font-medium text-cx-fg-2">本机 Pi 配置</div>
-              {systemModels.length ? (
-                <ul className="flex flex-col gap-1 text-cx-xs">
+              <div className="flex min-h-[28px] items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2 text-cx-xs">
+                  <span className="shrink-0 font-medium text-cx-fg-2">本机 Pi 配置</span>
+                  <span className="truncate text-cx-fg-3">
+                    {loading && !catalog
+                      ? "正在扫描本机模型…"
+                      : systemModels.length
+                        ? `已发现 ${systemModels.length} 个模型`
+                        : "本机未发现可用模型"}
+                  </span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={!systemModels.length}
+                  aria-expanded={systemModels.length ? systemModelsOpen : undefined}
+                  onClick={() => setSystemModelsOpen((open) => !open)}
+                >
+                  {systemModelsOpen ? "收起列表" : "查看列表"}
+                </Button>
+              </div>
+              <Collapse open={systemModelsOpen && systemModels.length > 0}>
+                <ul className="mt-2 flex flex-col gap-1 border-t border-cx-border-subtle pt-2 text-cx-xs">
                   {systemModels.map((m) => (
                     <li key={m.key ?? m.id} className="flex min-w-0 items-baseline gap-2">
                       <span className="truncate font-cx-mono text-cx-fg">{m.label}</span>
@@ -381,9 +431,7 @@ export function LocalPiSection({
                     </li>
                   ))}
                 </ul>
-              ) : (
-                <div className="text-cx-xs text-cx-fg-3">本机未发现可用模型</div>
-              )}
+              </Collapse>
             </div>
 
             <SettingsRow
@@ -576,28 +624,27 @@ export function LocalPiSection({
                 {defaultModelInvalid ? (
                   <div className="text-cx-2xs text-cx-warning">保存的默认模型已不在模型列表中，请重新选择。</div>
                 ) : null}
-                {modelMetaLine ? <div className="text-cx-2xs text-cx-fg-3">{modelMetaLine}</div> : null}
+                <div className="min-h-[16px] text-cx-2xs text-cx-fg-3">{modelMetaLine || "\u00A0"}</div>
               </div>
             </SettingsRow>
 
-            {isSystemOllamaModel ? (
-              <SettingsRow
-                title="本地模型端点"
-                description="仅对 ollama/ 模型生效，留空使用 Pi 默认地址。"
-                control={
-                  <Input
-                    value={endpoint}
-                    placeholder="例如 http://127.0.0.1:11434"
-                    aria-label="本地模型端点"
-                    className="w-full max-w-72 font-cx-mono"
-                    onChange={(e) => {
-                      setEndpoint(e.target.value);
-                      setDirty(true);
-                    }}
-                  />
-                }
-              />
-            ) : null}
+            <SettingsRow
+              title="本地模型端点"
+              description="仅对本机 ollama/ 模型生效，留空使用 Pi 默认地址。"
+              control={
+                <Input
+                  value={endpoint}
+                  disabled={!isSystemOllamaModel}
+                  placeholder="例如 http://127.0.0.1:11434"
+                  aria-label="本地模型端点"
+                  className="w-full max-w-72 font-cx-mono"
+                  onChange={(e) => {
+                    setEndpoint(e.target.value);
+                    setDirty(true);
+                  }}
+                />
+              }
+            />
 
             <SettingsRow
               title="执行权限"

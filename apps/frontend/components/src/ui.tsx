@@ -11,11 +11,11 @@ function sameDependencies(a: readonly unknown[], b: readonly unknown[]): boolean
 
 export function SrcError({ error, onRetry }: { error: string; onRetry?: () => void }) {
   if (!error) return null;
-  return <div className="src-notice src-notice--danger" role="alert"><Icon name="circleAlert" size={15} /><span>{error}</span>{onRetry ? <Button size="sm" variant="ghost" onClick={onRetry}>重试</Button> : null}</div>;
+  return <div className="src-notice src-notice--danger" role="alert"><Icon name="circleAlert" size={16} /><span>{error}</span>{onRetry ? <Button size="sm" variant="ghost" onClick={onRetry}>重试</Button> : null}</div>;
 }
 
 export function SrcLoading({ label = "正在读取…" }: { label?: string }) {
-  return <div className="src-empty" role="status"><Icon name="loader" size={18} className="src-spin" /><p>{label}</p></div>;
+  return <div className="src-empty" role="status"><Icon name="loader" size={16} className="src-spin" /><p>{label}</p></div>;
 }
 
 export function useSrcResource<T>(loader: () => Promise<T>, dependencies: readonly unknown[], options?: { pollMs?: number; enabled?: boolean }) {

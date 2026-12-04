@@ -18,7 +18,7 @@ import {
 import { Icon, type IconName } from "@muteki/ui";
 import { pathBasename } from "../chat/composer/format";
 import { stripPillClass } from "../chat/composer/stripPill";
-import { desktopChatBridge, type DesktopSelectedPath } from "@/lib/desktopChatBridge";
+import { desktopChatBridge, isAndroidClient, type DesktopSelectedPath } from "@/lib/desktopChatBridge";
 import { nativeCapability, nativeDisplayMessage, useNativeDesktopState } from "@/lib/nativeDesktop";
 
 export interface ConversationContextPickerProps {
@@ -253,10 +253,10 @@ export function ConversationContextPicker({
 
   const labelBody = (
     <>
-      <Icon name={hasDirectory || disabled ? "folder" : "folderPlus"} size={13} className="shrink-0" />
+      <Icon name={hasDirectory || disabled ? "folder" : "folderPlus"} size={14} className="shrink-0" />
       <span className="min-w-0 truncate">{triggerLabel}</span>
       {modeLabel && hasDirectory ? (
-        <span className="shrink-0 text-cx-xs font-normal text-cx-fg-4">{modeLabel}</span>
+        <span className="shrink-0 rounded-[4px] bg-cx-active px-1 text-cx-2xs font-normal leading-4 text-cx-fg-4">{modeLabel}</span>
       ) : null}
     </>
   );
@@ -271,7 +271,7 @@ export function ConversationContextPicker({
             data-readonly="true"
             aria-label={`工作目录：${triggerTitle}`}
           >
-            <Icon name="folder" size={13} className="shrink-0 text-cx-warning" />
+            <Icon name="folder" size={14} className="shrink-0 text-cx-warning" />
             <span className="truncate">{triggerLabel}</span>
           </span>
         </Tooltip>
@@ -307,7 +307,7 @@ export function ConversationContextPicker({
     ? "系统目录选择器不可用，请在上方粘贴目录路径"
     : "";
   const showSystemPicker = Boolean(onCreateProject) && !desktop && !preferPathInput;
-  const showClientPicker = desktop && Boolean(onCreateFromPath);
+  const showClientPicker = desktop && Boolean(onCreateFromPath) && (!isAndroidClient(nativeState) || nativeAvailable);
   let lastGroup: "project" | "recent" | null = null;
 
   return (
@@ -427,7 +427,7 @@ export function ConversationContextPicker({
                       selected ? "bg-cx-accent-soft text-cx-accent" : entry.kind === "add" ? "bg-cx-accent-soft text-cx-accent" : "bg-cx-hover text-cx-fg-3",
                     )}
                   >
-                    {entry.kind === "add" && creatingProject ? <Spinner size={14} /> : <Icon name={icon} size={15} />}
+                    {entry.kind === "add" && creatingProject ? <Spinner size={14} /> : <Icon name={icon} size={16} />}
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className={cn("truncate text-cx-sm leading-5", selected ? "font-semibold text-cx-fg" : "font-medium text-cx-fg")}>
@@ -436,7 +436,7 @@ export function ConversationContextPicker({
                     <span className="truncate font-cx-mono text-cx-xs leading-4 text-cx-fg-4">{shortPath(fullPath)}</span>
                   </span>
                   {selected ? <Icon name="check" size={14} className="shrink-0 text-cx-accent" /> : null}
-                  {entry.kind === "add" && active ? <Icon name="cornerDownLeft" size={13} className="shrink-0 text-cx-fg-4" /> : null}
+                  {entry.kind === "add" && active ? <Icon name="cornerDownLeft" size={14} className="shrink-0 text-cx-fg-4" /> : null}
                 </div>
               </div>
             );
@@ -468,7 +468,7 @@ export function ConversationContextPicker({
         <div className="flex flex-col gap-0.5 border-t border-cx-border-subtle p-1.5">
           {showSystemPicker ? (
             <button type="button" disabled={creatingProject} onClick={() => void createProject()} className={footerRowClass}>
-              {creatingProject ? <Spinner size={15} className="text-cx-fg-3" /> : <Icon name="folderPlus" size={15} className="text-cx-fg-3" />}
+              {creatingProject ? <Spinner size={15} className="text-cx-fg-3" /> : <Icon name="folderPlus" size={16} className="text-cx-fg-3" />}
               <span>{creatingProject ? "正在选择工作目录…" : "选择新的工作目录…"}</span>
             </button>
           ) : null}
@@ -482,7 +482,7 @@ export function ConversationContextPicker({
                   className={footerRowClass}
                   data-testid="conversation-client-path-pick"
                 >
-                  {pickingPath ? <Spinner size={15} className="text-cx-fg-3" /> : <Icon name="folderPlus" size={15} className="text-cx-fg-3" />}
+                  {pickingPath ? <Spinner size={15} className="text-cx-fg-3" /> : <Icon name="folderPlus" size={16} className="text-cx-fg-3" />}
                   <span>{pickingPath ? "正在选择…" : "从本机选择目录…"}</span>
                 </button>
               </span>
@@ -494,7 +494,7 @@ export function ConversationContextPicker({
             onClick={() => chooseProject("")}
             className={footerRowClass}
           >
-            <Icon name="messages" size={15} className="text-cx-fg-3" />
+            <Icon name="messages" size={16} className="text-cx-fg-3" />
             <span className="flex-1">不在项目中工作</span>
             {!selectedProjectId ? <Icon name="check" size={14} className="text-cx-accent" /> : null}
           </button>

@@ -73,12 +73,12 @@ export function PricingFooter({ catalog, error, onCatalog, knownModels, engines,
       <div className="flex flex-wrap items-center gap-2 px-1 text-cx-xs text-cx-fg-3">
         <Icon name="database" size={14} className="shrink-0" />
         <span className="min-w-0 truncate" role="status">{line}</span>
-        <Tooltip content={<span className="block max-w-[320px] whitespace-pre-wrap break-words">{detail}</span>}><span tabIndex={0} aria-label={t("价格目录说明", "About the price catalog")} className="grid size-5 place-items-center rounded-md outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"><Icon name="info" size={13} /></span></Tooltip>
+        <Tooltip content={<span className="block max-w-[320px] whitespace-pre-wrap break-words">{detail}</span>}><span tabIndex={0} aria-label={t("价格目录说明", "About the price catalog")} className="grid size-5 place-items-center rounded-md outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"><Icon name="info" size={14} /></span></Tooltip>
         <Button size="xs" variant="outline" icon="refresh" loading={refreshing} onClick={() => void refreshCatalog()}>{t("刷新目录", "Refresh")}</Button>
         <span className="flex-1" />
         <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
           className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-cx-fg-3 outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-          <Icon name="chevronDown" size={13} className={cn("transition-transform", open && "rotate-180")} />
+          <Icon name="chevronDown" size={14} className={cn("transition-transform", open && "rotate-180")} />
           {t("其它已保存的价格", "Other saved prices")}{saved.length ? `（${saved.length}）` : ""}
         </button>
       </div>

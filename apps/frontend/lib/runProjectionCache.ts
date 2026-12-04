@@ -2,9 +2,10 @@ import type { DeckState } from "./events";
 import { currentAuthScope } from "./serviceAuth";
 
 const DATABASE_NAME = "muteki-run-projections";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const SNAPSHOT_VERSION = 16;
 const STORE_NAME = "snapshots";
+const META_STORE_NAME = "snapshot_meta";
 const MAX_SNAPSHOTS = 6;
 
 export interface RunProjectionSnapshot {
@@ -16,7 +17,16 @@ export interface RunProjectionSnapshot {
   scope: string;
 }
 
+interface RunProjectionMeta {
+  runId: string;
+  seq: number;
+  savedAt: number;
+  version: number;
+  scope: string;
+}
+
 let databasePromise: Promise<IDBDatabase | null> | null = null;
+let reconciledOrphans = false;
 
 function openDatabase(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -28,12 +38,16 @@ function openDatabase(): Promise<IDBDatabase | null> {
       if (!database.objectStoreNames.contains(STORE_NAME)) {
         database.createObjectStore(STORE_NAME, { keyPath: "runId" });
       }
+      if (!database.objectStoreNames.contains(META_STORE_NAME)) {
+        database.createObjectStore(META_STORE_NAME, { keyPath: "runId" });
+      }
     };
     request.onsuccess = () => {
       const database = request.result;
       database.onversionchange = () => {
         database.close();
         databasePromise = null;
+        reconciledOrphans = false;
       };
       resolve(database);
     };
@@ -87,35 +101,91 @@ export async function loadRunProjection(runId: string): Promise<RunProjectionSna
   return null;
 }
 
+function validMeta(value: unknown, runId: string, scope: string): value is RunProjectionMeta {
+  if (!value || typeof value !== "object") return false;
+  const meta = value as Partial<RunProjectionMeta>;
+  return meta.version === SNAPSHOT_VERSION
+    && meta.scope === scope
+    && meta.runId === runId
+    && Number.isSafeInteger(meta.seq)
+    && Number(meta.seq) > 0;
+}
+
 export async function saveRunProjection(runId: string, seq: number, deck: DeckState): Promise<void> {
   if (!runId || !Number.isSafeInteger(seq) || seq <= 0 || deck.runId !== runId) return;
   const database = await openDatabase();
   if (!database) return;
+  const scope = currentAuthScope();
   try {
-    const transaction = database.transaction(STORE_NAME, "readwrite");
+    const hasMetaStore = database.objectStoreNames.contains(META_STORE_NAME);
+    const storeNames = hasMetaStore ? [STORE_NAME, META_STORE_NAME] : [STORE_NAME];
+    const transaction = database.transaction(storeNames, "readwrite");
     const done = transactionDone(transaction);
     const store = transaction.objectStore(STORE_NAME);
-    const existing = await requestValue(store.get(runId));
-    if (validSnapshot(existing, runId) && existing.seq >= seq) {
-      await done;
-      return;
+    const metaStore = hasMetaStore ? transaction.objectStore(META_STORE_NAME) : null;
+    if (metaStore) {
+      const existingMeta = await requestValue(metaStore.get(runId));
+      if (validMeta(existingMeta, runId, scope) && existingMeta.seq >= seq) {
+        await done;
+        return;
+      }
     }
+    const savedAt = Date.now();
     store.put({
       runId,
       seq,
       deck,
-      savedAt: Date.now(),
+      savedAt,
       version: SNAPSHOT_VERSION,
-      scope: currentAuthScope(),
+      scope,
     } satisfies RunProjectionSnapshot);
-    const rows = await requestValue(store.getAll()) as RunProjectionSnapshot[];
-    const current = rows
-      .filter((row) => row.version === SNAPSHOT_VERSION)
-      .sort((left, right) => right.savedAt - left.savedAt);
-    for (const row of rows) {
-      if (row.version !== SNAPSHOT_VERSION) store.delete(row.runId);
+    if (metaStore) {
+      metaStore.put({
+        runId,
+        seq,
+        savedAt,
+        version: SNAPSHOT_VERSION,
+        scope,
+      } satisfies RunProjectionMeta);
+      const metas = await requestValue(metaStore.getAll()) as RunProjectionMeta[];
+      const current = metas
+        .filter((row) => row.version === SNAPSHOT_VERSION)
+        .sort((left, right) => right.savedAt - left.savedAt);
+      const keepIds = new Set(current.slice(0, MAX_SNAPSHOTS).map((row) => row.runId));
+      for (const row of metas) {
+        if (row.version !== SNAPSHOT_VERSION || !keepIds.has(row.runId)) {
+          store.delete(row.runId);
+          metaStore.delete(row.runId);
+        }
+      }
+      if (!reconciledOrphans) {
+        reconciledOrphans = true;
+        const keys = await requestValue(store.getAllKeys());
+        if (keys.length > MAX_SNAPSHOTS) {
+          let extra = keys.length - MAX_SNAPSHOTS;
+          for (const key of keys) {
+            if (extra <= 0) break;
+            const id = String(key);
+            if (!keepIds.has(id)) {
+              store.delete(key);
+              extra -= 1;
+            }
+          }
+        }
+      }
+    } else {
+      const keys = await requestValue(store.getAllKeys());
+      if (keys.length > MAX_SNAPSHOTS) {
+        let extra = keys.length - MAX_SNAPSHOTS;
+        for (const key of keys) {
+          if (extra <= 0) break;
+          if (String(key) !== runId) {
+            store.delete(key);
+            extra -= 1;
+          }
+        }
+      }
     }
-    for (const row of current.slice(MAX_SNAPSHOTS)) store.delete(row.runId);
     await done;
   } catch {}
 }
@@ -124,9 +194,12 @@ export async function deleteRunProjection(runId: string): Promise<void> {
   const database = await openDatabase();
   if (!database) return;
   try {
-    const transaction = database.transaction(STORE_NAME, "readwrite");
+    const hasMetaStore = database.objectStoreNames.contains(META_STORE_NAME);
+    const storeNames = hasMetaStore ? [STORE_NAME, META_STORE_NAME] : [STORE_NAME];
+    const transaction = database.transaction(storeNames, "readwrite");
     const done = transactionDone(transaction);
     transaction.objectStore(STORE_NAME).delete(runId);
+    if (hasMetaStore) transaction.objectStore(META_STORE_NAME).delete(runId);
     await done;
   } catch {}
 }

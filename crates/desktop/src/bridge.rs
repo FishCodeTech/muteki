@@ -35,18 +35,151 @@ pub struct Context {
     /// other than the main page can reach the message handler but never
     /// see the script's closure.
     pub key: String,
+    pub local_available: bool,
+    pub initial_connect: Option<String>,
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 static INITIAL_DEEP_LINKS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn set_context(context:Context)->Result<(),BridgeError>{
-    crate::connections::initialize(&context.state,&context.origin,&crate::backend::backend_origin())?;
+    crate::connections::initialize(&context.state,&context.origin,context.local_available,context.initial_connect.as_deref())?;
     let _=CONTEXT.set(context);Ok(())
+}
+
+pub fn try_context() -> Option<&'static Context> {
+    CONTEXT.get()
 }
 
 pub fn context() -> &'static Context {
     CONTEXT.get().expect("desktop context is set before the UI starts")
+}
+
+const MAX_CHANNEL_RPC_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHANNEL_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const CHANNEL_STREAM_MAX_IN_FLIGHT: usize = 16;
+const CHANNEL_SSE_COALESCE_MAX_BYTES: usize = 64 * 1024;
+const CHANNEL_WS_SEND_QUEUE: usize = 256;
+const MAX_NOTIFICATION_ENTRIES: usize = 256;
+const MAX_NOTIFICATION_DELIVERIES: usize = 64;
+const NOTIFICATION_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const MAX_NOTIFICATION_HISTORY: usize = 16;
+const MAX_WINDOW_PATHS: usize = 512;
+const MAX_WINDOW_GRANTS: usize = 512;
+
+struct SseStreamEntry {
+    window_id: String,
+    abort: tokio::task::AbortHandle,
+}
+
+struct WsStreamEntry {
+    window_id: String,
+    tx: tokio::sync::mpsc::Sender<muteki_channel::DuplexMessage>,
+    abort: tokio::task::AbortHandle,
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct SseCleanupGuard {
+    stream_id: String,
+}
+
+impl Drop for SseCleanupGuard {
+    fn drop(&mut self) {
+        channel_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sse
+            .remove(&self.stream_id);
+    }
+}
+
+struct WsCleanupGuard {
+    stream_id: String,
+}
+
+impl Drop for WsCleanupGuard {
+    fn drop(&mut self) {
+        channel_streams()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ws
+            .remove(&self.stream_id);
+    }
+}
+
+#[derive(Default)]
+struct ChannelStreams {
+    sse: HashMap<String, SseStreamEntry>,
+    ws: HashMap<String, WsStreamEntry>,
+}
+
+static CHANNEL_STREAMS: OnceLock<Mutex<ChannelStreams>> = OnceLock::new();
+
+fn channel_streams() -> &'static Mutex<ChannelStreams> {
+    CHANNEL_STREAMS.get_or_init(|| Mutex::new(ChannelStreams::default()))
+}
+
+fn cancel_window_channel_streams(window: &str) {
+    let mut guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+    let sse_ids: Vec<String> = guard
+        .sse
+        .iter()
+        .filter(|(_, e)| e.window_id == window)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for id in sse_ids {
+        if let Some(entry) = guard.sse.remove(&id) {
+            entry.abort.abort();
+        }
+    }
+    let ws_ids: Vec<String> = guard
+        .ws
+        .iter()
+        .filter(|(_, e)| e.window_id == window)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for id in ws_ids {
+        if let Some(entry) = guard.ws.remove(&id) {
+            entry.abort.abort();
+        }
+    }
+}
+
+fn parse_bridge_headers(val: &Value) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    if let Some(arr) = val.as_array() {
+        for pair in arr {
+            if let Some(items) = pair.as_array()
+                && items.len() >= 2
+                && let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str())
+                && let (Ok(name), Ok(value)) = (
+                    http::HeaderName::from_bytes(k.as_bytes()),
+                    http::HeaderValue::from_str(v),
+                )
+            {
+                headers.append(name, value);
+            }
+        }
+    } else if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str()
+                && let (Ok(name), Ok(value)) = (
+                    http::HeaderName::from_bytes(k.as_bytes()),
+                    http::HeaderValue::from_str(vs),
+                )
+            {
+                headers.append(name, value);
+            }
+        }
+    }
+    headers
 }
 
 pub fn queue_startup_deep_link(url: String) {
@@ -82,12 +215,15 @@ struct NotificationEntry {
     thread_id: String,
     event_id: String,
     dedupe_key: String,
+    route: String,
     test: bool,
     shown: bool,
     sound_requested: bool,
+    sound_delivery: &'static str,
     system: Option<Value>,
     history: Vec<Value>,
     last: Value,
+    updated_at: std::time::Instant,
 }
 
 impl NotificationEntry {
@@ -95,11 +231,16 @@ impl NotificationEntry {
         let mut step = json!({"status":status,"at":chrono::Utc::now().to_rfc3339()});
         if !code.is_empty() { step["code"] = json!(code); }
         if !message.is_empty() { step["message"] = json!(message); }
+        if self.history.len() >= MAX_NOTIFICATION_HISTORY {
+            let overflow = self.history.len() + 1 - MAX_NOTIFICATION_HISTORY;
+            self.history.drain(0..overflow);
+        }
         self.history.push(step);
+        self.updated_at = std::time::Instant::now();
         let mut value = json!({
             "connectionVersion":self.scope.connection_version,"serviceId":self.scope.service_id,"identityId":self.scope.identity_id,
-            "windowId":self.window_id,"documentId":self.document_id,"id":self.id,"threadId":self.thread_id,"eventId":self.event_id,"dedupeKey":self.dedupe_key,
-            "seq":sequence,"status":status,"shown":self.shown,"soundRequested":self.sound_requested,
+            "windowId":self.window_id,"documentId":self.document_id,"id":self.id,"threadId":self.thread_id,"eventId":self.event_id,"dedupeKey":self.dedupe_key,"route":self.route,
+            "seq":sequence,"status":status,"shown":self.shown,"soundRequested":self.sound_requested,"soundDelivery":self.sound_delivery,
             "shownReceiptMeaning":"system-accepted-scheduling","history":self.history,
         });
         if self.test { value["test"] = json!(true); }
@@ -150,11 +291,57 @@ struct Inner {
     paths: HashMap<String, PathBuf>,
     grants: HashMap<String, Grant>,
     notification_sequence: u64,
-    notification_deliveries: HashMap<String,Value>,
+    notification_deliveries: HashMap<String, (std::time::Instant, Value)>,
     dedupe_store: notifications::ScopedDedupeStore,
     notifications: HashMap<String, NotificationEntry>,
     dock_unread_by_scope: HashMap<String, Vec<DockUnreadThread>>,
     last_dock_badge_count: Option<usize>,
+}
+
+impl Inner {
+    fn prune_notifications(&mut self, now: std::time::Instant) {
+        self.notifications
+            .retain(|_, entry| now.saturating_duration_since(entry.updated_at) <= NOTIFICATION_TTL);
+        while self.notifications.len() > MAX_NOTIFICATION_ENTRIES {
+            let oldest = self
+                .notifications
+                .iter()
+                .min_by_key(|(_, entry)| entry.updated_at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.notifications.remove(&key);
+                }
+                None => break,
+            }
+        }
+
+        self.notification_deliveries
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= NOTIFICATION_TTL);
+        while self.notification_deliveries.len() > MAX_NOTIFICATION_DELIVERIES {
+            let oldest = self
+                .notification_deliveries
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.notification_deliveries.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn prune_window_document_state(&mut self, window: &str) {
+        self.grants.retain(|_, grant| grant.window_id != window);
+        self.paths.retain(|key, _| {
+            serde_json::from_str::<Vec<Value>>(key)
+                .ok()
+                .and_then(|parts| parts.first().and_then(|w| w.as_str()).map(|s| s == window))
+                != Some(true)
+        });
+    }
 }
 
 struct Core {
@@ -173,14 +360,43 @@ fn bad(code: &'static str, message: &str) -> BridgeError {
 }
 
 fn play_cue_sound() -> Result<(), BridgeError> {
-    let mut child = crate::shell_env::command("/usr/bin/afplay")
-        .arg("/System/Library/Sounds/Glass.aiff")
+    let sound_path = [
+        "/System/Library/Sounds/Glass.aiff",
+        "/System/Library/Sounds/Ping.aiff",
+        "/System/Library/Sounds/Pop.aiff",
+    ]
+    .into_iter()
+    .find(|path| Path::new(path).is_file());
+    let Some(sound_path) = sound_path else {
+        native::play_cue_sound_native();
+        return Ok(());
+    };
+    match crate::shell_env::command("/usr/bin/afplay")
+        .arg(sound_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|error| BridgeError::new("desktop.notification_sound_failed", error.to_string()))?;
-    std::thread::spawn(move || child.wait());
+    {
+        Ok(child) => {
+            std::thread::spawn(move || match child.wait_with_output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    eprintln!("Muteki: afplay failed ({:?}): {}", output.status.code(), stderr.trim());
+                    native::play_cue_sound_native();
+                }
+                Err(error) => {
+                    eprintln!("Muteki: afplay wait failed: {error}");
+                    native::play_cue_sound_native();
+                }
+            });
+        }
+        Err(error) => {
+            eprintln!("Muteki: afplay spawn failed: {error}");
+            native::play_cue_sound_native();
+        }
+    }
     Ok(())
 }
 
@@ -366,6 +582,44 @@ impl Shell {
         }
     }
 
+    fn send_to_with_permit(
+        &self,
+        window_id: &str,
+        mut message: Value,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        let (doc_id, scope_ver, conn_ver) = {
+            let inner = self.0.inner.borrow();
+            let doc = inner
+                .windows
+                .get(window_id)
+                .map(|w| w.document_id.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| inner.document_id.clone());
+            let scope = crate::connections::scope(window_id);
+            (doc, scope.scope_version, scope.connection_version)
+        };
+        if message["windowId"].is_null() {
+            message["windowId"] = json!(window_id);
+        }
+        if message["documentId"].is_null() && !doc_id.is_empty() {
+            message["documentId"] = json!(doc_id);
+        }
+        if message["scopeVersion"].is_null() {
+            message["scopeVersion"] = json!(scope_ver);
+        }
+        if message["connectionVersion"].is_null() {
+            message["connectionVersion"] = json!(conn_ver);
+        }
+        let script = format!("window.__mutekiDesktopReceive && window.__mutekiDesktopReceive({message});");
+        let wid = if window_id.is_empty() {
+            "main".to_owned()
+        } else {
+            window_id.to_owned()
+        };
+        native::on_main(move || native::send_to_window_with_permit(&wid, &script, permit));
+    }
+
     fn send_to(&self, window_id: &str, mut message: Value) {
         let (doc_id, scope_ver, conn_ver) = {
             let inner = self.0.inner.borrow();
@@ -488,6 +742,9 @@ impl Shell {
                 }
             }
             Notice::WindowEvent(window,name,event)=>self.send_to(&window,json!({"t":"event","n":name,"v":event})),
+            Notice::ChannelStreamEvent { window_id, name, event, permit } => {
+                self.send_to_with_permit(&window_id, json!({"t":"event","n":name,"v":event}), permit);
+            }
             Notice::WindowPreview(window,document,event)=>{let current=self.0.inner.borrow().windows.get(&window).map(|window|window.document_id.clone());if current.as_deref()==Some(document.as_str()){self.send_to(&window,json!({"t":"event","n":"preview","v":event,"documentId":document}));}},
             Notice::ReportPreview(window, document, event) => {
                 let current = self.0.inner.borrow().windows.get(&window).is_some_and(|owner| owner.document_id == document);
@@ -500,6 +757,7 @@ impl Shell {
                 let scope=crate::connections::scope(&window);
                 let changed={let mut inner=self.0.inner.borrow_mut();let previous=inner.window_scopes.insert(window.clone(),scope.scope_version);if window=="main"{inner.scope=scope.clone();}previous.is_some_and(|version|version!=scope.scope_version)};
                 if changed {
+                    cancel_window_channel_streams(&window);
                     native::dispose_report_preview(window.clone());
                     self.cancel_window_notifications(&window, false, "desktop.notification_scope_changed", "通知所属的工作台已改变。");
                     crate::speech::cancel_window(&window);native::dispose_window_preview(&window);
@@ -516,10 +774,12 @@ impl Shell {
             Notice::DeepLink(url) => self.enqueue_or_handle_deep_link(url),
             Notice::WindowMessage(window_id, data) => self.receive_from_window(&window_id, &data),
             Notice::WindowLoading(window_id)=>{
+                cancel_window_channel_streams(&window_id);
                 self.cancel_window_notifications(&window_id, true, "desktop.notification_document_changed", "通知所属的页面已刷新。");
                 crate::speech::cancel_window(&window_id);native::dispose_window_preview(&window_id);self.retire_window_document(&window_id);
             }
             Notice::WindowClosed(window_id) => {
+                cancel_window_channel_streams(&window_id);
                 native::dispose_report_preview(window_id.clone());
                 self.cancel_window_notifications(&window_id, false, "desktop.notification_window_closed", "通知所属的窗口已关闭。");
                 updates::document_closed(&window_id);
@@ -531,6 +791,14 @@ impl Shell {
                     inner.windows.remove(&window_id);
                     inner.window_scopes.remove(&window_id);
                     inner.retired_documents.remove(&window_id);
+                    inner.grants.retain(|_, grant| grant.window_id != window_id);
+                    inner.pending_calls.retain(|_, env| env.window_id != window_id);
+                    inner.paths.retain(|key, _| {
+                        serde_json::from_str::<Vec<Value>>(key)
+                            .ok()
+                            .and_then(|parts| parts.first().and_then(|w| w.as_str()).map(|s| s == window_id))
+                            != Some(true)
+                    });
                     if inner.active_window_id == window_id {
                         inner.active_window_id = "main".to_owned();
                     }
@@ -546,8 +814,28 @@ impl Shell {
                 cleared_http_auth,
                 result,
             } => {
-                let owner=self.0.inner.borrow().pending_calls.get(&id.to_string()).map(|envelope|(envelope.window_id.clone(),envelope.document_id.clone()));
-                if let Some((window,document))=owner{let outcome=result.and_then(|_|native::window_preview_cleared(&window,&document,&preview_id,generation,profile_id.as_deref(),cleared_website_data,cleared_http_auth));self.reply(&id,outcome);}
+                let owner = self
+                    .0
+                    .inner
+                    .borrow()
+                    .pending_calls
+                    .get(&id.to_string())
+                    .map(|envelope| (envelope.window_id.clone(), envelope.document_id.clone()));
+                if let Some((window, document)) = owner {
+                    on_main(id, move || {
+                        result.and_then(|_| {
+                            native::window_preview_cleared(
+                                &window,
+                                &document,
+                                &preview_id,
+                                generation,
+                                profile_id.as_deref(),
+                                cleared_website_data,
+                                cleared_http_auth,
+                            )
+                        })
+                    });
+                }
             },
         }
     }
@@ -567,7 +855,86 @@ impl Shell {
         all
     }
 
-    fn state_for(&self,window:&str)->Value{let mut value=self.state();if let Some(fields)=crate::connections::snapshot(window).as_object(){for(key,item)in fields{value[key]=item.clone();}}let focus=native::focus_snapshot();value["previewFocused"]=json!(focus.preview_focused_window_id.as_deref()==Some(window));let inner=self.0.inner.borrow();if let Some(owner)=inner.windows.get(window){value["windowId"]=json!(window);value["documentId"]=json!(owner.document_id);value["route"]=json!(owner.route);value["notificationVisibleThreadIds"]=json!(owner.visible_threads);}let scope=crate::connections::scope(window);value["notificationOwner"]=json!(!scope.service_id.is_empty()&&!scope.identity_id.is_empty());value["notificationWorkspaceKey"]=json!(notifications::Scope{connection_version:scope.connection_version,service_id:scope.service_id,identity_id:scope.identity_id,origin:scope.origin}.key());value}
+    fn active_visible_threads_for_scope(&self, scope: &notifications::Scope) -> Vec<String> {
+        let focus = native::focus_snapshot();
+        let inner = self.0.inner.borrow();
+        let candidates: Vec<(String, bool, bool, notifications::Scope, String, Vec<String>)> = inner
+            .windows
+            .values()
+            .map(|win| {
+                let active = crate::connections::scope(&win.window_id);
+                (
+                    win.window_id.clone(),
+                    win.visible,
+                    win.focused,
+                    notifications::Scope {
+                        connection_version: active.connection_version,
+                        service_id: active.service_id,
+                        identity_id: active.identity_id,
+                        origin: active.origin,
+                    },
+                    win.route.clone(),
+                    win.visible_threads.clone(),
+                )
+            })
+            .collect();
+        drop(inner);
+        let views: Vec<notifications::WindowVisibility<'_>> = candidates
+            .iter()
+            .map(|(window_id, visible, focused, win_scope, route, visible_threads)| {
+                notifications::WindowVisibility {
+                    window_id: window_id.as_str(),
+                    visible: *visible,
+                    focused: *focused,
+                    scope: win_scope.clone(),
+                    route: route.as_str(),
+                    visible_threads: visible_threads.as_slice(),
+                }
+            })
+            .collect();
+        notifications::active_visible_threads_for_scope(
+            scope,
+            focus.initialized,
+            focus.key_window_id.as_deref(),
+            &views,
+        )
+    }
+
+    fn state_for(&self, window: &str) -> Value {
+        let mut value = self.state();
+        if let Some(fields) = crate::connections::snapshot(window).as_object() {
+            for (key, item) in fields {
+                value[key] = item.clone();
+            }
+        }
+        let focus = native::focus_snapshot();
+        value["previewFocused"] = json!(focus.preview_focused_window_id.as_deref() == Some(window));
+        {
+            let inner = self.0.inner.borrow();
+            if let Some(owner) = inner.windows.get(window) {
+                value["windowId"] = json!(window);
+                value["documentId"] = json!(owner.document_id);
+                value["route"] = json!(owner.route);
+            }
+        }
+        let scope = crate::connections::scope(window);
+        let owner = !scope.service_id.is_empty() && !scope.identity_id.is_empty();
+        let notification_scope = notifications::Scope {
+            connection_version: scope.connection_version,
+            service_id: scope.service_id,
+            identity_id: scope.identity_id,
+            origin: scope.origin,
+        };
+        let visible_threads = if owner {
+            self.active_visible_threads_for_scope(&notification_scope)
+        } else {
+            Vec::new()
+        };
+        value["notificationOwner"] = json!(owner);
+        value["notificationWorkspaceKey"] = json!(notification_scope.key());
+        value["notificationVisibleThreadIds"] = json!(visible_threads);
+        value
+    }
 
     fn state(&self) -> Value {
         let inner = self.0.inner.borrow();
@@ -578,7 +945,7 @@ impl Shell {
             connection_version: conn_ver,
             service_id: inner.scope.service_id.clone(),
             identity_id: inner.scope.identity_id.clone(),
-            origin: crate::backend::backend_origin(),
+            origin: inner.scope.origin.clone(),
         });
         let focus = native::focus_snapshot();
         let win_focused = if focus.initialized {
@@ -716,6 +1083,7 @@ impl Shell {
         }
         if window == "main" { inner.document_id.clear(); }
         inner.pending_calls.retain(|_, envelope| envelope.window_id != window);
+        inner.prune_window_document_state(window);
         drop(inner);
         updates::document_closed(window);
     }
@@ -753,6 +1121,465 @@ impl Shell {
             "connection.transport"=>crate::connections::transport(p["__windowId"].as_str().unwrap_or("main")),
             "connection.configure"|"connection.resume"=>{let window=p["__windowId"].as_str().unwrap_or("main");crate::connections::configure(window,method=="connection.configure")},
             "connection.connect"|"connection.local"=>{let window=p["__windowId"].as_str().unwrap_or("main").to_owned();let selected=if method=="connection.local"{None}else{p["origin"].as_str().map(str::to_owned)};off_thread(id.clone(),move||crate::connections::connect(&window,selected.as_deref()));return None;},
+            "connection.saveProfile" => {
+                let window = p["__windowId"].as_str().unwrap_or("main").to_owned();
+                let pid = policy::string(p, "id");
+                let name = policy::string(p, "name").unwrap_or_default();
+                let uri = policy::string(p, "uri").unwrap_or_default();
+                crate::connections::save_profile(pid, name, uri).map(|()| {
+                    let state = self.state_for(&window);
+                    self.emit("state", Value::Null);
+                    state
+                })
+            }
+            "connection.deleteProfile" => {
+                let window = p["__windowId"].as_str().unwrap_or("main").to_owned();
+                let pid = match policy::required(p, "id", "desktop.profile_invalid", "缺少配置 ID。") {
+                    Ok(pid) => pid,
+                    Err(err) => return Some(Err(err)),
+                };
+                crate::connections::delete_profile(pid).map(|()| {
+                    let state = self.state_for(&window);
+                    self.emit("state", Value::Null);
+                    state
+                })
+            }
+            "channel.stats" => crate::connections::channel_stats(p["__windowId"].as_str().unwrap_or("main")),
+            "channel.rpc" => {
+                let window = p["__windowId"].as_str().unwrap_or("main").to_owned();
+                let method_str = policy::string(p, "method").unwrap_or("GET").to_ascii_uppercase();
+                let path = policy::string(p, "path").unwrap_or("").to_owned();
+                if !path.starts_with("/api/") {
+                    return Some(Err(bad("desktop.invalid_path", "仅允许访问 /api/ 路径。")));
+                }
+                let http_method = match http::Method::from_bytes(method_str.as_bytes()) {
+                    Ok(m) => m,
+                    Err(_) => return Some(Err(bad("desktop.invalid_method", "不支持的请求方法。"))),
+                };
+                let headers = parse_bridge_headers(&p["headers"]);
+                let body_bytes = match policy::string(p, "bodyBase64").filter(|s| !s.is_empty()) {
+                    Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                        Ok(raw) if raw.len() <= MAX_CHANNEL_RPC_REQUEST_BYTES => bytes::Bytes::from(raw),
+                        Ok(_) => return Some(Err(bad("desktop.body_too_large", "请求体超出桌面桥大小限制。"))),
+                        Err(_) => return Some(Err(bad("desktop.invalid_body", "请求体编码无效。"))),
+                    },
+                    None => bytes::Bytes::new(),
+                };
+                let reply_id = id.clone();
+                crate::connections::runtime_handle().spawn(async move {
+                    let outcome = match crate::connections::dispatch_request(
+                        &window,
+                        http_method,
+                        &path,
+                        headers,
+                        body_bytes,
+                        muteki_channel::OpKind::Rpc,
+                    )
+                    .await
+                    {
+                        Ok(resp) => match resp.collect_bytes_limited(MAX_CHANNEL_RPC_RESPONSE_BYTES).await {
+                            Ok((status, resp_headers, raw)) => {
+                                let header_pairs: Vec<Value> = resp_headers
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        v.to_str().ok().map(|vs| json!([k.as_str(), vs]))
+                                    })
+                                    .collect();
+                                let b64 = if raw.is_empty() {
+                                    String::new()
+                                } else {
+                                    base64::engine::general_purpose::STANDARD.encode(&raw)
+                                };
+                                Ok(json!({
+                                    "status": status.as_u16(),
+                                    "headers": header_pairs,
+                                    "bodyBase64": b64,
+                                }))
+                            }
+                            Err(e) => Err(bad("desktop.transport_failed", &e.to_string())),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    native::notify(Notice::Reply(reply_id, outcome));
+                });
+                return None;
+            }
+            "channel.sse.open" => {
+                let window = p["__windowId"].as_str().unwrap_or("main").to_owned();
+                let path = policy::string(p, "path").unwrap_or("").to_owned();
+                if !path.starts_with("/api/") {
+                    return Some(Err(bad("desktop.invalid_path", "仅允许访问 /api/ 路径。")));
+                }
+                let headers = parse_bridge_headers(&p["headers"]);
+                let requested_id = policy::string(p, "id")
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .map(str::to_owned);
+                let mut guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+                let sse_id = match requested_id {
+                    Some(candidate) if !guard.sse.contains_key(&candidate) => candidate,
+                    _ => uuid::Uuid::new_v4().to_string(),
+                };
+                let stream_id = sse_id.clone();
+                let win = window.clone();
+                let join = crate::connections::runtime_handle().spawn(async move {
+                    use futures_util::{FutureExt as _, StreamExt as _};
+                    let _cleanup = SseCleanupGuard {
+                        stream_id: stream_id.clone(),
+                    };
+                    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                        CHANNEL_STREAM_MAX_IN_FLIGHT,
+                    ));
+                    let result = crate::connections::dispatch_request(
+                        &win,
+                        http::Method::GET,
+                        &path,
+                        headers,
+                        bytes::Bytes::new(),
+                        muteki_channel::OpKind::EventStream,
+                    )
+                    .await;
+                    match result {
+                        Ok(mut resp) if resp.status.is_success() => {
+                            let Ok(open_permit) = permits.clone().acquire_owned().await else {
+                                return;
+                            };
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-sse".into(),
+                                event: json!({ "id": stream_id, "type": "open" }),
+                                permit: Some(open_permit),
+                            });
+                            let mut failed = false;
+                            loop {
+                                let Ok(permit) = permits.clone().acquire_owned().await else {
+                                    return;
+                                };
+                                let Some(first) = resp.body.next().await else {
+                                    drop(permit);
+                                    break;
+                                };
+                                match first {
+                                    Ok(chunk) if !chunk.is_empty() => {
+                                        let mut merged: Option<bytes::BytesMut> = None;
+                                        let mut pending_err: Option<String> = None;
+                                        let mut reached_eof = false;
+                                        let mut total_len = chunk.len();
+                                        while total_len < CHANNEL_SSE_COALESCE_MAX_BYTES {
+                                            match resp.body.next().now_or_never() {
+                                                Some(Some(Ok(more))) => {
+                                                    if more.is_empty() {
+                                                        continue;
+                                                    }
+                                                    total_len = total_len.saturating_add(more.len());
+                                                    let buf = merged.get_or_insert_with(|| {
+                                                        bytes::BytesMut::from(chunk.as_ref())
+                                                    });
+                                                    buf.extend_from_slice(&more);
+                                                }
+                                                Some(Some(Err(err))) => {
+                                                    pending_err = Some(err.to_string());
+                                                    break;
+                                                }
+                                                Some(None) => {
+                                                    reached_eof = true;
+                                                    break;
+                                                }
+                                                None => break,
+                                            }
+                                        }
+                                        let payload_slice: &[u8] = match merged.as_ref() {
+                                            Some(buf) => buf.as_ref(),
+                                            None => chunk.as_ref(),
+                                        };
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(payload_slice);
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-sse".into(),
+                                            event: json!({ "id": stream_id, "type": "chunk", "dataBase64": b64 }),
+                                            permit: Some(permit),
+                                        });
+                                        if let Some(msg) = pending_err {
+                                            native::notify(Notice::ChannelStreamEvent {
+                                                window_id: win.clone(),
+                                                name: "channel-sse".into(),
+                                                event: json!({ "id": stream_id, "type": "error", "message": msg }),
+                                                permit: None,
+                                            });
+                                            failed = true;
+                                            break;
+                                        }
+                                        if reached_eof {
+                                            break;
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        drop(permit);
+                                    }
+                                    Err(err) => {
+                                        drop(permit);
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-sse".into(),
+                                            event: json!({ "id": stream_id, "type": "error", "message": err.to_string() }),
+                                            permit: None,
+                                        });
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !failed {
+                                native::notify(Notice::ChannelStreamEvent {
+                                    window_id: win.clone(),
+                                    name: "channel-sse".into(),
+                                    event: json!({ "id": stream_id, "type": "close" }),
+                                    permit: None,
+                                });
+                            }
+                        }
+                        Ok(resp) => {
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-sse".into(),
+                                event: json!({ "id": stream_id, "type": "error", "status": resp.status.as_u16() }),
+                                permit: None,
+                            });
+                        }
+                        Err(err) => {
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-sse".into(),
+                                event: json!({ "id": stream_id, "type": "error", "message": err.message }),
+                                permit: None,
+                            });
+                        }
+                    }
+                });
+                guard.sse.insert(
+                    sse_id.clone(),
+                    SseStreamEntry {
+                        window_id: window,
+                        abort: join.abort_handle(),
+                    },
+                );
+                drop(guard);
+                Ok(json!({ "id": sse_id }))
+            }
+            "channel.sse.close" => {
+                let window = p["__windowId"].as_str().unwrap_or("main");
+                let sse_id = policy::string(p, "id").unwrap_or_default();
+                let mut guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.sse.get(sse_id).is_some_and(|e| e.window_id == window)
+                    && let Some(entry) = guard.sse.remove(sse_id)
+                {
+                    entry.abort.abort();
+                }
+                Ok(Value::Null)
+            }
+            "channel.ws.open" => {
+                let window = p["__windowId"].as_str().unwrap_or("main").to_owned();
+                let path = policy::string(p, "path").unwrap_or("").to_owned();
+                if !path.starts_with("/api/") {
+                    return Some(Err(bad("desktop.invalid_path", "仅允许访问 /api/ 路径。")));
+                }
+                let headers = parse_bridge_headers(&p["headers"]);
+                let requested_id = policy::string(p, "id")
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .map(str::to_owned);
+                let mut guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+                let ws_id = match requested_id {
+                    Some(candidate) if !guard.ws.contains_key(&candidate) => candidate,
+                    _ => uuid::Uuid::new_v4().to_string(),
+                };
+                let stream_id = ws_id.clone();
+                let win = window.clone();
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::channel::<muteki_channel::DuplexMessage>(CHANNEL_WS_SEND_QUEUE);
+                let join = crate::connections::runtime_handle().spawn(async move {
+                    let _cleanup = WsCleanupGuard {
+                        stream_id: stream_id.clone(),
+                    };
+                    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                        CHANNEL_STREAM_MAX_IN_FLIGHT,
+                    ));
+                    match crate::connections::open_duplex(&win, &path, headers).await {
+                        Ok(duplex) => {
+                            let Ok(open_permit) = permits.clone().acquire_owned().await else {
+                                return;
+                            };
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-ws".into(),
+                                event: json!({ "id": stream_id, "type": "open" }),
+                                permit: Some(open_permit),
+                            });
+                            let (sender, mut receiver) = duplex.split();
+                            let writer_task = tokio::spawn(async move {
+                                while let Some(msg) = rx.recv().await {
+                                    let is_close = matches!(msg, muteki_channel::DuplexMessage::Close(_));
+                                    if sender.send(msg).await.is_err() || is_close {
+                                        break;
+                                    }
+                                }
+                            });
+                            let _writer_guard = AbortOnDrop(writer_task.abort_handle());
+                            loop {
+                                let Ok(permit) = permits.clone().acquire_owned().await else {
+                                    return;
+                                };
+                                let Some(item) = receiver.recv().await else {
+                                    drop(permit);
+                                    break;
+                                };
+                                match item {
+                                    Ok(muteki_channel::DuplexMessage::Text(text)) => {
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-ws".into(),
+                                            event: json!({ "id": stream_id, "type": "message", "kind": "text", "data": text }),
+                                            permit: Some(permit),
+                                        });
+                                    }
+                                    Ok(muteki_channel::DuplexMessage::Binary(bytes)) => {
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-ws".into(),
+                                            event: json!({ "id": stream_id, "type": "message", "kind": "binary", "dataBase64": b64 }),
+                                            permit: Some(permit),
+                                        });
+                                    }
+                                    Ok(muteki_channel::DuplexMessage::Close(reason)) => {
+                                        drop(permit);
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-ws".into(),
+                                            event: json!({ "id": stream_id, "type": "close", "code": 1000, "reason": reason.unwrap_or_default() }),
+                                            permit: None,
+                                        });
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        drop(permit);
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-ws".into(),
+                                            event: json!({ "id": stream_id, "type": "error", "message": err.to_string() }),
+                                            permit: None,
+                                        });
+                                        native::notify(Notice::ChannelStreamEvent {
+                                            window_id: win.clone(),
+                                            name: "channel-ws".into(),
+                                            event: json!({ "id": stream_id, "type": "close", "code": 1006, "reason": "" }),
+                                            permit: None,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-ws".into(),
+                                event: json!({ "id": stream_id, "type": "error", "message": err.message }),
+                                permit: None,
+                            });
+                            native::notify(Notice::ChannelStreamEvent {
+                                window_id: win.clone(),
+                                name: "channel-ws".into(),
+                                event: json!({ "id": stream_id, "type": "close", "code": 1006, "reason": err.message }),
+                                permit: None,
+                            });
+                        }
+                    }
+                });
+                guard.ws.insert(
+                    ws_id.clone(),
+                    WsStreamEntry {
+                        window_id: window,
+                        tx,
+                        abort: join.abort_handle(),
+                    },
+                );
+                drop(guard);
+                Ok(json!({ "id": ws_id }))
+            }
+            "channel.ws.send" => {
+                let window = p["__windowId"].as_str().unwrap_or("main");
+                let ws_id = policy::string(p, "id").unwrap_or_default();
+                let kind = policy::string(p, "kind").unwrap_or("text");
+                let msg = match kind {
+                    "binary" => {
+                        let b64 = policy::string(p, "dataBase64").unwrap_or_default();
+                        let raw = match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                            Ok(raw) => raw,
+                            Err(_) => return Some(Err(bad("desktop.invalid_body", "消息编码无效。"))),
+                        };
+                        muteki_channel::DuplexMessage::Binary(bytes::Bytes::from(raw))
+                    }
+                    _ => muteki_channel::DuplexMessage::Text(
+                        policy::string(p, "data").unwrap_or_default().to_owned(),
+                    ),
+                };
+                let guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = guard.ws.get(ws_id).filter(|e| e.window_id == window) else {
+                    return Some(Err(bad("desktop.ws_closed", "通道流已关闭。")));
+                };
+                match entry.tx.try_send(msg) {
+                    Ok(()) => Ok(Value::Null),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        Err(bad("desktop.ws_backpressure", "发送队列已满，请稍后重试。"))
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        Err(bad("desktop.ws_closed", "通道流已关闭。"))
+                    }
+                }
+            }
+            "channel.ws.close" => {
+                let window = p["__windowId"].as_str().unwrap_or("main");
+                let ws_id = policy::string(p, "id").unwrap_or_default();
+                let reason = policy::string(p, "reason")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut guard = channel_streams().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.ws.get(ws_id).is_some_and(|e| e.window_id == window)
+                    && let Some(entry) = guard.ws.remove(ws_id)
+                {
+                    let _ = entry.tx.try_send(muteki_channel::DuplexMessage::Close(reason));
+                    let abort = entry.abort;
+                    crate::connections::runtime_handle().spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        abort.abort();
+                    });
+                }
+                Ok(Value::Null)
+            }
+            "clipboard.writeText" => {
+                let text = policy::string(p, "text").unwrap_or_default().to_owned();
+                on_main(id.clone(), move || {
+                    native::clipboard_write_text(&text).map(|()| Value::Null)
+                });
+                return None;
+            }
+            "clipboard.readText" => {
+                on_main(id.clone(), || {
+                    native::clipboard_read_text().map(Value::String)
+                });
+                return None;
+            }
+            "clipboard.writeImage" => {
+                let b64 = policy::string(p, "dataBase64").unwrap_or_default();
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Some(Err(bad("desktop.clipboard_invalid", "剪贴板图片编码无效。"))),
+                };
+                on_main(id.clone(), move || {
+                    native::clipboard_write_image(&bytes).map(|()| Value::Null)
+                });
+                return None;
+            }
             "auth.token" => Ok(crate::connections::token(p["__windowId"].as_str().unwrap_or("main")).map_or(Value::Null,Value::String)),
             "auth.set"=>{let window=p["__windowId"].as_str().unwrap_or("main");let scope=crate::connections::scope(window);if p["serviceId"].as_str().is_some_and(|id|id!=scope.service_id)||p["identityId"].as_str().is_some_and(|id|id!=scope.identity_id){Err(bad("desktop.auth_scope_changed","登录结果属于已切换的服务。"))}else{let token=p["token"].as_str();let result=crate::connections::set_token(window,token);if result.is_ok()&&token.filter(|v|!v.is_empty()).is_none(){let key=notifications::Scope{connection_version:scope.connection_version,service_id:scope.service_id,identity_id:scope.identity_id,origin:scope.origin}.key();self.0.inner.borrow_mut().dock_unread_by_scope.remove(&key);self.sync_dock_badge();}result}},
             "openExternal" => match policy::string(p, "url").and_then(policy::web_url) {
@@ -1054,19 +1881,13 @@ impl Shell {
         })
     }
 
-    fn notification_visible(&self,scope:&notifications::Scope,thread:&str,test:bool)->bool{
-        if test{return false}
-        let focus = native::focus_snapshot();
-        self.0.inner.borrow().windows.values().any(|window|{
-            let window_focused = if focus.initialized {
-                focus.key_window_id.as_deref() == Some(window.window_id.as_str())
-            } else {
-                window.focused
-            };
-            if !window.visible||!window_focused{return false}
-            let active=crate::connections::scope(&window.window_id);
-            scope.matches_active(&notifications::Scope{connection_version:active.connection_version,service_id:active.service_id,identity_id:active.identity_id,origin:active.origin})&&policy::collect_visible_threads(&window.route,&window.visible_threads).iter().any(|visible|visible==thread)
-        })
+    fn notification_visible(&self, scope: &notifications::Scope, thread: &str, test: bool) -> bool {
+        if test {
+            return false;
+        }
+        self.active_visible_threads_for_scope(scope)
+            .iter()
+            .any(|visible| visible == thread)
     }
 
     fn compute_dock_badge_count(&self) -> usize {
@@ -1207,7 +2028,10 @@ impl Shell {
         let choice = match notifications::choice(context(), &scope) { Ok(choice) => choice, Err(error) => return Some(Err(error)) };
         let delivery = {
             let inner = self.0.inner.borrow();
-            inner.notification_deliveries.get(&scope.key()).cloned()
+            inner
+                .notification_deliveries
+                .get(&scope.key())
+                .map(|(_, value)| value.clone())
         };
         off_thread(id.clone(), move || Ok(notifications::status(&scope, choice, native::notification_settings(), delivery.as_ref())));
         None
@@ -1248,10 +2072,14 @@ impl Shell {
 
     fn notification_event(&self, entry: &mut NotificationEntry, status: &str, code: &str, message: &str) -> Value {
         let value = {
+            let now = std::time::Instant::now();
             let mut inner = self.0.inner.borrow_mut();
             inner.notification_sequence += 1;
             let value = entry.receipt(inner.notification_sequence, status, code, message);
-            inner.notification_deliveries.insert(entry.scope.key(),value.clone());
+            inner
+                .notification_deliveries
+                .insert(entry.scope.key(), (now, value.clone()));
+            inner.prune_notifications(now);
             value
         };
         let current=crate::connections::scope(&entry.window_id);
@@ -1284,6 +2112,16 @@ impl Shell {
         if !params["wantSound"].is_null() && !params["wantSound"].is_boolean() {
             return Some(Err(bad("desktop.notification_sound_invalid", "wantSound 必须是布尔值。")));
         }
+        if !params["route"].is_null() && !params["route"].is_string() {
+            return Some(Err(bad("desktop.notification_route_invalid", "通知目标路由无效。")));
+        }
+        if let Err(error) = policy::notification_route(
+            params["threadId"].as_str().unwrap_or_default(),
+            params["route"].as_str(),
+            test,
+        ) {
+            return Some(Err(error));
+        }
         let id = id.clone();
         std::thread::spawn(move || native::notify(Notice::NotificationPrepared(id, params, native::notification_settings())));
         None
@@ -1304,13 +2142,23 @@ impl Shell {
         let event = p["eventId"].as_str().unwrap_or_default().to_owned();
         let dedupe = p["dedupeKey"].as_str().unwrap_or_default().to_owned();
         let test = p["_test"] == true;
+        let route = match policy::notification_route(&thread, p["route"].as_str(), test) {
+            Ok(route) => route,
+            Err(error) => { self.reply(&id, Err(error)); return; }
+        };
         let system = notifications::status(&scope, Some(true), settings, None);
+        let sound_delivery = notifications::resolve_sound_delivery(p["wantSound"] == true, &system);
         let entry_key=json!([scope.key(),thread]).to_string();
         let mut entry = NotificationEntry {
             window_id:p["__windowId"].as_str().unwrap_or("main").into(),document_id:p["__documentId"].as_str().unwrap_or("").into(),
             id: uuid::Uuid::new_v4().to_string(), scope: scope.clone(), thread_id: thread.clone(), event_id: event.clone(),
-            dedupe_key: dedupe.clone(), test, shown: false, sound_requested: p["wantSound"] == true,
-            system: Some(system.clone()), history: Vec::new(), last: Value::Null,
+            dedupe_key: dedupe.clone(), route, test, shown: false, sound_requested: p["wantSound"] == true,
+            sound_delivery: match sound_delivery {
+                notifications::SoundDelivery::None => "none",
+                notifications::SoundDelivery::SystemNotification => "system-notification",
+                notifications::SoundDelivery::AppCue => "app-cue",
+            },
+            system: Some(system.clone()), history: Vec::new(), last: Value::Null, updated_at: std::time::Instant::now(),
         };
         let visible=self.notification_visible(&scope,&thread,test);
         if visible {
@@ -1349,20 +2197,26 @@ impl Shell {
             std::thread::spawn(move || native::remove_notification(&previous_id));
         }
         self.notification_event(&mut entry, "submitted", "", "");
-        if entry.sound_requested {
+        if sound_delivery == notifications::SoundDelivery::AppCue {
             if let Err(error) = play_cue_sound() {
                 let receipt = self.notification_event(&mut entry, "failed", error.code, &error.message);
                 self.reply(&id, Ok(receipt));
                 return;
             }
         }
+        let system_sound = sound_delivery == notifications::SoundDelivery::SystemNotification;
         let receipt = self.notification_event(&mut entry, "awaiting_show", "", "");
         let note_id = entry.id.clone();
         let title = p["title"].as_str().unwrap_or_default().to_owned();
         let body = p["body"].as_str().unwrap_or_default().to_owned();
-        self.0.inner.borrow_mut().notifications.insert(entry_key, entry);
+        {
+            let now = std::time::Instant::now();
+            let mut inner = self.0.inner.borrow_mut();
+            inner.notifications.insert(entry_key, entry);
+            inner.prune_notifications(now);
+        }
         std::thread::spawn(move || {
-            let result = native::schedule_notification(&note_id, &title, &body);
+            let result = native::schedule_notification(&note_id, &title, &body, system_sound);
             native::notify(Notice::NotificationScheduled(note_id, result));
         });
         self.reply(&id, Ok(receipt));
@@ -1407,14 +2261,20 @@ impl Shell {
             Ok(()) => {
                 entry.shown = true;
                 let value = self.notification_event(&mut entry, "shown", "", "");
-                self.0.inner.borrow_mut().dedupe_store.record_delivered(&entry.scope, &entry.dedupe_key, value);
-                self.0.inner.borrow_mut().notifications.insert(thread, entry);
+                let now = std::time::Instant::now();
+                let mut inner = self.0.inner.borrow_mut();
+                inner.dedupe_store.record_delivered(&entry.scope, &entry.dedupe_key, value);
+                inner.notifications.insert(thread, entry);
+                inner.prune_notifications(now);
             }
             Err(error) if error.code == "desktop.notification_show_unknown" => {
                 if !entry.shown {
                     self.notification_event(&mut entry, "outcome_unknown", error.code, &error.message);
                 }
-                self.0.inner.borrow_mut().notifications.insert(thread, entry);
+                let now = std::time::Instant::now();
+                let mut inner = self.0.inner.borrow_mut();
+                inner.notifications.insert(thread, entry);
+                inner.prune_notifications(now);
             }
             Err(error) => { self.notification_event(&mut entry, "failed", error.code, &error.message); }
         }
@@ -1444,6 +2304,7 @@ impl Shell {
 
         let is_test = entry.test;
         let target_thread = entry.thread_id.clone();
+        let target_route = entry.route.clone();
         native::on_main(move || {
             if let Err(error) = native::restore_and_focus_window(&target_window) {
                 native::notify(Notice::WindowEvent(target_window.clone(),
@@ -1464,7 +2325,7 @@ impl Shell {
                     }
                 }
                 if crate::connections::scope(&target_window)!=target_scope{return;}
-                let route = native::notification_route(&target_thread, is_test);
+                let route = target_route;
                 if let Err(error) = native::prepare_window_route(&target_window, &route) {
                     native::notify(Notice::WindowEvent(target_window.clone(),
                         "notification-navigation-error".into(),
@@ -1526,7 +2387,15 @@ impl Shell {
 
         let changed = {
             let mut inner = self.0.inner.borrow_mut();
-            let changed = inner.route != route
+            let window_changed = inner.windows.get(&window_id).is_none_or(|prev| {
+                prev.route != route
+                    || prev.visible != visible
+                    || prev.focused != focused
+                    || prev.visible_threads != explicit_threads
+                    || prev.document_id != document_id
+            });
+            let changed = window_changed
+                || inner.route != route
                 || inner.visible != visible
                 || inner.focused != focused
                 || inner.visible_threads != explicit_threads;
@@ -1571,7 +2440,7 @@ impl Shell {
                 });
             });
         }
-        let active=policy::route_thread(route).or_else(||explicit_threads.first().cloned());native::hide_window_preview(&window_id,&document_id,active.as_deref());
+        let visible=policy::collect_visible_threads(route,&explicit_threads);native::hide_window_preview(&window_id,&document_id,&visible);
         native::refresh_focus_state();
         self.sync_dock_badge();
         if changed {
@@ -1597,7 +2466,13 @@ impl Shell {
                         }
                         let selected = uuid::Uuid::new_v4().to_string();
                         let result = json!({ "id": selected, "path": path.to_string_lossy(), "name": name_of(&path), "host": "desktop-client", "serverMapped": false });
-                        shell.0.inner.borrow_mut().paths.insert(json!([window,document,selected]).to_string(),path);
+                        let mut inner = shell.0.inner.borrow_mut();
+                        if inner.paths.len() >= MAX_WINDOW_PATHS
+                            && let Some(evict_key) = inner.paths.keys().next().cloned()
+                        {
+                            inner.paths.remove(&evict_key);
+                        }
+                        inner.paths.insert(json!([window,document,selected]).to_string(),path);
                         Ok(result)
                     }
                     None => Ok(Value::Null),
@@ -1671,7 +2546,13 @@ impl Shell {
                 "clientRoot": root.to_string_lossy(), "serviceRoot": service_root,
                 "host": "desktop-client", "mapping": "user-selected",
             });
-            shell.0.inner.borrow_mut().grants.insert(grant_id, Grant { window_id,document_id,scope_version:initial_scope_version,thread_id, workspace_id, service_id, identity_id, client_root: root });
+            let mut inner = shell.0.inner.borrow_mut();
+            if inner.grants.len() >= MAX_WINDOW_GRANTS
+                && let Some(evict_key) = inner.grants.keys().next().cloned()
+            {
+                inner.grants.remove(&evict_key);
+            }
+            inner.grants.insert(grant_id, Grant { window_id,document_id,scope_version:initial_scope_version,thread_id, workspace_id, service_id, identity_id, client_root: root });
             Ok(result)
         });
         None
@@ -1753,9 +2634,9 @@ impl Shell {
 
     fn preview_call(&self,id:&Value,method:&str,p:&Value)->Option<Outcome>{
         let window=p["__windowId"].as_str().unwrap_or("main").to_owned();let document=p["__documentId"].as_str().unwrap_or("").to_owned();
-        let (active,scope)={let inner=self.0.inner.borrow();let Some(owner)=inner.windows.get(&window).filter(|owner|owner.document_id==document)else{return Some(Err(bad("desktop.document_stale","所属窗口页面已改变。")))};let active=policy::route_thread(&owner.route).or_else(||owner.visible_threads.first().cloned());(active,{let scope=crate::connections::scope(&window);json!([scope.origin,scope.service_id,scope.identity_id,scope.scope_version]).to_string()})};
+        let (visible,scope)={let inner=self.0.inner.borrow();let Some(owner)=inner.windows.get(&window).filter(|owner|owner.document_id==document)else{return Some(Err(bad("desktop.document_stale","所属窗口页面已改变。")))};let visible=policy::collect_visible_threads(&owner.route,&owner.visible_threads);(visible,{let scope=crate::connections::scope(&window);json!([scope.origin,scope.service_id,scope.identity_id,scope.scope_version]).to_string()})};
         let expected=if method=="preview.open"{p["threadId"].as_str().map(str::to_owned)}else{None};
-        if active.is_none()||expected.as_ref().is_some_and(|thread|Some(thread)!=active.as_ref()){return Some(Err(bad("desktop.browser_thread_inactive","预览须属于发起操作窗口当前的聊天。")));}
+        if visible.is_empty()||expected.as_ref().is_some_and(|thread|!visible.iter().any(|id|id==thread)){return Some(Err(bad("desktop.browser_thread_inactive","预览须属于发起操作窗口当前的聊天。")));}
         let mut params=p.clone();params["__replyId"]=id.clone();let method=method.to_owned();let reply_id=id.clone();
         native::on_main(move||{if method=="preview.open"{let outcome=native::open_window_preview(&window,&document,&params,&scope);native::notify(Notice::Reply(reply_id,outcome));}else{native::invoke_window_preview(&window,&document,&method,params,move|outcome|native::notify(Notice::Reply(reply_id,outcome)));}});None
     }
@@ -1817,6 +2698,7 @@ impl Shell {
     /// are gone.
     pub fn main_loading(&self) {
         native::BRIDGE_READY.store(false, Ordering::SeqCst);
+        cancel_window_channel_streams("main");
         self.cancel_window_notifications("main", true, "desktop.notification_document_changed", "通知所属的页面已刷新。");
         self.0.inner.borrow_mut().ui_ready = false;
         self.retire_window_document("main");
@@ -1844,5 +2726,108 @@ mod tests {
         assert!(!equal_secret("", "a"));
     }
 
+    #[test]
+    fn inner_prunes_notifications_by_cap_and_ttl() {
+        let mut inner = Inner::default();
+        let now = std::time::Instant::now();
+        let scope = notifications::Scope {
+            connection_version: 1,
+            service_id: "svc".into(),
+            identity_id: "id".into(),
+            origin: "muteki-app://workbench".into(),
+        };
+        for i in 0..(MAX_NOTIFICATION_ENTRIES + 20) {
+            let age = std::time::Duration::from_secs((MAX_NOTIFICATION_ENTRIES + 20 - i) as u64);
+            inner.notifications.insert(
+                format!("k-{i}"),
+                NotificationEntry {
+                    window_id: "main".into(),
+                    document_id: "doc-1".into(),
+                    id: format!("n-{i}"),
+                    scope: scope.clone(),
+                    thread_id: format!("t-{i}"),
+                    event_id: format!("e-{i}"),
+                    dedupe_key: format!("d-{i}"),
+                    route: "/chat".into(),
+                    test: false,
+                    shown: true,
+                    sound_requested: false,
+                    sound_delivery: "none",
+                    system: None,
+                    history: Vec::new(),
+                    last: Value::Null,
+                    updated_at: now.checked_sub(age).unwrap_or(now),
+                },
+            );
+        }
+        for i in 0..(MAX_NOTIFICATION_DELIVERIES + 10) {
+            let age = std::time::Duration::from_secs((MAX_NOTIFICATION_DELIVERIES + 10 - i) as u64);
+            inner.notification_deliveries.insert(
+                format!("scope-{i}"),
+                (now.checked_sub(age).unwrap_or(now), json!({ "i": i })),
+            );
+        }
+        inner.prune_notifications(now);
+        assert_eq!(inner.notifications.len(), MAX_NOTIFICATION_ENTRIES);
+        assert!(!inner.notifications.contains_key("k-0"));
+        assert!(inner
+            .notifications
+            .contains_key(&format!("k-{}", MAX_NOTIFICATION_ENTRIES + 19)));
+        assert_eq!(inner.notification_deliveries.len(), MAX_NOTIFICATION_DELIVERIES);
+        assert!(!inner.notification_deliveries.contains_key("scope-0"));
+        assert!(inner
+            .notification_deliveries
+            .contains_key(&format!("scope-{}", MAX_NOTIFICATION_DELIVERIES + 9)));
 
+        inner.prune_notifications(now + NOTIFICATION_TTL + std::time::Duration::from_secs(1));
+        assert!(inner.notifications.is_empty());
+        assert!(inner.notification_deliveries.is_empty());
+    }
+
+    #[test]
+    fn inner_prunes_window_paths_and_grants_on_document_retire() {
+        let mut inner = Inner::default();
+        inner.paths.insert(
+            json!(["main", "doc-1", "p-1"]).to_string(),
+            PathBuf::from("/tmp/a"),
+        );
+        inner.paths.insert(
+            json!(["window-2", "doc-2", "p-2"]).to_string(),
+            PathBuf::from("/tmp/b"),
+        );
+        inner.grants.insert(
+            "g-main".into(),
+            Grant {
+                window_id: "main".into(),
+                document_id: "doc-1".into(),
+                scope_version: 1,
+                thread_id: "t1".into(),
+                workspace_id: "w1".into(),
+                service_id: "s1".into(),
+                identity_id: "i1".into(),
+                client_root: PathBuf::from("/tmp/a"),
+            },
+        );
+        inner.grants.insert(
+            "g-other".into(),
+            Grant {
+                window_id: "window-2".into(),
+                document_id: "doc-2".into(),
+                scope_version: 1,
+                thread_id: "t2".into(),
+                workspace_id: "w2".into(),
+                service_id: "s1".into(),
+                identity_id: "i1".into(),
+                client_root: PathBuf::from("/tmp/b"),
+            },
+        );
+
+        inner.prune_window_document_state("main");
+        assert_eq!(inner.paths.len(), 1);
+        assert!(inner
+            .paths
+            .contains_key(&json!(["window-2", "doc-2", "p-2"]).to_string()));
+        assert_eq!(inner.grants.len(), 1);
+        assert!(inner.grants.contains_key("g-other"));
+    }
 }

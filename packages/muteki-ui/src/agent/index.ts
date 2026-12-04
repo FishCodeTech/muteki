@@ -102,3 +102,5 @@ export {
 } from "./PromptBar";
 export { AgentDisclosure, type AgentDisclosureProps } from "./AgentDisclosure";
 export { AgentRoster, type AgentRosterProps, type AgentRosterSeat, type AgentRosterSeatState } from "./AgentRoster";
+export { AgentBot, AgentBotMark, type AgentBotProps } from "./AgentBot";
+export { AGENT_BOT_STATES, type AgentBotState, type AgentBotVariant } from "./botShapes";

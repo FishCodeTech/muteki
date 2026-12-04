@@ -148,7 +148,7 @@ export const KnowledgeRow = memo(function KnowledgeRow({ item, actor, selected, 
       aria-describedby={statusText ? `${statusId} ${timeId}` : timeId}
       onClick={() => onSelect(item.id)}
     >
-      <span className="collab-knowledge-icon"><Icon name={knowledgeIcon(item.kind)} size={13} /></span>
+      <span className="collab-knowledge-icon"><Icon name={knowledgeIcon(item.kind)} size={14} /></span>
       <span className="collab-knowledge-copy">
         <span>
           <b>{kind}</b>

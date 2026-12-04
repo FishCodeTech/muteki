@@ -56,7 +56,7 @@ const DEFAULT_MODEL: &str = "gpt-5-codex";
 const ELICITATION_URL_ACK_LABEL: &str = "I've opened the link";
 const ELICITATION_URL_CANCEL_LABEL: &str = "Cancel";
 
-fn permission_params(value: &str, turn: bool) -> Result<Value, String> {
+fn permission_params(value: &str, turn: bool, writable_roots: &[String]) -> Result<Value, String> {
     let (sandbox, policy, reviewer) = match value {
         "ask" => ("workspace-write", "on-request", "user"),
         "auto_review" | "guardian_subagent" => ("workspace-write", "on-request", "auto_review"),
@@ -77,7 +77,7 @@ fn permission_params(value: &str, turn: bool) -> Result<Value, String> {
     if turn {
         params["sandboxPolicy"] = match sandbox {
             "workspace-write" => {
-                json!({"type":"workspaceWrite", "writableRoots":[], "networkAccess":false, "excludeTmpdirEnvVar":false, "excludeSlashTmp":false})
+                json!({"type":"workspaceWrite", "writableRoots":writable_roots, "networkAccess":false, "excludeTmpdirEnvVar":false, "excludeSlashTmp":false})
             }
             "read-only" => json!({"type":"readOnly", "networkAccess":false}),
             _ => json!({"type":"dangerFullAccess"}),
@@ -676,6 +676,8 @@ struct Actor {
     /// Session service tier (`serviceTier` selection), if any.
     service_tier: Option<String>,
     requested_permission: String,
+    /// Directories besides `cwd` a workspace-write turn may write.
+    writable_roots: Vec<String>,
     effective_permission: String,
     permission_descriptor: OptionDescriptor,
     next_id: i64,
@@ -782,6 +784,7 @@ async fn run_actor(
         effort: codex_effort(&opts.option_selections),
         service_tier: codex_service_tier(&opts.option_selections),
         requested_permission: requested_permission(&opts.option_selections),
+        writable_roots: crate::writable_roots(&opts.option_selections),
         effective_permission,
         permission_descriptor,
         next_id,
@@ -1089,7 +1092,7 @@ impl SessionActor for Actor {
                     } else {
                         value
                     };
-                    permission_params(value, true)?;
+                    permission_params(value, true, &self.writable_roots)?;
                     let OptionDescriptor::Select { options, .. } = &self.permission_descriptor
                     else {
                         unreachable!()
@@ -1461,7 +1464,7 @@ async fn initialize_and_open_thread(
         )
     };
     params.as_object_mut().expect("thread params").extend(
-        permission_params(&permission, false)
+        permission_params(&permission, false, &[])
             .map_err(AgentError::Protocol)?
             .as_object()
             .expect("permission params")
@@ -1989,7 +1992,7 @@ impl Actor {
             "threadId": self.thread_id,
             "input": user_input(text, attachments),
         });
-        if let Ok(permission) = permission_params(&self.requested_permission, true) {
+        if let Ok(permission) = permission_params(&self.requested_permission, true, &self.writable_roots) {
             params
                 .as_object_mut()
                 .expect("turn params")
@@ -2597,8 +2600,51 @@ impl Actor {
                 }
                 self.active_turn = None;
                 self.async_questions = None;
+                self.seen_subagent_activities.clear();
                 let usage = self.usage_by_turn.remove(&id);
                 self.usage_totals_by_turn.remove(&id);
+                for item_id in self.current_turn_items.drain() {
+                    if !self.subagents.contains_key(&item_id) {
+                        self.items.remove(&item_id);
+                    }
+                }
+                if self.subagents.len() > 128 {
+                    let drop_keys: Vec<String> = self
+                        .subagents
+                        .iter()
+                        .filter(|(parent_id, _)| {
+                            self.items.get(*parent_id).is_some_and(|item| {
+                                !matches!(
+                                    item.content,
+                                    ItemContent::Subagent {
+                                        status: ItemStatus::InProgress,
+                                        ..
+                                    }
+                                )
+                            })
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in drop_keys {
+                        self.subagents.remove(&k);
+                        self.items.remove(&k);
+                    }
+                    self.subagent_parent_by_thread
+                        .retain(|_, parent| self.subagents.contains_key(parent));
+                }
+                if self.subagent_parent_by_thread.len() > 256 {
+                    self.subagent_parent_by_thread.retain(|_, parent| {
+                        self.items.get(parent).is_some_and(|item| {
+                            matches!(
+                                item.content,
+                                ItemContent::Subagent {
+                                    status: ItemStatus::InProgress,
+                                    ..
+                                }
+                            )
+                        })
+                    });
+                }
                 self.events
                     .emit(AgentEvent::TurnCompleted {
                         turn_id: id,
@@ -2855,8 +2901,31 @@ impl Actor {
             .and_then(Value::as_str)
             .unwrap_or("started");
         let dedupe_key = format!("{activity_id}\0{thread_id}\0{kind}");
+        if self.seen_subagent_activities.len() >= 4096 {
+            self.seen_subagent_activities.clear();
+        }
         if !self.seen_subagent_activities.insert(dedupe_key) {
             return;
+        }
+        if !self.subagent_parent_by_thread.contains_key(thread_id)
+            && self.subagent_parent_by_thread.len() >= 256
+        {
+            self.subagent_parent_by_thread.retain(|_, parent| {
+                self.items.get(parent).is_some_and(|item| {
+                    matches!(
+                        item.content,
+                        ItemContent::Subagent {
+                            status: ItemStatus::InProgress,
+                            ..
+                        }
+                    )
+                })
+            });
+            if self.subagent_parent_by_thread.len() >= 256
+                && let Some(evict) = self.subagent_parent_by_thread.keys().next().cloned()
+            {
+                self.subagent_parent_by_thread.remove(&evict);
+            }
         }
         let parent_id = if kind == "started" {
             self.subagent_parent_by_thread
@@ -4244,7 +4313,7 @@ mod tests {
     fn permission_profile_list_uses_cwd_and_preserves_availability() {
         smol::block_on(async {
             let (mut actor, events) = test_actor();
-            let (tx, rx) = smol::channel::unbounded();
+            let (tx, rx) = smol::channel::bounded(16);
             tx.send(ChildOutput::Line(
                 json!({"id":3,"result":{"data":[
                 {"id":":workspace","description":null,"allowed":true},
@@ -4678,7 +4747,7 @@ mod tests {
             .unwrap();
         let stdin = BufWriter::new(child.stdin.take().unwrap());
         let stdout = child.stdout.take().unwrap();
-        let (line_tx, line_rx) = smol::channel::unbounded();
+        let (line_tx, line_rx) = smol::channel::bounded(256);
         std::thread::spawn(move || {
             let mut ready = false;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -4691,7 +4760,7 @@ mod tests {
                 }
             }
         });
-        let (event_tx, event_rx) = smol::channel::unbounded();
+        let (event_tx, event_rx) = smol::channel::bounded(512);
         (
             Actor {
                 protocol:protocol::Protocol::default(),
@@ -4706,6 +4775,7 @@ mod tests {
                 effort: None,
                 service_tier: None,
                 requested_permission: "ask".into(),
+                writable_roots: Vec::new(),
                 effective_permission: "ask".into(),
                 permission_descriptor: permission_descriptor(&[], "ask", &Value::Null),
                 next_id: 1,

@@ -2,7 +2,7 @@
 
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cn } from "../utils/cn";
-import { Icon, type IconName } from "../icons/Icon";
+import { Icon, snapIconSize, type IconName, type IconSize } from "../icons/Icon";
 import { ActionSwapIcon } from "./ActionSwap";
 import { Tooltip } from "./Tooltip";
 import type { Placement } from "./Popover";
@@ -46,7 +46,7 @@ const ICON_SIZES: Record<ButtonSize, string> = {
   lg: "w-10 px-0",
 };
 
-const GLYPH: Record<ButtonSize, number> = { xs: 13, sm: 14, md: 15, lg: 16 };
+const GLYPH: Record<ButtonSize, IconSize> = { xs: 14, sm: 14, md: 16, lg: 16 };
 
 
 export interface ButtonProps extends Omit<ComponentPropsWithRef<"button">, "children"> {
@@ -120,7 +120,7 @@ export function Button({
         </ActionSwapIcon>
       ) : null}
       {children}
-      {iconRight && !loading ? <Icon name={iconRight} size={glyph - 1} className="opacity-70" /> : null}
+      {iconRight && !loading ? <Icon name={iconRight} size={snapIconSize(glyph - 1)} className="opacity-70" /> : null}
     </button>
   );
   if (!tooltip) return button;

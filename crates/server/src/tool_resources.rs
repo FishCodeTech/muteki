@@ -2,7 +2,7 @@ use agent::{AgentEvent, ItemContent, ItemStatus, ThreadItem};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use crate::AppState;
 
@@ -42,6 +42,7 @@ struct File {
 pub(crate) struct ResultFiles {
     refs: Vec<Reference>,
     files: Vec<File>,
+    read_paths: HashSet<String>,
 }
 
 pub(crate) struct SavedFiles {
@@ -128,9 +129,16 @@ fn read_path(input: &Value) -> Option<&str> {
 
 fn capture_path(path: &str) -> bool {
     let path = Path::new(path);
-    path.parent()
+    let in_root = path
+        .parent()
         .and_then(Path::file_name)
-        .is_some_and(|name| name == "browser-captures")
+        .is_some_and(|name| name == "browser-captures");
+    let in_thread_dir = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "browser-captures");
+    (in_root || in_thread_dir)
         && path.extension().is_some_and(|ext| ext == "png")
         && path
             .file_stem()
@@ -161,6 +169,11 @@ impl ResultFiles {
         });
     }
 
+    fn read_reference(&mut self, path: &str, line: Option<u64>) {
+        self.read_paths.insert(path.into());
+        self.path(path, line);
+    }
+
     fn file(&mut self, media_type: &str, data: &str, name: Option<&str>) {
         if data.is_empty() || self.files.iter().any(|file| file.data == data) {
             return;
@@ -178,7 +191,7 @@ impl ResultFiles {
         if read_tool(name, kind) {
             for location in locations {
                 if let Some(path) = location["path"].as_str() {
-                    self.path(
+                    self.read_reference(
                         path,
                         location["line"].as_u64().or_else(|| positive_line(input)),
                     );
@@ -187,7 +200,7 @@ impl ResultFiles {
             if self.refs.is_empty()
                 && let Some(path) = read_path(input)
             {
-                self.path(path, positive_line(input));
+                self.read_reference(path, positive_line(input));
             }
         }
     }
@@ -365,8 +378,9 @@ impl ResultFiles {
         }
     }
 
-    pub(crate) fn save(self, s: &AppState) -> Result<SavedFiles, String> {
+    pub(crate) fn save(self, s: &AppState, thread: &Value) -> Result<SavedFiles, String> {
         let mut refs = self.refs;
+        let single_read = refs.len() == 1 && self.files.len() == 1;
         let mut artifacts = Vec::new();
         let mut invalid = Vec::new();
         for file in self.files {
@@ -393,6 +407,39 @@ impl ResultFiles {
                 },
             );
             artifacts.push(meta);
+        }
+        if !self.read_paths.is_empty() && !(single_read && !artifacts.is_empty()) {
+            let workspace = crate::workspace_read_api::bound_root_for_thread(s, thread).ok();
+            let mut remaining = crate::files::MAX_SCOPED_IMAGE_BYTES;
+            for reference in &mut refs {
+                let Reference::Workspace { name, path, .. } = reference else {
+                    continue;
+                };
+                if remaining == 0 || !self.read_paths.contains(path) {
+                    continue;
+                }
+                let Some((media_type, bytes)) = crate::files::snapshot_temporary_tool_file(
+                    s, Path::new(path), workspace.as_deref(), remaining,
+                ) else {
+                    continue;
+                };
+                remaining -= bytes.len();
+                let meta = match crate::files::store_agent_artifact(
+                    s, name, "conversation.tool_file", media_type, &bytes,
+                ) {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not persist temporary tool preview");
+                        continue;
+                    }
+                };
+                *reference = Reference::Artifact {
+                    name: name.clone(),
+                    media_type: media_type.into(),
+                    artifact_id: meta["artifact_id"].as_str().unwrap().into(),
+                };
+                artifacts.push(meta);
+            }
         }
         Ok(SavedFiles { resources: json!(refs), artifacts, invalid })
     }
@@ -479,7 +526,7 @@ pub(crate) fn native(event: &mut AgentEvent) -> ResultFiles {
             }
         }
         ItemContent::ImageRead { path, image } => {
-            result.path(path, None);
+            result.read_reference(path, None);
             if let Some(image) = image.take() {
                 result.file(&image.media_type, &image.data_base64, None);
             }

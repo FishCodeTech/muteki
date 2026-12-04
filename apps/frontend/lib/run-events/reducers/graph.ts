@@ -20,7 +20,7 @@ export function reduceGraph(ev: MutekiEvent, s: DeckState): DeckState | undefine
         s.graph.flag = p.flag;
         mergeFlags(s, p.flag);
       } else if (p.kind === "dead_end") {
-        s.graph.deadEnds = [...s.graph.deadEnds, p.reason];
+        s.graph.deadEnds = [...s.graph.deadEnds, p.reason].slice(-50);
       }
       break;
     case EventType.INSIGHT_BUS_EVENT: {

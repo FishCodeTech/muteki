@@ -1,6 +1,6 @@
 [package]
 name = "muteki-server"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "AGPL-3.0-only"
 default-run = "muteki-server"
@@ -21,6 +21,8 @@ anyhow = "1"
 base64 = "0.22"
 csv = "1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
+http-body-util = "0.1"
+muteki-channel = { path = "../channel" }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
 clap = { version = "4", features = ["derive"] }

@@ -134,14 +134,11 @@ fn merge_string_arrays(existing: &Value, incoming: &Value) -> Vec<String> {
 fn endpoints(s: &AppState, id: &str) -> Api<BTreeMap<(String, String), Value>> {
     task(s, id)?;
     let _ = super::sync_inspection(s, id);
-    let rows = s.store.list_inserted(RECORDS).map_err(db)?;
+    let rows = s.store.list_src_live_records_with_rowid(id, "static_candidate").map_err(db)?;
     let mut endpoints = BTreeMap::new();
 
-    for stored in &rows {
+    for (_, stored) in &rows {
         let row = &stored["values"];
-        if row["task_id"] != id || row["kind"] != "static_candidate" {
-            continue;
-        }
         let payload = &row["payload"];
         let raw_val = payload["resolved_path"]
             .as_str()
@@ -204,11 +201,12 @@ fn endpoints(s: &AppState, id: &str) -> Api<BTreeMap<(String, String), Value>> {
         );
     }
 
-    for stored in &rows {
+    let openapi_rows = s
+        .store
+        .list_src_live_records_with_rowid(id, "openapi_operation")
+        .map_err(db)?;
+    for (_, stored) in &openapi_rows {
         let row = &stored["values"];
-        if row["task_id"] != id || row["kind"] != "openapi_operation" {
-            continue;
-        }
         let payload = &row["payload"];
         let raw_path = payload["path"].as_str().unwrap_or("");
         let method = payload["method"].as_str().unwrap_or("").to_uppercase();
@@ -246,11 +244,12 @@ fn endpoints(s: &AppState, id: &str) -> Api<BTreeMap<(String, String), Value>> {
         );
     }
 
-    for stored in &rows {
+    let exchange_rows = s
+        .store
+        .list_src_live_records_with_rowid(id, "http_exchange")
+        .map_err(db)?;
+    for (_, stored) in &exchange_rows {
         let row = &stored["values"];
-        if row["task_id"] != id || row["kind"] != "http_exchange" {
-            continue;
-        }
         let payload = &row["payload"];
         // A saved request template or denied/pending request was never an
         // observed HTTP response. Do not mark its static endpoint as probed.

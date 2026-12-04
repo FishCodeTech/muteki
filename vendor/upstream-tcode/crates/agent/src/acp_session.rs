@@ -412,8 +412,8 @@ pub(crate) async fn start<D: Dialect>(
     dialect: D,
     opts: SessionOptions,
 ) -> Result<SessionHandle, AgentError> {
-    let (commands_tx, commands_rx) = smol::channel::unbounded();
-    let (events_tx, events_rx) = smol::channel::unbounded();
+    let (commands_tx, commands_rx) = smol::channel::bounded(256);
+    let (events_tx, events_rx) = smol::channel::bounded(512);
     let (ready_tx, ready_rx) = smol::channel::bounded(1);
     let dialect = Arc::new(dialect);
 
@@ -940,7 +940,7 @@ async fn connected_actor<D: Dialect>(
     session_started.store(true, Ordering::Release);
 
     let session = client.session(connection.clone());
-    let (turn_tx, turn_done) = smol::channel::unbounded::<TurnOutcome>();
+    let (turn_tx, turn_done) = smol::channel::bounded::<TurnOutcome>(64);
     let mut turn_seq: u64 = 0;
 
     let close_reason = loop {
@@ -1548,7 +1548,14 @@ impl<W> ObservedWriter<W> {
                     let event=if let Some(error)=message.get("error") {
                         let(request_id,operation)=match &event{AgentEvent::ApprovalResolved{request_id,..}=>(request_id.clone(),"approval"),AgentEvent::UserInputResolved{request_id,..}=>(request_id.clone(),"user_input"),_=>(String::new(),"response")};
                         AgentEvent::ControlDelivery{request_id,operation:operation.into(),status:"failed".into(),error:Some(error.clone())}
-                    }else{event};let _=self.events.try_send(event);
+                    }else{event};
+                    if let Err(smol::channel::TrySendError::Full(ev)) = self.events.try_send(event) {
+                        let tx = self.events.clone();
+                        smol::spawn(async move {
+                            let _ = tx.send(ev).await;
+                        })
+                        .detach();
+                    }
                 }
             }
         }
@@ -1562,9 +1569,16 @@ impl<W> ObservedWriter<W> {
             return;
         }
         if let Some(delivery_id) = self.pending_deliveries.lock_recover().pop_front() {
-            let _ = self
+            if let Err(smol::channel::TrySendError::Full(ev)) = self
                 .events
-                .try_send(AgentEvent::TurnAccepted { delivery_id });
+                .try_send(AgentEvent::TurnAccepted { delivery_id })
+            {
+                let tx = self.events.clone();
+                smol::spawn(async move {
+                    let _ = tx.send(ev).await;
+                })
+                .detach();
+            }
         }
     }
 }
@@ -2146,6 +2160,7 @@ impl State {
         let mut events = self.flush_text();
         self.last_completed_turn=Some(turn_id.to_string());
         self.turn = None;
+        self.vendor_turn_finished();
         events.extend(end.message.map(|message| AgentEvent::Error {
             message,
             fatal: false,
@@ -2169,6 +2184,33 @@ impl State {
             turn_id: turn_id.to_string(),
             status: end.status,
             usage: end.usage,
+        });
+        if self.shell_terminals && end.status == TurnStatus::Completed {
+            self.tools.retain(|_, tool| {
+                tool.kind == acp::ToolKind::Execute
+                    && matches!(tool.status, acp::ToolCallStatus::InProgress)
+            });
+            if self.tools.len() > 64 {
+                let excess = self.tools.len() - 64;
+                let drop_keys: Vec<String> = self.tools.keys().take(excess).cloned().collect();
+                for key in drop_keys {
+                    self.tools.remove(&key);
+                }
+            }
+        } else {
+            self.tools.clear();
+        }
+        self.terminals
+            .retain(|_, terminal| terminal.exit.lock_recover().is_none());
+        if self.approvals.is_empty() && self.inputs.is_empty() {
+            self.control_wire.clear();
+            self.pending_wire.clear();
+        }
+        self.vendor.nodes.retain(|_, node| {
+            !matches!(
+                node["status"].as_str().unwrap_or(""),
+                "completed" | "failed" | "cancelled"
+            )
         });
         let mut events=events.into_iter().map(|event|AgentEvent::Origin{turn_id:turn_id.into(),agent_id:None,event:Box::new(event)}).collect::<Vec<_>>();
         if let Some(next) = self.next_turn.take() {
@@ -2946,13 +2988,38 @@ impl Client {
             args.output_byte_limit
                 .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT),
         )?;
-        let id = {
+        let (id, evicted) = {
+            const MAX_TERMINALS: usize = 32;
             let mut state = self.state.lock_recover();
+            state
+                .terminals
+                .retain(|_, existing| existing.exit.lock_recover().is_none());
+            let mut evicted = Vec::new();
+            while state.terminals.len() >= MAX_TERMINALS {
+                let oldest = state
+                    .terminals
+                    .keys()
+                    .min_by_key(|k| {
+                        k.strip_prefix("term-")
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(u64::MAX)
+                    })
+                    .cloned();
+                let Some(key) = oldest else {
+                    break;
+                };
+                if let Some(old_term) = state.terminals.remove(&key) {
+                    evicted.push(old_term);
+                }
+            }
             state.terminal_seq += 1;
             let id = format!("term-{}", state.terminal_seq);
             state.terminals.insert(id.clone(), terminal);
-            id
+            (id, evicted)
         };
+        for old_term in evicted {
+            old_term.kill();
+        }
         Ok(acp::CreateTerminalResponse::new(acp::TerminalId::new(id)))
     }
 
@@ -3912,5 +3979,366 @@ mod tests {
         assert_eq!(value[1]["type"], "image");
         assert_eq!(value[1]["mimeType"], "image/png");
         assert_eq!(value[1]["data"], "AAAA");
+    }
+
+    fn devin_usage_params(used: u64, size: u64, parent_agent_id: Option<&str>) -> Value {
+        let mut update = json!({
+            "sessionUpdate": "usage_update",
+            "used": used,
+            "size": size,
+        });
+        if let Some(parent) = parent_agent_id {
+            update["_meta"] = json!({
+                "cognition.ai/subagent_context": { "parentAgentId": parent }
+            });
+        }
+        json!({
+            "sessionId": "s1",
+            "update": update,
+        })
+    }
+
+    #[test]
+    fn devin_noop_compaction_is_suppressed_when_usage_does_not_drop() {
+        let mut state = state();
+        let initial = state.vendor_update("devin", &devin_usage_params(186_420, 262_144, None));
+        assert!(matches!(initial.as_slice(), [AgentEvent::TokenUsage(_)]));
+
+        for next_used in [189_877, 193_414] {
+            assert!(
+                state
+                    .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                    .is_empty()
+            );
+            assert!(
+                state
+                    .devin_compaction(&json!({ "sessionId": "s1", "status": "completed" }))
+                    .is_empty()
+            );
+            let events = state.vendor_update("devin", &devin_usage_params(next_used, 262_144, None));
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [AgentEvent::TokenUsage(usage)] if usage.used_tokens == Some(next_used)
+                ),
+                "no-op compaction must only emit TokenUsage({next_used}), got {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn devin_summaryless_compaction_emits_when_root_usage_drops() {
+        let mut state = state();
+        state.vendor_update("devin", &devin_usage_params(210_185, 262_144, None));
+
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "completed" }))
+                .is_empty()
+        );
+
+        let events = state.vendor_update("devin", &devin_usage_params(62_841, 262_144, None));
+        match events.as_slice() {
+            [
+                AgentEvent::ContextCompacted(compaction),
+                AgentEvent::TokenUsage(usage),
+            ] => {
+                assert!(!compaction.in_progress);
+                assert_eq!(compaction.status.as_deref(), Some("completed"));
+                assert_eq!(compaction.trigger.as_deref(), Some("auto"));
+                assert_eq!(compaction.pre_tokens, Some(210_185));
+                assert_eq!(compaction.post_tokens, Some(62_841));
+                assert_eq!(compaction.dropped_tokens, Some(147_344));
+                assert_eq!(usage.used_tokens, Some(62_841));
+            }
+            other => panic!("expected ContextCompacted + TokenUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn devin_compaction_with_summary_or_failure_emits_immediately() {
+        let mut state = state();
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        let events = state.devin_compaction(&json!({
+            "sessionId": "s1",
+            "status": "completed",
+            "summary": "  Preserved recent plan  ",
+        }));
+        match events.as_slice() {
+            [AgentEvent::ContextCompacted(compaction)] => {
+                assert!(!compaction.in_progress);
+                assert_eq!(compaction.status.as_deref(), Some("completed"));
+                assert_eq!(compaction.trigger.as_deref(), Some("auto"));
+                assert_eq!(compaction.summary.as_deref(), Some("Preserved recent plan"));
+                assert_eq!(compaction.pre_tokens, None);
+                assert_eq!(compaction.post_tokens, None);
+            }
+            other => panic!("expected immediate completed ContextCompacted, got {other:?}"),
+        }
+
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        let events = state.devin_compaction(&json!({
+            "sessionId": "s1",
+            "status": "failed",
+            "error": "summarizer overloaded",
+        }));
+        match events.as_slice() {
+            [AgentEvent::ContextCompacted(compaction)] => {
+                assert!(!compaction.in_progress);
+                assert_eq!(compaction.status.as_deref(), Some("failed"));
+                assert_eq!(compaction.trigger.as_deref(), Some("auto"));
+                assert_eq!(compaction.message.as_deref(), Some("summarizer overloaded"));
+            }
+            other => panic!("expected immediate failed ContextCompacted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn devin_subagent_usage_and_loading_do_not_falsely_confirm_compaction() {
+        let mut state = state();
+        state.vendor_update("devin", &devin_usage_params(200_000, 262_144, None));
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "completed" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .vendor_update("devin", &devin_usage_params(5_000, 262_144, Some("root-child")))
+                .is_empty()
+        );
+        let dropped = state.vendor_update("devin", &devin_usage_params(50_000, 262_144, None));
+        assert!(
+            matches!(
+                dropped.as_slice(),
+                [
+                    AgentEvent::ContextCompacted(c),
+                    AgentEvent::TokenUsage(u),
+                ] if c.pre_tokens == Some(200_000) && c.post_tokens == Some(50_000) && u.used_tokens == Some(50_000)
+            ),
+            "subagent usage must not clear AwaitingUsageDrop: {dropped:?}"
+        );
+
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "completed" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .vendor_update("devin", &devin_usage_params(5_000, 262_144, Some("root-child")))
+                .is_empty()
+        );
+        let non_drop = state.vendor_update("devin", &devin_usage_params(205_000, 262_144, None));
+        assert!(
+            matches!(
+                non_drop.as_slice(),
+                [AgentEvent::TokenUsage(u)] if u.used_tokens == Some(205_000)
+            ),
+            "non-dropping root usage must suppress compaction, got {non_drop:?}"
+        );
+
+        state.loading = true;
+        assert!(
+            state
+                .devin_compaction(&json!({
+                    "sessionId": "s1",
+                    "status": "completed",
+                    "summary": "replayed summary",
+                }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .devin_compaction(&json!({
+                    "sessionId": "s1",
+                    "status": "failed",
+                    "error": "replayed error",
+                }))
+                .is_empty()
+        );
+        state.loading = false;
+
+        state.turn = Some("turn-1".into());
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "started" }))
+                .is_empty()
+        );
+        assert!(
+            state
+                .devin_compaction(&json!({ "sessionId": "s1", "status": "completed" }))
+                .is_empty()
+        );
+        state.complete_turn(
+            "turn-1",
+            TurnEnd {
+                status: TurnStatus::Completed,
+                message: None,
+                usage: None,
+            },
+        );
+        let after_turn = state.vendor_update("devin", &devin_usage_params(1_000, 262_144, None));
+        assert!(
+            matches!(
+                after_turn.as_slice(),
+                [AgentEvent::TokenUsage(u)] if u.used_tokens == Some(1_000)
+            ),
+            "complete_turn must clear AwaitingUsageDrop, got {after_turn:?}"
+        );
+    }
+
+    #[test]
+    fn complete_turn_prunes_stale_tools_and_vendor_state_caps_growth() {
+        let mut state = State::new(PathBuf::from("/tmp"));
+        state.turn = Some("turn-1".into());
+        // Insert a stale pending tool and a non-execute in-progress tool
+        state.tools.insert(
+            "stale-read".into(),
+            ToolState {
+                kind: acp::ToolKind::Read,
+                status: acp::ToolCallStatus::InProgress,
+                ..Default::default()
+            },
+        );
+        state.tools.insert(
+            "stale-pending".into(),
+            ToolState {
+                kind: acp::ToolKind::Execute,
+                status: acp::ToolCallStatus::Pending,
+                ..Default::default()
+            },
+        );
+        // Simulate 200 completed Devin subagents and huge child_text
+        for i in 0..200 {
+            let id = format!("agent-{i}");
+            let _ = state.vendor_update(
+                "devin",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("call-{i}"),
+                        "_meta": {
+                            "cognition.ai/inferenceToolName": "run_subagent",
+                            "cognition.ai/subagent_started": {
+                                "agentId": id,
+                                "title": "Worker",
+                                "task": "Do work"
+                            }
+                        }
+                    }
+                }),
+            );
+            let _ = state.vendor_update(
+                "devin",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "A".repeat(8192) },
+                        "_meta": {
+                            "cognition.ai/subagent_context": { "parentAgentId": format!("agent-{i}") },
+                            "cognition.ai/streamingMessageId": "m1"
+                        }
+                    }
+                }),
+            );
+            let _ = state.vendor_update(
+                "devin",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "_meta": {
+                            "cognition.ai/subagent_completed": {
+                                "agentId": format!("agent-{i}"),
+                                "success": true,
+                                "summary": "done"
+                            }
+                        }
+                    }
+                }),
+            );
+        }
+        assert!(state.vendor.nodes.len() <= 128);
+        state.complete_turn(
+            "turn-1",
+            TurnEnd {
+                status: TurnStatus::Completed,
+                message: None,
+                usage: None,
+            },
+        );
+        assert!(state.tools.is_empty(), "stale tools must be pruned on turn completion");
+        assert!(state.vendor.nodes.is_empty(), "terminal vendor nodes must be pruned on turn completion");
+    }
+
+    #[test]
+    fn bounded_session_channels_handle_burst_without_deadlock() {
+        smol::block_on(async {
+            let (cmd_tx, cmd_rx) = smol::channel::bounded::<SessionCommand>(256);
+            let (ev_tx, ev_rx) = smol::channel::bounded::<AgentEvent>(512);
+            let producer = smol::spawn(async move {
+                let mut handled = 0usize;
+                while let Ok(cmd) = cmd_rx.recv().await {
+                    if matches!(cmd, SessionCommand::Shutdown) {
+                        break;
+                    }
+                    for j in 0..8 {
+                        ev_tx
+                            .send(AgentEvent::Delta {
+                                item_id: "m1".into(),
+                                kind: DeltaKind::AssistantText,
+                                text: format!("c{handled}-{j}"),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    handled += 1;
+                }
+                handled
+            });
+            let consumer = smol::spawn(async move {
+                let mut total = 0usize;
+                while ev_rx.recv().await.is_ok() {
+                    total += 1;
+                }
+                total
+            });
+            for i in 0..400 {
+                cmd_tx
+                    .send(SessionCommand::Steer {
+                        request_id: format!("r-{i}"),
+                        text: "ping".into(),
+                        attachments: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+            assert_eq!(producer.await, 400);
+            assert_eq!(consumer.await, 3200);
+        });
     }
 }

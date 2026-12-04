@@ -2057,3 +2057,524 @@ fn redirect_request(raw: &[u8], target: &str, strip_credentials: bool) -> Api<Ve
     result.extend_from_slice(request_body(raw)?);
     Ok(result)
 }
+
+fn parse_headers_input(val: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(map) = val.as_object() {
+        for (k, v) in map {
+            let text = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+            if !k.trim().is_empty() {
+                out.push((k.trim().to_owned(), text));
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+            {
+                out.push((k.trim().to_owned(), v.to_owned()));
+            } else if let (Some(k), Some(v)) = (item["name"].as_str(), item["value"].as_str()) {
+                out.push((k.trim().to_owned(), v.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn decode_body_input(body: &Value) -> Api<Vec<u8>> {
+    use base64::Engine;
+    if let Some(b64) = body["body_b64"].as_str() {
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| Error::invalid("body_b64 is not valid base64"));
+    }
+    if let Some(text) = body["body"].as_str() {
+        return Ok(text.as_bytes().to_vec());
+    }
+    if !body["body"].is_null() {
+        return serde_json::to_vec(&body["body"]).map_err(db);
+    }
+    Ok(Vec::new())
+}
+
+fn build_http_send_wire(
+    method: &str,
+    url: &reqwest::Url,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Api<Vec<u8>> {
+    let authority = url
+        .port()
+        .map(|p| format!("{}:{p}", url.host_str().unwrap_or("")))
+        .unwrap_or_else(|| url.host_str().unwrap_or("").to_owned());
+    let target = format!(
+        "{}{}",
+        super::raw_endpoint_path(url.as_str()),
+        url.query().map(|q| format!("?{q}")).unwrap_or_default()
+    );
+    let mut wire_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("connection")
+        })
+        .cloned()
+        .collect();
+    wire_headers.insert(0, ("Host".to_owned(), authority));
+    if !body.is_empty() || !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE") {
+        wire_headers.push(("Content-Length".to_owned(), body.len().to_string()));
+    }
+    wire_headers.push(("Connection".to_owned(), "close".to_owned()));
+    let mut raw = format!("{method} {target} HTTP/1.1\r\n").into_bytes();
+    for (name, value) in &wire_headers {
+        for ch in format!("{name}: {value}\r\n").chars() {
+            raw.push(
+                u8::try_from(ch as u32)
+                    .map_err(|_| Error::invalid("request header is not ISO-8859-1"))?,
+            );
+        }
+    }
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(body);
+    Ok(raw)
+}
+
+async fn send_single_http(
+    s: &AppState,
+    id: &str,
+    mut send_url: reqwest::Url,
+    method: &str,
+    mut headers: Vec<(String, String)>,
+    mut body_bytes: Vec<u8>,
+    context_id: &str,
+    mutator_id: &str,
+    timeout: Duration,
+    limit: usize,
+    actor_ref: &str,
+    redirect_parent: Option<&str>,
+) -> Api<(Value, Vec<u8>)> {
+    use base64::Engine;
+    browser_runtime::target_scope(s, id, send_url.as_str())?;
+    let p = policy(s, id)?;
+    let eval_req = json!({
+        "resource_kind": "http",
+        "evaluation_point": "request",
+        "tool_name": "src.http.send",
+        "action": "request",
+        "arguments": {"url": send_url.as_str(), "method": method, "headers": headers},
+        "resource_facts": {
+            "observed_url": {"value": send_url.as_str(), "source": "http_send"},
+            "method": {"value": method, "source": "http_send"},
+            "headers": {"value": headers, "source": "http_send"},
+        }
+    });
+    let decision = super::super::execution_policy::evaluate(&p, &eval_req)?;
+    let effect = decision["effect"].as_str().unwrap_or("deny");
+    if effect == "deny" {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "policy_denied",
+            "HTTP request is denied by Task execution policy",
+        ));
+    }
+    if effect != "allow" {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "approval_required",
+            "HTTP request requires operator approval under Task policy",
+        ));
+    }
+
+    if !context_id.is_empty() && !matches!(context_id, "default" | "anonymous") {
+        let _ = super::identity::apply_jar_to_request(s, id, context_id, &send_url, &mut headers)?;
+    }
+    if !mutator_id.is_empty() {
+        super::request_mutator::apply_to_request(
+            s,
+            id,
+            mutator_id,
+            method,
+            &mut send_url,
+            &mut headers,
+            &mut body_bytes,
+        )
+        .await?;
+    }
+
+    let wire_request = build_http_send_wire(method, &send_url, &headers, &body_bytes)?;
+    let selected_upstream = super::proxypool::select_upstream(s, id)?;
+    let started_at = now();
+    let capture = raw_http::exchange_via_proxy(
+        &send_url,
+        method,
+        &wire_request,
+        timeout,
+        limit,
+        selected_upstream.as_ref(),
+    )
+    .await;
+    if let Some(upstream) = selected_upstream.as_ref() {
+        super::proxypool::record_outcome(s, id, &upstream.node_id, capture.complete, capture.error)?;
+    }
+
+    let parsed = super::exchange_queries::parsed_response(&capture.raw, method).ok();
+    let status_code = parsed
+        .as_ref()
+        .and_then(|v| v["status_code"].as_u64())
+        .unwrap_or(0) as u16;
+    let resp_headers: Vec<(String, String)> = parsed
+        .as_ref()
+        .and_then(|v| v["headers"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| Some((pair[0].as_str()?.to_owned(), pair[1].as_str()?.to_owned())))
+        .collect();
+    let decoded_bytes = match parsed.as_ref() {
+        Some(p_resp) => super::exchange_queries::decoded_body(p_resp, method)
+            .map(|(b, _)| b)
+            .unwrap_or_else(|_| capture.raw.clone()),
+        None => Vec::new(),
+    };
+    if !context_id.is_empty() && !matches!(context_id, "default" | "anonymous") {
+        let _ = super::identity::ingest_set_cookies_from_response(
+            s,
+            id,
+            context_id,
+            send_url.as_str(),
+            &resp_headers,
+        );
+    }
+
+    let eid = format!("sexchange-{}", Uuid::new_v4().simple());
+    let mut rec_body = json!({
+        "exchange_id": eid,
+        "source_kind": "http_send",
+        "actor_ref": actor_ref,
+        "context_id": context_id,
+        "observed_url": send_url.as_str(),
+        "method": method,
+        "started_at": started_at,
+        "finished_at": now(),
+        "protocol": "http/1.1",
+        "execution_state": if capture.complete { "completed" } else if capture.sent == 0 { "failed" } else { "outcome_unknown" },
+        "request_raw_b64": base64::engine::general_purpose::STANDARD.encode(&wire_request),
+        "capture_limitations": capture.error.map(|e| vec![e]).unwrap_or_default(),
+        "metadata": {
+            "gateway": "src-http-send",
+            "captured_via": "src.http.send",
+            "mutator_id": mutator_id,
+        }
+    });
+    if let Some(parent) = redirect_parent.filter(|v| !v.is_empty()) {
+        rec_body["redirect_parent"] = json!(parent);
+    }
+    if !capture.raw.is_empty() {
+        rec_body["response_raw_b64"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(&capture.raw));
+        rec_body["capture_state"] = json!(if capture.complete { "complete" } else { "partial" });
+        if status_code > 0 {
+            rec_body["status_code"] = json!(status_code);
+        }
+    } else {
+        rec_body["capture_state"] = json!("partial");
+    }
+
+    let exchange = super::record_exchange(s, id, &rec_body)?;
+    super::task_graph::record_passive_http_observation(
+        s,
+        id,
+        send_url.as_str(),
+        method,
+        status_code,
+        &resp_headers,
+        &decoded_bytes,
+        actor_ref,
+        context_id,
+    );
+
+    let body_sha = format!("{:x}", Sha256::digest(&decoded_bytes));
+    let mut summary = json!({
+        "exchange_id": exchange["exchange_id"],
+        "url": send_url.as_str(),
+        "method": method,
+        "status_code": status_code,
+        "context_id": context_id,
+        "complete": capture.complete,
+        "error": capture.error,
+        "response_headers": exchange["response_headers"],
+        "request_artifact_ref": exchange["request_raw_ref"],
+        "response_artifact_ref": exchange["response_raw_ref"],
+        "body_bytes": decoded_bytes.len(),
+        "body_sha256": body_sha,
+    });
+    if decoded_bytes.len() <= 32768 {
+        match String::from_utf8(decoded_bytes.clone()) {
+            Ok(text) => summary["body_text"] = json!(text),
+            Err(_) => {
+                summary["body_b64"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(&decoded_bytes));
+            }
+        }
+    } else {
+        summary["body_preview_omitted"] = json!(true);
+        summary["read_hint"] = json!(format!(
+            "Call muteki_traffic_read_bytes(exchange_id=\"{}\", part=\"response\", offset=0, limit=32768)",
+            exchange["exchange_id"].as_str().unwrap_or("")
+        ));
+    }
+    Ok((summary, decoded_bytes))
+}
+
+pub(super) async fn http_send(s: Arc<AppState>, id: &str, body: &Value) -> Api<Value> {
+    task(&s, id)?;
+    let url_raw = require(body, "url")?;
+    let mut cur_url = crate::runs::src_api::parse_url(url_raw)?;
+    let mut cur_method = body["method"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let mut cur_headers = parse_headers_input(&body["headers"]);
+    let mut cur_body = decode_body_input(body)?;
+    let context_id = body["context_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("default");
+    let mutator_id = body["mutator_id"].as_str().unwrap_or("").trim();
+    let actor_ref = body["actor_ref"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("agent");
+    let timeout = Duration::from_millis(body["timeout_ms"].as_u64().unwrap_or(15000).clamp(1000, 120000));
+    let limit = body["max_response_bytes"]
+        .as_u64()
+        .unwrap_or(4 * 1024 * 1024)
+        .clamp(1024, 64 * 1024 * 1024) as usize;
+    let follow = body["follow_redirects"] == true;
+    let max_hops = if follow { 10usize } else { 0usize };
+
+    let mut parent_eid = String::new();
+    let mut redirect_chain = Vec::new();
+    for hop in 0..=max_hops {
+        let (mut summary, _) = send_single_http(
+            &s,
+            id,
+            cur_url.clone(),
+            &cur_method,
+            cur_headers.clone(),
+            cur_body.clone(),
+            context_id,
+            if hop == 0 { mutator_id } else { "" },
+            timeout,
+            limit,
+            actor_ref,
+            if parent_eid.is_empty() { None } else { Some(parent_eid.as_str()) },
+        )
+        .await?;
+        let status_code = summary["status_code"].as_u64().unwrap_or(0);
+        if !follow || hop == max_hops || !matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if !redirect_chain.is_empty() {
+                summary["redirect_chain"] = json!(redirect_chain);
+            }
+            return Ok(summary);
+        }
+        let location = summary["response_headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|pair| pair[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("location")))
+            .and_then(|pair| pair[1].as_str())
+            .unwrap_or("");
+        if location.is_empty() {
+            return Ok(summary);
+        }
+        let next_url = cur_url.join(location).map_err(|e| Error::invalid(format!("invalid redirect location: {e}")))?;
+        if next_url.origin() != cur_url.origin() {
+            cur_headers.retain(|(k, _)| !super::exchange_queries::authentication_header(k));
+        }
+        if matches!(status_code, 301 | 302 | 303) {
+            cur_method = "GET".to_owned();
+            cur_body.clear();
+        }
+        let eid = summary["exchange_id"].as_str().unwrap_or("").to_owned();
+        redirect_chain.push(json!({"exchange_id": eid, "status_code": status_code, "url": cur_url.as_str()}));
+        parent_eid = eid;
+        cur_url = next_url;
+    }
+    Err(Error::conflict("redirect chain did not terminate"))
+}
+
+pub(super) async fn identity_diff(s: Arc<AppState>, id: &str, body: &Value) -> Api<Value> {
+    use base64::Engine;
+    task(&s, id)?;
+    let (url_str, method, mut base_headers, base_body) =
+        if let Some(eid) = body["exchange_id"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+            let row = rec(&s, id, "http_exchange", eid)?;
+            let ex = &row["payload"];
+            let observed = require(ex, "observed_url")?;
+            let parsed_u = crate::runs::src_api::parse_url(observed)?;
+            let req_ref = super::verify_ref(&s, id, &ex["request_raw_ref"])?;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(req_ref["data"].as_str().unwrap_or(""))
+                .map_err(|_| Error::invalid("stored request bytes unreadable"))?;
+            let (m, u, h) = parse_raw_request(&raw, parsed_u.scheme())?;
+            let b = request_body(&raw)?.to_vec();
+            (u, m, h, b)
+        } else {
+            let u = require(body, "url")?.to_owned();
+            let _ = crate::runs::src_api::parse_url(&u)?;
+            let m = body["method"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            (u, m, parse_headers_input(&body["headers"]), decode_body_input(body)?)
+        };
+    base_headers.retain(|(k, _)| !super::exchange_queries::authentication_header(k));
+
+    let mut contexts: Vec<String> = body["contexts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    if contexts.is_empty() {
+        contexts.push("anonymous".to_owned());
+        if let Ok(list) = super::identity::list_contexts(&s, id) {
+            for item in list["items"].as_array().into_iter().flatten() {
+                if let Some(ctx) = item["context_id"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                    && !contexts.iter().any(|existing| existing == ctx)
+                {
+                    contexts.push(ctx.to_owned());
+                }
+            }
+        }
+    }
+    if contexts.len() < 2 {
+        return Err(Error::invalid(
+            "identity_diff requires at least two distinct contexts; pass contexts[] or register identity contexts first",
+        ));
+    }
+    let baseline_context = body["baseline_context"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(contexts[0].as_str())
+        .to_owned();
+    if !contexts.iter().any(|c| c == &baseline_context) {
+        contexts.insert(0, baseline_context.clone());
+    }
+
+    let timeout = Duration::from_millis(body["timeout_ms"].as_u64().unwrap_or(15000).clamp(1000, 120000));
+    let limit = body["max_response_bytes"]
+        .as_u64()
+        .unwrap_or(4 * 1024 * 1024)
+        .clamp(1024, 64 * 1024 * 1024) as usize;
+    let mutator_id = body["mutator_id"].as_str().unwrap_or("").trim();
+    let parsed_url = crate::runs::src_api::parse_url(&url_str)?;
+
+    let mut results = Vec::with_capacity(contexts.len());
+    let mut baseline_row: Option<(Value, Vec<u8>)> = None;
+    for ctx in &contexts {
+        let (summary, decoded) = send_single_http(
+            &s,
+            id,
+            parsed_url.clone(),
+            &method,
+            base_headers.clone(),
+            base_body.clone(),
+            ctx,
+            mutator_id,
+            timeout,
+            limit,
+            "identity_diff",
+            None,
+        )
+        .await?;
+        if ctx == &baseline_context && baseline_row.is_none() {
+            baseline_row = Some((summary.clone(), decoded.clone()));
+        }
+        results.push((summary, decoded));
+    }
+
+    let (base_summary, base_bytes) = baseline_row.unwrap_or_else(|| results[0].clone());
+    let base_status = base_summary["status_code"].as_u64().unwrap_or(0);
+    let base_sha = base_summary["body_sha256"].as_str().unwrap_or("");
+    let base_len = base_bytes.len() as i64;
+    let base_json = serde_json::from_slice::<Value>(&base_bytes).ok();
+
+    let mut exchanges = Vec::with_capacity(results.len());
+    let mut diffs = Vec::new();
+    for (summary, bytes) in results {
+        let ctx = summary["context_id"].as_str().unwrap_or("");
+        let status = summary["status_code"].as_u64().unwrap_or(0);
+        let sha = summary["body_sha256"].as_str().unwrap_or("");
+        let location = summary["response_headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|pair| pair[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("location")))
+            .and_then(|pair| pair[1].as_str())
+            .unwrap_or("");
+        exchanges.push(json!({
+            "context_id": ctx,
+            "exchange_id": summary["exchange_id"],
+            "status_code": status,
+            "body_bytes": bytes.len(),
+            "body_sha256": sha,
+            "location": location,
+            "response_artifact_ref": summary["response_artifact_ref"],
+        }));
+        if ctx == baseline_context {
+            continue;
+        }
+        let mut added_keys = Vec::new();
+        let mut removed_keys = Vec::new();
+        let mut changed_keys = Vec::new();
+        if let (Some(Value::Object(bm)), Some(Value::Object(cm))) =
+            (base_json.as_ref(), serde_json::from_slice::<Value>(&bytes).ok().as_ref())
+        {
+            for k in cm.keys() {
+                if !bm.contains_key(k) {
+                    added_keys.push(k.clone());
+                } else if bm.get(k) != cm.get(k) {
+                    changed_keys.push(k.clone());
+                }
+            }
+            for k in bm.keys() {
+                if !cm.contains_key(k) {
+                    removed_keys.push(k.clone());
+                }
+            }
+            added_keys.sort();
+            removed_keys.sort();
+            changed_keys.sort();
+        }
+        diffs.push(json!({
+            "context_id": ctx,
+            "status_code": status,
+            "baseline_status_code": base_status,
+            "status_changed": status != base_status,
+            "body_sha256_changed": sha != base_sha,
+            "body_length_delta": (bytes.len() as i64) - base_len,
+            "json_keys_added": added_keys,
+            "json_keys_removed": removed_keys,
+            "json_keys_changed": changed_keys,
+        }));
+    }
+
+    Ok(json!({
+        "task_id": id,
+        "url": url_str,
+        "method": method,
+        "baseline_context": baseline_context,
+        "exchanges": exchanges,
+        "diffs": diffs,
+    }))
+}

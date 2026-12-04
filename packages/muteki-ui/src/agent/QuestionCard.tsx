@@ -391,7 +391,7 @@ export function QuestionCard({
                   onClick={continueQuestion}
                   className="ml-auto"
                 >
-                  {lastStep ? submitLabel : <Icon name="arrowRight" size={15} />}
+                  {lastStep ? submitLabel : <Icon name="arrowRight" size={16} />}
                 </Button>
               </div>
             ) : (

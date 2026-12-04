@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import {
   displayOffsetsForLocator,
@@ -10,7 +10,8 @@ import {
 } from "@/lib/messageSelectionOffsets";
 import { setTextHighlight } from "@/lib/textHighlights";
 import { useLang } from "@/lib/i18n";
-import { StreamingText } from "./StreamingMessage";
+import { StreamingText, type MessageVersionControl } from "./StreamingMessage";
+import { clearEditBuffer, readEditBuffer, writeEditBuffer } from "@/lib/editResendBuffer";
 import type { VisualizationSources } from "@/components/chat/markdown/ChatMarkdown";
 import { Icon, type IconName } from "@muteki/ui";
 import { ContextNodeChip } from "./ComposerPromptDocument";
@@ -30,7 +31,7 @@ import {
   CopyMessageButton,
   MessageActionBar,
   MessageActionButton,
-  formatMessageTime,
+  MessageTime,
 } from "@/components/chat/timeline/MessageActions";
 
 export interface MessageAttachmentChip {
@@ -67,17 +68,17 @@ export interface ConversationMessageProps {
   turnId?: string;
   label?: string;
   isStreaming?: boolean;
+  restoreKey?: object | true;
   createdAt?: string;
   attachments?: MessageAttachmentChip[];
   contextRefs?: Array<Record<string, unknown> | ComposerContextNode>;
   onCopy?: () => void;
   onRetry?: () => void;
   onFork?: () => void;
-  onEdit?: () => void;
+  onEditSubmit?: (text: string) => Promise<boolean>;
   onShowSentContext?: () => void;
   onRewind?: () => void;
-  rewindDisabled?: boolean;
-  rewindTitle?: string;
+  versions?: MessageVersionControl;
   onCiteSelection?: (payload: {
     messageId: string;
     turnId?: string;
@@ -193,6 +194,107 @@ function collapsedUserPreview(text: string): string {
   const code = text.charCodeAt(cut - 1);
   if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
   return text.slice(0, cut);
+}
+
+function UserMessageEditor({
+  threadId,
+  turnId,
+  originalText,
+  disabled,
+  onCancel,
+  onSubmit,
+}: {
+  threadId?: string;
+  turnId?: string;
+  originalText: string;
+  disabled: boolean;
+  onCancel: () => void;
+  onSubmit: (text: string) => Promise<boolean>;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const [value, setValue] = useState(() => (threadId && turnId ? readEditBuffer(threadId, turnId)?.text : undefined) ?? originalText);
+  const [sending, setSending] = useState(false);
+  const canSend = !disabled && !sending && value.trim().length > 0 && value !== originalText;
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 360)}px`;
+  }, [value]);
+
+  const cancel = () => {
+    if (sending) return;
+    if (threadId && turnId) clearEditBuffer(threadId, turnId);
+    onCancel();
+  };
+
+  const send = async () => {
+    if (!canSend) return;
+    setSending(true);
+    const accepted = await onSubmit(value);
+    if (accepted) onCancel();
+    else setSending(false);
+  };
+
+  return (
+    <div className="ml-auto flex w-full max-w-[min(640px,100%)] flex-col gap-1.5" data-testid="message-editor">
+      <div className="rounded-3xl border border-cx-accent bg-cx-bg px-4 py-2.5 shadow-[0_0_0_3px_color-mix(in_srgb,var(--cx-accent)_16%,transparent)]">
+        <textarea
+          ref={ref}
+          value={value}
+          rows={1}
+          aria-label="编辑消息"
+          data-testid="message-edit-textarea"
+          disabled={sending}
+          onChange={(event) => {
+            setValue(event.target.value);
+            if (threadId && turnId) writeEditBuffer(threadId, turnId, event.target.value);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              cancel();
+              return;
+            }
+            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            void send();
+          }}
+          className="block w-full resize-none bg-transparent text-[length:var(--conv-fs-body,14px)] leading-[1.6] text-cx-fg outline-none"
+        />
+        <div className="mt-2 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={cancel}
+            disabled={sending}
+            data-testid="message-edit-cancel"
+            className="cx-press h-7 rounded-lg bg-cx-hover px-3 text-cx-sm text-cx-fg-2 hover:text-cx-fg disabled:opacity-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={() => void send()}
+            disabled={!canSend}
+            data-testid="message-edit-send"
+            className="cx-press h-7 rounded-lg bg-cx-fg px-3 text-cx-sm text-cx-bg disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {sending ? "发送中…" : "发送"}
+          </button>
+        </div>
+      </div>
+      <p className="m-0 text-right text-cx-xs text-cx-fg-4">发送后从这条消息重新开始</p>
+    </div>
+  );
 }
 
 function UserBubbleText({ text }: { text: string }) {
@@ -312,17 +414,17 @@ export function ConversationMessage({
   turnId,
   label,
   isStreaming = false,
+  restoreKey,
   createdAt,
   attachments = [],
   contextRefs = [],
   onCopy,
   onRetry,
   onFork,
-  onEdit,
+  onEditSubmit,
   onShowSentContext,
   onRewind,
-  rewindDisabled = true,
-  rewindTitle,
+  versions,
   onCiteSelection,
   onAskSideChat,
   citationSources,
@@ -349,6 +451,7 @@ export function ConversationMessage({
   const citeRangeRef = useRef<Range | null>(null);
   const highlightOwner = useId();
   const [animateIn] = useState(() => role === "user" && isFresh(createdAt));
+  const [editing, setEditing] = useState(false);
   const [citeMenu, setCiteMenu] = useState<{
     top: number;
     left: number;
@@ -615,24 +718,17 @@ export function ConversationMessage({
   }
 
   if (role === "user") {
-    const canShowMenu = showActions && !superseded;
-    const menuItems = <>
-      <MenuItem icon="copy" onSelect={() => { if (onCopy) onCopy(); else void copy(text); }}>复制消息</MenuItem>
-      {onShowSentContext ? <MenuItem icon="eye" onSelect={onShowSentContext}>查看实际发送内容</MenuItem> : null}
-      {onEdit ? <><MenuSeparator /><MenuItem icon="edit" disabled={actionsDisabled} onSelect={onEdit}>从此处编辑</MenuItem></> : null}
-      {onFork ? <MenuItem icon="gitBranch" disabled={actionsDisabled} onSelect={onFork}>从这里派生</MenuItem> : null}
-      {onRewind ? (
-        <MenuItem
-          icon="undo"
-          disabled={actionsDisabled || rewindDisabled}
-          description={rewindDisabled ? rewindTitle || "原生回退不可用" : undefined}
-          onSelect={onRewind}
-        >
-          回退到这里
-        </MenuItem>
-      ) : null}
+    const isEditing = editing && Boolean(onEditSubmit);
+    const canShowMenu = showActions && !superseded && !isEditing;
+    const hasMoreActions = Boolean(onFork || onRewind || onShowSentContext);
+    const userMenuItems = (complete: boolean) => <>
+      {complete ? <MenuItem icon="copy" onSelect={() => { if (onCopy) onCopy(); else void copy(text); }}>复制消息</MenuItem> : null}
+      {complete && onEditSubmit ? <MenuItem icon="edit" disabled={actionsDisabled} onSelect={() => setEditing(true)}>编辑</MenuItem> : null}
+      {complete && (onEditSubmit || onFork || onRewind) ? <MenuSeparator /> : null}
+      {onFork ? <MenuItem icon="gitFork" disabled={actionsDisabled} onSelect={onFork}>从这里分叉</MenuItem> : null}
+      {onRewind ? <MenuItem icon="undo" disabled={actionsDisabled} onSelect={onRewind}>回退到这里</MenuItem> : null}
+      {onShowSentContext ? <><MenuSeparator /><MenuItem icon="eye" onSelect={onShowSentContext}>查看发送给模型的内容</MenuItem></> : null}
     </>;
-    const time = formatMessageTime(createdAt);
     const annotationNodes = nodes.filter((node) => node.kind === "message_span");
     const chipNodes = nodes.filter((node) => node.kind !== "message_span");
     const inlineImage = (attachment: MessageAttachmentChip) => Boolean(threadId && attachment.artifactId && isImageAttachment(attachment));
@@ -668,6 +764,16 @@ export function ConversationMessage({
               ))}
             </div>
           ) : null}
+          {isEditing ? (
+            <UserMessageEditor
+              threadId={threadId}
+              turnId={turnId}
+              originalText={text}
+              disabled={actionsDisabled}
+              onCancel={() => setEditing(false)}
+              onSubmit={onEditSubmit!}
+            />
+          ) : (
           <MessageBubble variant={superseded ? "outline" : "soft"} animateIn={animateIn}>
             <MessageBubbleContent
               className={cn(
@@ -705,26 +811,25 @@ export function ConversationMessage({
               <UserBubbleText text={text} />
             </MessageBubbleContent>
           </MessageBubble>
-          {showActions && !superseded ? (
-            <MessageActionBar align="end" meta={time || undefined} className="-mr-1">
-              <CopyMessageButton text={text} label="复制消息" />
-              {onShowSentContext ? (
-                <MessageActionButton icon="eye" label="查看实际发送内容" onClick={onShowSentContext} testId="turn-sent-context" />
+          )}
+          {showActions && !superseded && !isEditing ? (
+            <MessageActionBar align="end" meta={createdAt ? <MessageTime value={createdAt} /> : undefined} className="-mr-1">
+              <CopyMessageButton text={text} label="复制消息" onCopy={onCopy} testId="message-copy" />
+              {onEditSubmit ? (
+                <MessageActionButton icon="edit" label="编辑" onClick={() => setEditing(true)} disabled={actionsDisabled} testId="c11-edit-user" />
               ) : null}
-              {onEdit ? (
-                <MessageActionButton icon="edit" label="从此处编辑" onClick={onEdit} disabled={actionsDisabled} testId="c11-edit-user" />
+              {hasMoreActions ? (
+                <Menu ariaLabel="用户消息操作" placement="top-start" trigger={<IconButton icon="more" label="更多消息操作" size="sm" className="size-7 rounded-lg" />}>{userMenuItems(false)}</Menu>
               ) : null}
-              <Menu ariaLabel="用户消息操作" trigger={<IconButton icon="more" label="更多消息操作" size="sm" className="size-7 rounded-lg" />}>{menuItems}</Menu>
             </MessageActionBar>
           ) : null}
         </MessageContent>
-        {canShowMenu ? contextMenu.render(menuItems, "用户消息操作") : null}
+        {canShowMenu ? contextMenu.render(userMenuItems(true), "用户消息操作") : null}
       </Message>
     );
   }
 
-  const time = formatMessageTime(createdAt);
-  const meta = actionMeta ?? (time || undefined);
+  const meta = actionMeta ?? (createdAt ? <MessageTime value={createdAt} /> : undefined);
 
   return (
     <div
@@ -785,7 +890,7 @@ export function ConversationMessage({
                 )}
                 onClick={() => submitCite(onAskSideChat)}
               >
-                <Icon name="messageCircle" size={13} />
+                <Icon name="messageCircle" size={14} />
                 {lang === "en" ? "Ask in side chat" : "在侧边聊天中提问"}
               </button>
             ) : null}
@@ -805,12 +910,12 @@ export function ConversationMessage({
         <StreamingText
           text={text}
           isStreaming={isStreaming}
+          restoreKey={restoreKey}
           onCopy={onCopy}
           onRetry={onRetry}
           onFork={onFork}
           onRewind={onRewind}
-          rewindDisabled={rewindDisabled}
-          rewindTitle={rewindTitle}
+          versions={versions}
           showActions={showActions}
           actionsDisabled={actionsDisabled}
           onResourceLink={onResourceLink}

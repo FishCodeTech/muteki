@@ -4,18 +4,36 @@
 use std::{env, process::ExitCode};
 
 use muteki_server::{
-    agent_runtime::RuntimeError,
+    ControlReceiptCache,
+    activity,
+    agent_runtime::{RuntimeError, credentials as runtime_credentials},
     attachment_delivery,
     browser_headless::browser_policy,
     chat_core,
+    composer,
+    conversation_view,
     control::{self, OrchestrationProfile, OrchestrationSource, Settings, SubagentPolicy},
+    control_api, control_observe,
+    engine::{EngineConfig, HeadlessEngine},
     local_origin_accepted,
     native_chat,
-    runs::container_exec,
+    runs::{self, container_exec},
+    runs::src_api,
     runs::src_api::debug_logs::{DebugExportError, build_debug_archive},
-    store::Store,
+    store::{self, Store},
     workbench_settings,
     workspace_read_api,
+};
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use muteki_channel::{
+    CAP_HDR_DICT, CAP_ZSTD, ChannelEndpoint, ChannelRequest, ConnectOptions,
+    FLAG_BINARY, FLAG_COMPRESSED_ZSTD, FLAG_FIN, OpKind, connect_endpoint, load_or_generate_cert,
+    wire::{
+        EncodeOptions, Frame, FrameBody, GoAwayPayload, HelloPayload, OpenReqPayload,
+        OpenResPayload, ResetPayload, decode_frame, decode_preface, encode_frame_with_stats,
+        encode_preface,
+    },
 };
 use std::io::Read as _;
 use proptest::{
@@ -1453,6 +1471,236 @@ fn main() -> ExitCode {
     }
 
     let res = run_prop(
+        "src_debug_archive_omits_streaming_deltas_and_caps_event_payloads",
+        (1usize..=4, 1usize..=4, 1usize..=4, 9000usize..=11000),
+        |(msg_deltas, partial_reasonings, agent_deltas, big_len)| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(&dir.path().join("state.db"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "src_tasks",
+                    "task-delta",
+                    &json!({
+                        "task_id": "task-delta",
+                        "title": "delta filter test",
+                        "binding": {"thread_id": "thr-delta"}
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let mut pending = Vec::new();
+            let mut sseq = 1i64;
+            for i in 0..msg_deltas {
+                pending.push(json!({
+                    "event_type": "core.message.delta",
+                    "event_id": format!("md-{i}"),
+                    "stream_seq": sseq,
+                    "aggregate_id": "thr-delta",
+                    "payload": {"turn_id": "t1", "text": "tok"}
+                }));
+                sseq += 1;
+            }
+            for i in 0..partial_reasonings {
+                pending.push(json!({
+                    "event_type": "core.reasoning.summary",
+                    "event_id": format!("pr-{i}"),
+                    "stream_seq": sseq,
+                    "aggregate_id": "thr-delta",
+                    "payload": {"turn_id": "t1", "text": "think", "partial": true}
+                }));
+                sseq += 1;
+            }
+            for i in 0..agent_deltas {
+                pending.push(json!({
+                    "event_type": "core.agent.event",
+                    "event_id": format!("ad-{i}"),
+                    "stream_seq": sseq,
+                    "aggregate_id": "thr-delta",
+                    "payload": {"turn_id": "t1", "event": {"type": "delta", "text": "x"}}
+                }));
+                sseq += 1;
+            }
+            pending.push(json!({
+                "event_type": "core.reasoning.summary",
+                "event_id": "rs-final",
+                "stream_seq": sseq,
+                "aggregate_id": "thr-delta",
+                "payload": {"turn_id": "t1", "text": "final reasoning", "partial": false}
+            }));
+            sseq += 1;
+            pending.push(json!({
+                "event_type": "core.tool.completed",
+                "event_id": "tc-1",
+                "stream_seq": sseq,
+                "aggregate_id": "thr-delta",
+                "payload": {"turn_id": "t1", "tool_name": "shell", "output": "A".repeat(big_len)}
+            }));
+            sseq += 1;
+            pending.push(json!({
+                "event_type": "core.message.completed",
+                "event_id": "mc-1",
+                "stream_seq": sseq,
+                "aggregate_id": "thr-delta",
+                "payload": {"turn_id": "t1", "text": "done"}
+            }));
+
+            store
+                .chat_commit(
+                    "thr-delta",
+                    &json!({
+                        "thread": {"thread_id": "thr-delta", "title": "delta", "mode": "src", "state": {"status": "idle"}},
+                        "messages": [],
+                        "turns": [],
+                        "_pending_events": pending
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let archive = build_debug_archive(&store, None, "task-delta")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&archive.bytes));
+            let mut tar_in = tar::Archive::new(gz);
+            let mut entries = std::collections::BTreeMap::<String, String>::new();
+            for entry in tar_in
+                .entries()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+            {
+                let mut entry = entry.map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let path = entry
+                    .path()
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?
+                    .to_string_lossy()
+                    .into_owned();
+                let mut text = String::new();
+                entry
+                    .read_to_string(&mut text)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                entries.insert(path, text);
+            }
+
+            let summary: Value = serde_json::from_str(&entries["summary.json"])
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(summary["chat_event_count"].as_u64(), Some(3));
+            prop_assert_eq!(
+                summary["omitted_streaming_events"]["message_deltas"].as_u64(),
+                Some(msg_deltas as u64)
+            );
+            prop_assert_eq!(
+                summary["omitted_streaming_events"]["partial_reasoning"].as_u64(),
+                Some(partial_reasonings as u64)
+            );
+            prop_assert_eq!(
+                summary["omitted_streaming_events"]["agent_deltas"].as_u64(),
+                Some(agent_deltas as u64)
+            );
+
+            let lines: Vec<Value> = entries["chat_events.jsonl"]
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            prop_assert_eq!(lines.len(), 3);
+            let tool_out = lines[1]["payload"]["payload"]["output"].as_str().unwrap_or("");
+            prop_assert!(tool_out.contains("...<truncated:"));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_project_memory_normalizes_escaped_newlines",
+        (
+            "[a-zA-Z0-9\u{4e00}-\u{9fff} ]{1,20}",
+            "[a-zA-Z0-9\u{4e00}-\u{9fff} ]{1,20}",
+            "[a-zA-Z0-9\u{4e00}-\u{9fff} ]{1,20}",
+        ),
+        |(a, b, c)| {
+            let input = format!("{a}\\n{b}\\r\\n{c}");
+            let normalized = muteki_server::runs::src_api::normalize_project_memory_text(&input);
+            prop_assert_eq!(&normalized, &format!("{a}\n{b}\n{c}"));
+            prop_assert_eq!(
+                muteki_server::runs::src_api::normalize_project_memory_text(&normalized),
+                normalized
+            );
+            let doubled = format!("{a}\\\\n{b}");
+            prop_assert_eq!(
+                muteki_server::runs::src_api::normalize_project_memory_text(&doubled),
+                doubled
+            );
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "local_pi_challenge_brief_is_invariant_across_state_card_mutations",
+        (
+            "[a-zA-Z0-9 _-]{1,24}",
+            "[a-zA-Z0-9 _-]{1,40}",
+            "[a-zA-Z0-9 _-]{1,40}",
+        ),
+        |(name, card_v1, card_v2)| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let work = dir.path().join("work");
+            std::fs::create_dir_all(&work).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let run_doc = json!({
+                "name": name,
+                "category": "web",
+                "description": "static description",
+                "flag_format": "flag{...}",
+                "target": "http://127.0.0.1:8080",
+            });
+            let before =
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+            std::fs::write(work.join("STATE_CARD.md"), &card_v1)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let after_v1 =
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+            std::fs::write(work.join("STATE_CARD.md"), &card_v2)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let after_v2 =
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+            prop_assert_eq!(&before, &after_v1);
+            prop_assert_eq!(&before, &after_v2);
+            prop_assert!(!before.contains("STATE_CARD.md"));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "capability_gateway_tool_schema_canonicalization_is_order_independent",
+        ("[a-z]{2,8}", "[a-z]{2,8}", "[a-z]{2,8}"),
+        |(k1, k2, k3)| {
+            prop_assume!(k1 != k2 && k2 != k3 && k1 != k3);
+            let mut props_a = serde_json::Map::new();
+            props_a.insert(k1.clone(), json!({"type": "string", "description": "a"}));
+            props_a.insert(k2.clone(), json!({"description": "b", "type": "integer"}));
+            props_a.insert(k3.clone(), json!({"type": "boolean"}));
+            let mut props_b = serde_json::Map::new();
+            props_b.insert(k3, json!({"type": "boolean"}));
+            props_b.insert(k1, json!({"description": "a", "type": "string"}));
+            props_b.insert(k2, json!({"type": "integer", "description": "b"}));
+
+            let schema_a = json!({"type": "object", "properties": props_a, "required": []});
+            let schema_b = json!({"properties": props_b, "type": "object", "$schema": "http://json-schema.org/draft-07/schema#"});
+            let norm_a = muteki_server::capability_gateway::canonical_tool_input_schema(&schema_a);
+            let norm_b = muteki_server::capability_gateway::canonical_tool_input_schema(&schema_b);
+            prop_assert_eq!(norm_a.to_string(), norm_b.to_string());
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
         "workspace_preview_opens_only_recorded_external_reads",
         ("[a-z][a-z0-9_-]{2,10}", "[a-z][a-z0-9_-]{2,10}"),
         |(read_name, hidden_name)| {
@@ -1556,6 +1804,2821 @@ fn main() -> ExitCode {
                 &read_request,
                 &read_canonical
             ));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_report_draft_normalization_canonical_and_idempotent",
+        (
+            "[A-Za-z0-9\u{4e00}-\u{9fff} _-]{3,40}",
+            "https://[a-z]{3,12}\\.example\\.com/[a-z0-9/_-]{1,20}",
+            prop_oneof![
+                Just("generic-zh-v1"),
+                Just("enterprise-src-v1"),
+                Just("edusrc-v1"),
+                Just("butian-v1"),
+                Just("general_src"),
+                Just("bsrc"),
+            ],
+            proptest::collection::vec("[A-Za-z0-9\u{4e00}-\u{9fff} _-]{4,30}", 1..5),
+            prop::bool::ANY,
+            prop::bool::ANY,
+        ),
+        |(title, target, template, steps, use_document_envelope, steps_as_string)| {
+            let trimmed_title = title.trim();
+            prop_assume!(!trimmed_title.is_empty());
+            let clean_steps: Vec<String> = steps
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            prop_assume!(!clean_steps.is_empty());
+            let steps_value = if steps_as_string {
+                let joined = clean_steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{}) {s}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Value::String(joined)
+            } else {
+                Value::Array(
+                    clean_steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| Value::String(format!("{}. {s}", i + 1)))
+                        .collect(),
+                )
+            };
+            let body = json!({
+                "title": trimmed_title,
+                "target": target,
+                "scope_and_target": format!("授权域名 {target}"),
+                "attacker": "未登录外部访问者",
+                "overview": "搜索参数直接拼接进 eval",
+                "normal_behavior": "返回普通搜索结果",
+                "actual_behavior": "立即执行任意 JS",
+                "steps": steps_value,
+                "impact": "可窃取同源会话与 DOM 状态",
+                "counter_evidence": "同站点非搜索页不受影响",
+                "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N = 6.1",
+                "remediation": "使用 RegExp 转义并移除 eval",
+                "limitations": "仅验证公开搜索入口",
+                "restoration": "只读验证无数据残留"
+            });
+            let raw = if use_document_envelope {
+                json!({
+                    "template": template,
+                    "document": body,
+                })
+            } else {
+                json!({
+                    "title": trimmed_title,
+                    "target": target,
+                    "template_id": template,
+                    "sections": body,
+                })
+            };
+            let once = src_api::normalize_report_draft_payload(&raw);
+            let twice = src_api::normalize_report_draft_payload(&once);
+            prop_assert_eq!(&once, &twice, "normalization must be idempotent");
+            prop_assert_eq!(once["title"].as_str(), Some(trimmed_title));
+            prop_assert_eq!(once["target"].as_str(), Some(target.as_str()));
+            let expected_template = src_api::normalize_report_template_id(template);
+            prop_assert_eq!(once["template_id"].as_str(), Some(expected_template.as_str()));
+            let out_steps = once["sections"]["steps"].as_array().expect("steps must be array");
+            prop_assert_eq!(out_steps.len(), clean_steps.len());
+            prop_assert_eq!(
+                once["sections"]["preconditions"].as_str(),
+                Some("未登录外部访问者")
+            );
+            prop_assert_eq!(
+                once["sections"]["mechanism"].as_str(),
+                Some("搜索参数直接拼接进 eval")
+            );
+            prop_assert!(
+                once["sections"]["normal_vs_actual"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("立即执行任意 JS")
+            );
+            prop_assert_eq!(
+                once["sections"]["cvss_vector"].as_str(),
+                Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N")
+            );
+            prop_assert!((once["sections"]["cvss_score"].as_f64().unwrap_or(0.0) - 6.1).abs() < 0.01);
+            prop_assert!(
+                once["sections"]["limitations"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("只读验证无数据残留")
+            );
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_workbench_focus_request_normalization_and_validation",
+        (
+            prop_oneof![
+                Just(("reports", "reports", "report")),
+                Just(("report", "reports", "report")),
+                Just(("报告", "reports", "report")),
+                Just(("findings", "findings", "clue")),
+                Just(("clues", "findings", "clue")),
+                Just(("library", "library", "source")),
+                Just(("assets", "library", "source")),
+                Just(("tasks", "tasks", "task")),
+                Just(("overview", "tasks", "task")),
+                Just(("traffic", "traffic", "evidence")),
+            ],
+            "[a-z0-9_-]{3,20}",
+            prop::bool::ANY,
+        ),
+        |((raw_ws, expected_ws, expected_kind), item_id, maximize)| {
+            let focus = src_api::normalize_workbench_focus_request(&json!({
+                "workspace": raw_ws,
+                "ref_id": item_id,
+                "maximize": maximize,
+            }))
+            .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(focus["open"].as_bool(), Some(true));
+            prop_assert_eq!(focus["workspace"].as_str(), Some(expected_ws));
+            prop_assert_eq!(focus["ref_kind"].as_str(), Some(expected_kind));
+            prop_assert_eq!(focus["ref_id"].as_str(), Some(item_id.as_str()));
+            prop_assert_eq!(focus["maximize"].as_bool(), Some(maximize));
+
+            let shortcut = src_api::normalize_workbench_focus_request(&json!({
+                "draft_id": item_id,
+            }))
+            .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(shortcut["workspace"].as_str(), Some("reports"));
+            prop_assert_eq!(shortcut["ref_kind"].as_str(), Some("report"));
+            prop_assert_eq!(shortcut["ref_id"].as_str(), Some(item_id.as_str()));
+
+            let closed = src_api::normalize_workbench_focus_request(&json!({ "open": false }))
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(closed["open"].as_bool(), Some(false));
+
+            let bad_ws = src_api::normalize_workbench_focus_request(&json!({ "workspace": "nonexistent_panel" }));
+            prop_assert!(bad_ws.is_err());
+            let missing_target = src_api::normalize_workbench_focus_request(&json!({ "open": true }));
+            prop_assert!(missing_target.is_err());
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "pi_model_capabilities_layering_and_tagged_family_defaults",
+        (
+            prop_oneof![
+                Just(("deepseek-v4.1-flash", true)),
+                Just(("kimi-k3", true)),
+                Just(("glm-5.3", false)),
+                Just(("deepseek-v4-flash", false)),
+            ],
+            prop_oneof![Just(""), Just(":1017"), Just(":latest"), Just(":cloud")],
+            131_072u64..=1_048_576u64,
+            prop::bool::ANY,
+        ),
+        |((family, expect_vision), tag, catalog_ctx, override_text_only)| {
+            let tmp = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(tmp.path().join("state.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let account_id = "acct-ollama-prop";
+            let model_id = format!("{family}{tag}");
+            store
+                .put(
+                    "model_catalogs",
+                    "cat-prop",
+                    &json!({
+                        "credential_id": format!("account:{account_id}"),
+                        "discovered_models": [{
+                            "id": model_id,
+                            "context_window": catalog_ctx,
+                            "max_output_tokens": 32_768,
+                            "reasoning": {"supported": true}
+                        }]
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let mut row = json!({
+                "id": account_id,
+                "base_url": "http://127.0.0.1:11434/v1",
+                "default_model": model_id,
+            });
+            if override_text_only {
+                row["model_capabilities"] = json!({
+                    &model_id: {
+                        "input": ["text"],
+                        "context_window": 65_536,
+                        "reasoning": false
+                    }
+                });
+            }
+            let caps = runtime_credentials::pi_model_capabilities_with_catalog(
+                &store,
+                account_id,
+                None,
+                &row,
+                &model_id,
+            )
+            .map_err(|e| TestCaseError::fail(e.message))?;
+            let inputs: Vec<&str> = caps["input"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if override_text_only {
+                prop_assert_eq!(inputs, vec!["text"]);
+                prop_assert_eq!(caps["context_window"].as_u64(), Some(65_536));
+                prop_assert_eq!(caps["reasoning"].as_bool(), Some(false));
+            } else {
+                prop_assert_eq!(inputs.contains(&"image"), expect_vision);
+                prop_assert_eq!(caps["context_window"].as_u64(), Some(catalog_ctx));
+                prop_assert_eq!(caps["reasoning"].as_bool(), Some(true));
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "inbox_snapshot_resolves_src_task_id_for_live_src_threads_and_subagents",
+        (
+            "[a-z0-9]{2,8}",
+            "[a-z0-9]{2,8}",
+            prop::sample::select(vec!["active", "paused", "archived"]),
+            any::<bool>(),
+        ),
+        |(live_tag, dead_tag, lifecycle_state, compact)| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(dir.path().join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let live_task_id = format!("task-live-{live_tag}");
+            let live_main_tid = format!("thr-src-main-{live_tag}");
+            let live_sub_tid = format!("thr-src-sub-{live_tag}");
+            let dead_task_id = format!("task-dead-{dead_tag}");
+            let dead_tid = format!("thr-src-dead-{dead_tag}");
+            let chat_tid = format!("thr-chat-{live_tag}");
+
+            store
+                .put(
+                    "src_tasks",
+                    &live_task_id,
+                    &json!({
+                        "task_id": live_task_id,
+                        "title": "Live SRC Task",
+                        "binding": {"task_id": live_task_id, "thread_id": live_main_tid},
+                        "lifecycle": {"state": lifecycle_state}
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "src_tasks",
+                    &dead_task_id,
+                    &json!({
+                        "task_id": dead_task_id,
+                        "title": "Destroyed SRC Task",
+                        "binding": {"task_id": dead_task_id, "thread_id": dead_tid},
+                        "lifecycle": {"state": "destroyed"}
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let mk_doc = |tid: &str, mode: &str, state: Value| {
+                json!({
+                    "thread": {
+                        "thread_id": tid,
+                        "title": tid,
+                        "mode": mode,
+                        "archived": false,
+                        "state": state
+                    },
+                    "queue": [],
+                    "runtime": {"adapter_id": "openai", "instance_id": "text"},
+                    "messages": [],
+                    "turns": [],
+                    "event_seq": 1
+                })
+            };
+
+            store
+                .put(
+                    "conversation_threads",
+                    &live_main_tid,
+                    &mk_doc(&live_main_tid, "src", json!({"unread": true})),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "conversation_threads",
+                    &live_sub_tid,
+                    &mk_doc(
+                        &live_sub_tid,
+                        "src",
+                        json!({
+                            "unread": false,
+                            "lineage": {
+                                "parent_thread_id": live_main_tid,
+                                "root_thread_id": live_main_tid,
+                                "depth": 1
+                            }
+                        }),
+                    ),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "conversation_threads",
+                    &dead_tid,
+                    &mk_doc(&dead_tid, "src", json!({"unread": true})),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "conversation_threads",
+                    &chat_tid,
+                    &mk_doc(&chat_tid, "conversation", json!({"unread": true})),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let snap = muteki_server::chat::inbox_snapshot_from_store(
+                &store, "epoch-1", "", 1, compact,
+            )
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let threads = snap["threads"]
+                .as_array()
+                .ok_or_else(|| TestCaseError::fail("threads must be array"))?;
+            let summaries = snap["summaries"]
+                .as_array()
+                .ok_or_else(|| TestCaseError::fail("summaries must be array"))?;
+
+            for tid in [&live_main_tid, &live_sub_tid] {
+                let t = threads
+                    .iter()
+                    .find(|item| item["thread_id"] == tid.as_str())
+                    .ok_or_else(|| TestCaseError::fail(format!("missing thread {tid}")))?;
+                let s = summaries
+                    .iter()
+                    .find(|item| item["thread_id"] == tid.as_str())
+                    .ok_or_else(|| TestCaseError::fail(format!("missing summary {tid}")))?;
+                prop_assert_eq!(t["src_task_id"].as_str(), Some(live_task_id.as_str()));
+                prop_assert_eq!(t["mode"].as_str(), Some("src"));
+                prop_assert_eq!(s["src_task_id"].as_str(), Some(live_task_id.as_str()));
+                prop_assert_eq!(s["mode"].as_str(), Some("src"));
+            }
+
+            for tid in [&dead_tid, &chat_tid] {
+                let t = threads
+                    .iter()
+                    .find(|item| item["thread_id"] == tid.as_str())
+                    .ok_or_else(|| TestCaseError::fail(format!("missing thread {tid}")))?;
+                let s = summaries
+                    .iter()
+                    .find(|item| item["thread_id"] == tid.as_str())
+                    .ok_or_else(|| TestCaseError::fail(format!("missing summary {tid}")))?;
+                prop_assert!(t["src_task_id"].is_null());
+                prop_assert!(s["src_task_id"].is_null());
+            }
+
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_project_and_ordinary_conversation_isolation_invariants",
+        ("[a-z0-9]{2,6}", "[a-z0-9]{2,6}"),
+        |(tag1, tag2)| {
+            let suffix = format!("{tag1}-{tag2}");
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(dir.path().join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let proj1 = format!("proj1-{suffix}");
+            let proj2 = format!("proj2-{suffix}");
+            let chat_proj = format!("chatproj-{suffix}");
+
+            for (pid, scope) in [(&proj1, "src"), (&proj2, "src"), (&chat_proj, "chat")] {
+                store
+                    .put(
+                        "projects",
+                        pid,
+                        &json!({
+                            "project_id": pid,
+                            "name": pid,
+                            "scope": scope
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            }
+
+            let task_a1 = format!("task-a1-{suffix}");
+            let task_a2 = format!("task-a2-{suffix}");
+            let task_b1 = format!("task-b1-{suffix}");
+            let task_solo1 = format!("task-solo1-{suffix}");
+            let task_solo2 = format!("task-solo2-{suffix}");
+
+            let thr_a1_main = format!("thr-a1-main-{suffix}");
+            let thr_a1_sub = format!("thr-a1-sub-{suffix}");
+            let thr_a2_main = format!("thr-a2-main-{suffix}");
+            let thr_a2_sub = format!("thr-a2-sub-{suffix}");
+            let thr_a2_revoked = format!("thr-a2-rev-{suffix}");
+            let thr_b1_main = format!("thr-b1-main-{suffix}");
+            let thr_solo1_main = format!("thr-solo1-main-{suffix}");
+            let thr_solo1_sub = format!("thr-solo1-sub-{suffix}");
+            let thr_solo2_main = format!("thr-solo2-main-{suffix}");
+            let thr_src_orphan = format!("thr-src-orphan-{suffix}");
+            let thr_chat_main = format!("thr-chat-main-{suffix}");
+            let thr_chat_child = format!("thr-chat-child-{suffix}");
+
+            let put_task = |tid: &str, main_tid: &str, pid: Option<&str>| -> Result<(), TestCaseError> {
+                store
+                    .put(
+                        "src_tasks",
+                        tid,
+                        &json!({
+                            "task_id": tid,
+                            "title": tid,
+                            "project_id": pid,
+                            "binding": {
+                                "task_id": tid,
+                                "thread_id": main_tid,
+                                "project_id": pid,
+                                "principal_id": "local-operator",
+                                "revision": 1
+                            },
+                            "lifecycle": {"state": "active"}
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+            put_task(&task_a1, &thr_a1_main, Some(&proj1))?;
+            put_task(&task_a2, &thr_a2_main, Some(&proj1))?;
+            put_task(&task_b1, &thr_b1_main, Some(&proj2))?;
+            put_task(&task_solo1, &thr_solo1_main, None)?;
+            put_task(&task_solo2, &thr_solo2_main, None)?;
+
+            let put_delegation = |task_id: &str,
+                                  main_tid: &str,
+                                  child_tid: &str,
+                                  revoked_at: Value|
+             -> Result<(), TestCaseError> {
+                let key = format!("srec:{task_id}:src_thread_delegation:{child_tid}");
+                store
+                    .put(
+                        "src_live_records",
+                        &key,
+                        &json!({
+                            "version": 1,
+                            "values": {
+                                "record_id": child_tid,
+                                "kind": "src_thread_delegation",
+                                "task_id": task_id,
+                                "payload": {
+                                    "task_id": task_id,
+                                    "main_thread_id": main_tid,
+                                    "child_thread_id": child_tid,
+                                    "parent_thread_id": main_tid,
+                                    "profile": "readonly_analysis",
+                                    "revoked_at": revoked_at
+                                }
+                            }
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+            put_delegation(&task_a1, &thr_a1_main, &thr_a1_sub, Value::Null)?;
+            put_delegation(&task_a2, &thr_a2_main, &thr_a2_sub, Value::Null)?;
+            put_delegation(
+                &task_a2,
+                &thr_a2_main,
+                &thr_a2_revoked,
+                json!("2026-01-01T00:00:00Z"),
+            )?;
+            put_delegation(&task_solo1, &thr_solo1_main, &thr_solo1_sub, Value::Null)?;
+
+            let put_thread = |tid: &str,
+                              mode: &str,
+                              pid: Option<&str>,
+                              parent: Option<&str>,
+                              src_delegation: Option<(&str, &str)>|
+             -> Result<(), TestCaseError> {
+                let mut thread = json!({
+                    "thread_id": tid,
+                    "title": tid,
+                    "mode": mode,
+                    "project_id": pid,
+                    "archived": false,
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "state": {
+                        "status": "idle",
+                        "unread": false
+                    }
+                });
+                if let Some(p) = parent {
+                    thread["state"]["lineage"] = json!({
+                        "origin": "app_owned",
+                        "parent_thread_id": p,
+                        "root_thread_id": p,
+                        "depth": 1
+                    });
+                }
+                if let Some((task_id, main_id)) = src_delegation {
+                    thread["src_delegation"] = json!({
+                        "task_id": task_id,
+                        "main_thread_id": main_id,
+                        "parent_thread_id": main_id,
+                        "profile": "readonly_analysis"
+                    });
+                }
+                store
+                    .put(
+                        "conversation_threads",
+                        tid,
+                        &json!({
+                            "thread": thread,
+                            "queue": [],
+                            "runtime": {"adapter_id": "openai", "instance_id": "text"},
+                            "messages": [],
+                            "turns": [{"turn_id": "t1", "status": "completed"}],
+                            "event_seq": 1
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+
+            put_thread(&thr_a1_main, "src", Some(&proj1), None, None)?;
+            put_thread(
+                &thr_a1_sub,
+                "src",
+                Some(&proj1),
+                Some(&thr_a1_main),
+                Some((&task_a1, &thr_a1_main)),
+            )?;
+            put_thread(&thr_a2_main, "src", Some(&proj1), None, None)?;
+            put_thread(
+                &thr_a2_sub,
+                "src",
+                Some(&proj1),
+                Some(&thr_a2_main),
+                Some((&task_a2, &thr_a2_main)),
+            )?;
+            put_thread(
+                &thr_a2_revoked,
+                "src",
+                Some(&proj1),
+                Some(&thr_a2_main),
+                Some((&task_a2, &thr_a2_main)),
+            )?;
+            put_thread(&thr_b1_main, "src", Some(&proj2), None, None)?;
+            put_thread(&thr_solo1_main, "src", None, None, None)?;
+            put_thread(
+                &thr_solo1_sub,
+                "src",
+                None,
+                Some(&thr_solo1_main),
+                Some((&task_solo1, &thr_solo1_main)),
+            )?;
+            put_thread(&thr_solo2_main, "src", None, None, None)?;
+            put_thread(&thr_src_orphan, "src", Some(&proj1), None, None)?;
+            put_thread(&thr_chat_main, "conversation", Some(&chat_proj), None, None)?;
+            put_thread(
+                &thr_chat_child,
+                "conversation",
+                Some(&chat_proj),
+                Some(&thr_chat_main),
+                None,
+            )?;
+
+            let state = std::sync::Arc::new(muteki_server::AppState::new(store));
+            state.business.mark_ready(muteki_server::business::Module::Src);
+            let grant = control::Grant::standard();
+
+            let all_threads = [
+                &thr_a1_main,
+                &thr_a1_sub,
+                &thr_a2_main,
+                &thr_a2_sub,
+                &thr_a2_revoked,
+                &thr_b1_main,
+                &thr_solo1_main,
+                &thr_solo1_sub,
+                &thr_solo2_main,
+                &thr_src_orphan,
+                &thr_chat_main,
+                &thr_chat_child,
+            ];
+
+            for target in &all_threads {
+                prop_assert!(
+                    control::check_target(state.as_ref(), &thr_chat_main, target, &grant).is_ok(),
+                    "ordinary conversation should access {target}"
+                );
+            }
+            let chat_scoped: std::collections::HashSet<String> =
+                muteki_server::control_observer::scoped(state.as_ref(), &thr_chat_main, None)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?
+                    .into_iter()
+                    .filter_map(|doc| doc["thread"]["thread_id"].as_str().map(str::to_owned))
+                    .collect();
+            for target in &all_threads {
+                prop_assert!(chat_scoped.contains(target.as_str()));
+            }
+            let chat_projects: std::collections::HashSet<String> =
+                muteki_server::control_observer::projects(state.as_ref(), &thr_chat_main)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                    .collect();
+            prop_assert!(chat_projects.contains(&proj1));
+            prop_assert!(chat_projects.contains(&proj2));
+            prop_assert!(chat_projects.contains(&chat_proj));
+
+            let chat_candidates: std::collections::HashSet<String> =
+                muteki_server::control_observe::review_candidates(&state, &thr_chat_main, &json!({}))
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["thread_id"].as_str().map(str::to_owned))
+                    .collect();
+            prop_assert!(chat_candidates.contains(&thr_a1_main));
+            prop_assert!(chat_candidates.contains(&thr_b1_main));
+            prop_assert!(chat_candidates.contains(&thr_solo1_main));
+
+            let fh_ok = muteki_server::control_content::file_history(
+                &state,
+                &thr_chat_main,
+                &json!({"path": "foo.rs", "thread_id": thr_a1_main}),
+            )
+            .is_ok();
+            prop_assert!(fh_ok);
+
+            let chat_token = state.capability_gateway.issue(&thr_chat_main, "codex").unwrap();
+            let chat_tasks: std::collections::HashSet<String> =
+                muteki_server::operations_api::src_tool_query(
+                    &state,
+                    &chat_token,
+                    &thr_chat_main,
+                    "src.task.list",
+                    &json!({}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["task_id"].as_str().map(str::to_owned))
+                .collect();
+            for tid in [&task_a1, &task_a2, &task_b1, &task_solo1, &task_solo2] {
+                prop_assert!(chat_tasks.contains(tid.as_str()));
+                let task_res = muteki_server::operations_api::src_tool_query(
+                    &state,
+                    &chat_token,
+                    &thr_chat_main,
+                    "src.task.get",
+                    &json!({"task_id": tid}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(task_res["task_id"].as_str(), Some(tid.as_str()));
+            }
+
+            let err = control::check_target(state.as_ref(), &thr_chat_child, &thr_chat_main, &grant)
+                .unwrap_err();
+            prop_assert_eq!(err["code"].as_str(), Some("control.scope.ancestor_forbidden"));
+            prop_assert!(control::check_target(state.as_ref(), &thr_chat_child, &thr_a1_main, &grant).is_ok());
+            prop_assert!(control::check_target(state.as_ref(), &thr_chat_child, &thr_b1_main, &grant).is_ok());
+
+            for target in [&thr_a1_main, &thr_a1_sub, &thr_a2_main, &thr_a2_sub, &thr_a2_revoked] {
+                prop_assert!(
+                    control::check_target(state.as_ref(), &thr_a1_main, target, &grant).is_ok(),
+                    "proj1 task_a1 should access same-project thread {target}"
+                );
+            }
+            prop_assert!(control::check_target(state.as_ref(), &thr_a1_sub, &thr_a2_main, &grant).is_ok());
+            prop_assert!(control::check_target(state.as_ref(), &thr_a1_sub, &thr_a2_sub, &grant).is_ok());
+            let sub_parent_err =
+                control::check_target(state.as_ref(), &thr_a1_sub, &thr_a1_main, &grant).unwrap_err();
+            prop_assert_eq!(sub_parent_err["code"].as_str(), Some("control.scope.ancestor_forbidden"));
+
+            let a1_scoped: std::collections::HashSet<String> =
+                muteki_server::control_observer::scoped(state.as_ref(), &thr_a1_main, None)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?
+                    .into_iter()
+                    .filter_map(|doc| doc["thread"]["thread_id"].as_str().map(str::to_owned))
+                    .collect();
+            prop_assert!(a1_scoped.contains(&thr_a2_main));
+            prop_assert!(a1_scoped.contains(&thr_a2_revoked));
+            prop_assert!(!a1_scoped.contains(&thr_b1_main));
+            prop_assert!(!a1_scoped.contains(&thr_solo1_main));
+            prop_assert!(!a1_scoped.contains(&thr_chat_main));
+            prop_assert!(!a1_scoped.contains(&thr_src_orphan));
+
+            let a1_projects: std::collections::HashSet<String> =
+                muteki_server::control_observer::projects(state.as_ref(), &thr_a1_main)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                    .collect();
+            prop_assert_eq!(a1_projects.len(), 1);
+            prop_assert!(a1_projects.contains(&proj1));
+
+            let a1_candidates: std::collections::HashSet<String> =
+                muteki_server::control_observe::review_candidates(&state, &thr_a1_main, &json!({}))
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["thread_id"].as_str().map(str::to_owned))
+                    .collect();
+            prop_assert!(a1_candidates.contains(&thr_a2_main));
+            prop_assert!(!a1_candidates.contains(&thr_b1_main));
+            prop_assert!(!a1_candidates.contains(&thr_solo1_main));
+            prop_assert!(!a1_candidates.contains(&thr_chat_main));
+
+            let a1_token = state.capability_gateway.issue(&thr_a1_main, "codex").unwrap();
+            let a1_tasks: std::collections::HashSet<String> =
+                muteki_server::operations_api::src_tool_query(
+                    &state,
+                    &a1_token,
+                    &thr_a1_main,
+                    "src.task.list",
+                    &json!({}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["task_id"].as_str().map(str::to_owned))
+                .collect();
+            prop_assert_eq!(a1_tasks.len(), 2);
+            prop_assert!(a1_tasks.contains(&task_a1));
+            prop_assert!(a1_tasks.contains(&task_a2));
+
+            let cross_same_proj = muteki_server::operations_api::src_tool_query(
+                &state,
+                &a1_token,
+                &thr_a1_main,
+                "src.task.get",
+                &json!({"task_id": task_a2}),
+            )
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(cross_same_proj["task_id"].as_str(), Some(task_a2.as_str()));
+
+            for blocked in [
+                &thr_b1_main,
+                &thr_solo1_main,
+                &thr_solo2_main,
+                &thr_chat_main,
+                &thr_chat_child,
+                &thr_src_orphan,
+            ] {
+                let err =
+                    control::check_target(state.as_ref(), &thr_a1_main, blocked, &grant).unwrap_err();
+                prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+                let fh_err = muteki_server::control_content::file_history(
+                    &state,
+                    &thr_a1_main,
+                    &json!({"path": "foo.rs", "thread_id": blocked}),
+                )
+                .unwrap_err();
+                prop_assert_eq!(fh_err["code"].as_str(), Some("control.scope.outside"));
+            }
+            for blocked_task in [&task_b1, &task_solo1] {
+                let err = muteki_server::operations_api::src_tool_query(
+                    &state,
+                    &a1_token,
+                    &thr_a1_main,
+                    "src.task.get",
+                    &json!({"task_id": blocked_task}),
+                )
+                .unwrap_err();
+                prop_assert_eq!(err["code"].as_str(), Some("task_binding_invalid"));
+            }
+
+            prop_assert!(control::check_target(state.as_ref(), &thr_solo1_main, &thr_solo1_sub, &grant).is_ok());
+            for blocked in [&thr_solo2_main, &thr_a1_main, &thr_chat_main] {
+                let err =
+                    control::check_target(state.as_ref(), &thr_solo1_main, blocked, &grant).unwrap_err();
+                prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+            }
+            let solo1_token = state.capability_gateway.issue(&thr_solo1_main, "codex").unwrap();
+            let solo1_tasks: std::collections::HashSet<String> =
+                muteki_server::operations_api::src_tool_query(
+                    &state,
+                    &solo1_token,
+                    &thr_solo1_main,
+                    "src.task.list",
+                    &json!({}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["task_id"].as_str().map(str::to_owned))
+                .collect();
+            prop_assert_eq!(solo1_tasks.len(), 1);
+            prop_assert!(solo1_tasks.contains(&task_solo1));
+
+            let revoked_parent_err =
+                control::check_target(state.as_ref(), &thr_a2_revoked, &thr_a2_main, &grant)
+                    .unwrap_err();
+            prop_assert_eq!(
+                revoked_parent_err["code"].as_str(),
+                Some("control.scope.ancestor_forbidden")
+            );
+            for target in [&thr_a1_main, &thr_a2_sub, &thr_chat_main] {
+                let err = control::check_target(state.as_ref(), &thr_a2_revoked, target, &grant)
+                    .unwrap_err();
+                prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+            }
+            for target in [&thr_a1_main, &thr_a2_main, &thr_chat_main] {
+                let err = control::check_target(state.as_ref(), &thr_src_orphan, target, &grant)
+                    .unwrap_err();
+                prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+            }
+
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime for verify_props");
+    let res = run_prop(
+        "legacy_grants_and_surrounding_control_isolation",
+        ("[a-z0-9]{2,6}", "[a-z0-9]{2,6}"),
+        |(tag1, tag2)| {
+            let suffix = format!("{tag1}-{tag2}");
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(dir.path().join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(dir.path()))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let proj1 = format!("proj1-{suffix}");
+            let proj2 = format!("proj2-{suffix}");
+            let chat_proj = format!("chatproj-{suffix}");
+            let chat_proj2 = format!("chatproj2-{suffix}");
+            for (pid, scope) in [
+                (&proj1, "src"),
+                (&proj2, "src"),
+                (&chat_proj, "chat"),
+                (&chat_proj2, "chat"),
+            ] {
+                store
+                    .put(
+                        "projects",
+                        pid,
+                        &json!({"project_id": pid, "name": pid, "scope": scope}),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            }
+
+            let task_a1 = format!("task-a1-{suffix}");
+            let task_a2 = format!("task-a2-{suffix}");
+            let task_b1 = format!("task-b1-{suffix}");
+            let task_solo1 = format!("task-solo1-{suffix}");
+
+            let thr_a1_main = format!("thr-a1-main-{suffix}");
+            let thr_a1_sub = format!("thr-a1-sub-{suffix}");
+            let thr_a2_main = format!("thr-a2-main-{suffix}");
+            let thr_a2_sub = format!("thr-a2-sub-{suffix}");
+            let thr_a2_revoked = format!("thr-a2-rev-{suffix}");
+            let thr_b1_main = format!("thr-b1-main-{suffix}");
+            let thr_solo1_main = format!("thr-solo1-main-{suffix}");
+            let thr_src_orphan = format!("thr-src-orphan-{suffix}");
+            let thr_chat_main = format!("thr-chat-main-{suffix}");
+            let thr_chat_other = format!("thr-chat-other-{suffix}");
+
+            let put_task = |tid: &str, main_tid: &str, pid: Option<&str>| -> Result<(), TestCaseError> {
+                store
+                    .put(
+                        "src_tasks",
+                        tid,
+                        &json!({
+                            "task_id": tid,
+                            "title": tid,
+                            "project_id": pid,
+                            "binding": {
+                                "task_id": tid,
+                                "thread_id": main_tid,
+                                "project_id": pid,
+                                "principal_id": "local-operator",
+                                "revision": 1
+                            },
+                            "lifecycle": {"state": "active"}
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+            put_task(&task_a1, &thr_a1_main, Some(&proj1))?;
+            put_task(&task_a2, &thr_a2_main, Some(&proj1))?;
+            put_task(&task_b1, &thr_b1_main, Some(&proj2))?;
+            put_task(&task_solo1, &thr_solo1_main, None)?;
+
+            let put_delegation = |task_id: &str,
+                                  main_tid: &str,
+                                  child_tid: &str,
+                                  revoked_at: Value|
+             -> Result<(), TestCaseError> {
+                let key = format!("srec:{task_id}:src_thread_delegation:{child_tid}");
+                store
+                    .put(
+                        "src_live_records",
+                        &key,
+                        &json!({
+                            "version": 1,
+                            "values": {
+                                "record_id": child_tid,
+                                "kind": "src_thread_delegation",
+                                "task_id": task_id,
+                                "payload": {
+                                    "task_id": task_id,
+                                    "main_thread_id": main_tid,
+                                    "child_thread_id": child_tid,
+                                    "parent_thread_id": main_tid,
+                                    "profile": "readonly_analysis",
+                                    "revoked_at": revoked_at
+                                }
+                            }
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+            put_delegation(&task_a1, &thr_a1_main, &thr_a1_sub, Value::Null)?;
+            put_delegation(&task_a2, &thr_a2_main, &thr_a2_sub, Value::Null)?;
+            put_delegation(
+                &task_a2,
+                &thr_a2_main,
+                &thr_a2_revoked,
+                json!("2026-01-01T00:00:00Z"),
+            )?;
+
+            let put_thread = |tid: &str,
+                              mode: &str,
+                              pid: Option<&str>,
+                              parent: Option<&str>,
+                              src_delegation: Option<(&str, &str)>|
+             -> Result<(), TestCaseError> {
+                let mut thread = json!({
+                    "thread_id": tid,
+                    "title": tid,
+                    "mode": mode,
+                    "project_id": pid,
+                    "archived": false,
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "state": {"status": "idle", "unread": false}
+                });
+                if let Some(p) = parent {
+                    thread["state"]["lineage"] = json!({
+                        "origin": "app_owned",
+                        "parent_thread_id": p,
+                        "root_thread_id": p,
+                        "depth": 1
+                    });
+                }
+                if let Some((task_id, main_id)) = src_delegation {
+                    thread["src_delegation"] = json!({
+                        "task_id": task_id,
+                        "main_thread_id": main_id,
+                        "parent_thread_id": main_id,
+                        "profile": "readonly_analysis"
+                    });
+                }
+                store
+                    .put(
+                        "conversation_threads",
+                        tid,
+                        &json!({
+                            "thread": thread,
+                            "queue": [],
+                            "runtime": {"adapter_id": "openai", "instance_id": "text"},
+                            "messages": [],
+                            "turns": [{"turn_id": "t1", "status": "completed"}],
+                            "event_seq": 1
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
+
+            put_thread(&thr_a1_main, "src", Some(&proj1), None, None)?;
+            put_thread(
+                &thr_a1_sub,
+                "src",
+                Some(&proj1),
+                Some(&thr_a1_main),
+                Some((&task_a1, &thr_a1_main)),
+            )?;
+            put_thread(&thr_a2_main, "src", Some(&proj1), None, None)?;
+            put_thread(
+                &thr_a2_sub,
+                "src",
+                Some(&proj1),
+                Some(&thr_a2_main),
+                Some((&task_a2, &thr_a2_main)),
+            )?;
+            put_thread(
+                &thr_a2_revoked,
+                "src",
+                Some(&proj1),
+                Some(&thr_a2_main),
+                Some((&task_a2, &thr_a2_main)),
+            )?;
+            put_thread(&thr_b1_main, "src", Some(&proj2), None, None)?;
+            put_thread(&thr_solo1_main, "src", None, None, None)?;
+            put_thread(&thr_src_orphan, "src", Some(&proj1), None, None)?;
+            put_thread(&thr_chat_main, "conversation", Some(&chat_proj), None, None)?;
+            put_thread(&thr_chat_other, "conversation", Some(&chat_proj2), None, None)?;
+
+            let run_ctf = format!("run-ctf-{suffix}");
+            let run_a1 = format!("run-a1-{suffix}");
+            let run_b1 = format!("run-b1-{suffix}");
+            let comp_1 = format!("comp-1-{suffix}");
+            store
+                .put(
+                    "runs",
+                    &run_ctf,
+                    &json!({"run_id": run_ctf, "title": "CTF Run", "status": "running", "category": "misc"}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "runs",
+                    &run_a1,
+                    &json!({"run_id": run_a1, "title": "SRC A1 Run", "src_task_id": task_a1, "bound_to_src": true, "status": "running"}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "runs",
+                    &run_b1,
+                    &json!({"run_id": run_b1, "title": "SRC B1 Run", "src_task_id": task_b1, "bound_to_src": true, "status": "running"}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put(
+                    "competitions",
+                    &comp_1,
+                    &json!({"competition_id": comp_1, "name": "Comp 1", "status": "active"}),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            store
+                .put(
+                    "control_settings",
+                    "global",
+                    &json!({
+                        "default_grant": {"scope": "project", "tiers": ["observe"], "categories": []},
+                        "project_overrides": {
+                            chat_proj.as_str(): {"scope": "project", "tiers": ["observe"], "categories": []}
+                        }
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let stale_thread_doc = json!({
+                "grant": {"scope": "project", "tiers": [], "categories": []},
+                "requests": [],
+                "references": [],
+                "review": null,
+                "self_settle": null,
+                "lifecycle": {}
+            });
+            for tid in [&thr_chat_main, &thr_a1_main] {
+                store
+                    .put("control_threads", tid, &stale_thread_doc)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            }
+
+            let state = std::sync::Arc::new(muteki_server::AppState::new(store));
+            state.business.mark_ready(muteki_server::business::Module::Src);
+
+            for tid in [&thr_chat_main, &thr_a1_main] {
+                let (eff, _) = control::effective(state.as_ref(), tid)
+                    .map_err(|(_, b)| TestCaseError::fail(b.0.to_string()))?;
+                let (inh, _) = control::inherited_grant(state.as_ref(), tid)
+                    .map_err(|(_, b)| TestCaseError::fail(b.0.to_string()))?;
+                let standard = control::Grant::standard();
+                prop_assert_eq!(eff, standard.clone());
+                prop_assert_eq!(inh, standard);
+            }
+
+            rt.block_on(async {
+                for target in [
+                    &thr_chat_other,
+                    &thr_a1_main,
+                    &thr_a1_sub,
+                    &thr_b1_main,
+                    &thr_solo1_main,
+                ] {
+                    let arg = json!({"thread_id": target});
+                    let res = control_api::implemented(&state, &thr_chat_main, "muteki_get_thread", &arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_thread"))?;
+                    let ok = res.is_ok();
+                    prop_assert!(ok, "ordinary chat get_thread failed for {target}: {:?}", res);
+                }
+                for target in [&thr_a2_main, &thr_a2_sub] {
+                    let arg = json!({"thread_id": target});
+                    let res = control_api::implemented(&state, &thr_a1_main, "muteki_get_thread", &arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_thread"))?;
+                    let ok = res.is_ok();
+                    prop_assert!(ok, "same-project get_thread failed for {target}: {:?}", res);
+                }
+                for blocked in [&thr_b1_main, &thr_chat_main, &thr_solo1_main] {
+                    let arg = json!({"thread_id": blocked});
+                    let err = control_api::implemented(&state, &thr_a1_main, "muteki_get_thread", &arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_thread"))?
+                        .unwrap_err();
+                    prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+                }
+                for broken in [&thr_a2_revoked, &thr_src_orphan] {
+                    let self_arg = json!({"thread_id": "self"});
+                    let self_ok = control_api::implemented(&state, broken, "muteki_get_thread", &self_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_thread"))?
+                        .is_ok();
+                    prop_assert!(self_ok);
+                    let cross_arg = json!({"thread_id": thr_a1_main});
+                    let cross_err = control_api::implemented(&state, broken, "muteki_get_thread", &cross_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_thread"))?
+                        .unwrap_err();
+                    prop_assert_eq!(cross_err["code"].as_str(), Some("control.scope.outside"));
+                }
+
+                let list_arg = json!({"include_worktree": true});
+                let list_res = control_api::implemented(&state, &thr_chat_main, "muteki_list_threads", &list_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_list_threads"))?;
+                let list_ok = list_res.is_ok();
+                prop_assert!(list_ok, "list_threads include_worktree failed: {:?}", list_res);
+
+                let rev_arg = json!({});
+                let rev_res = control_api::implemented(&state, &thr_chat_main, "muteki_review_candidates", &rev_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_review_candidates"))?;
+                let rev_ok = rev_res.is_ok();
+                prop_assert!(rev_ok, "review_candidates failed: {:?}", rev_res);
+
+                let nw_chat_arg = json!({"thread_ids": [thr_chat_other, thr_a1_main], "events": ["idle"]});
+                let nw_chat = control_api::implemented(&state, &thr_chat_main, "muteki_notify_when", &nw_chat_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_notify_when"))?
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let nw_chat_skipped_empty = nw_chat["skipped"].as_array().is_some_and(Vec::is_empty);
+                prop_assert!(nw_chat_skipped_empty);
+                let nw_chat_ids: std::collections::HashSet<String> = nw_chat["thread_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                prop_assert!(nw_chat_ids.contains(&thr_chat_other));
+                prop_assert!(nw_chat_ids.contains(&thr_a1_main));
+
+                let nw_src_arg = json!({"thread_ids": [thr_a2_main, thr_b1_main, thr_chat_main], "events": ["idle"]});
+                let nw_src = control_api::implemented(&state, &thr_a1_main, "muteki_notify_when", &nw_src_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_notify_when"))?
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let nw_src_ids: std::collections::HashSet<String> = nw_src["thread_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let nw_src_skipped: std::collections::HashSet<String> = nw_src["skipped"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v["target"].as_str().map(str::to_owned))
+                    .collect();
+                prop_assert!(nw_src_ids.contains(&thr_a2_main));
+                prop_assert!(nw_src_skipped.contains(&thr_b1_main));
+                prop_assert!(nw_src_skipped.contains(&thr_chat_main));
+
+                for target in [&thr_chat_other, &thr_a1_main, &thr_b1_main] {
+                    let ref_arg = json!({"thread_id": target, "reason": "check"});
+                    let ref_ok = control_api::implemented(&state, &thr_chat_main, "muteki_reference", &ref_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_reference"))?
+                        .is_ok();
+                    prop_assert!(ref_ok);
+
+                    let upd_arg = json!({"changes": [{"thread_id": target, "op": "pin"}], "dry_run": true});
+                    let upd = control_api::implemented(&state, &thr_chat_main, "muteki_update_threads", &upd_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_update_threads"))?
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(upd["results"][0]["outcome"].as_str(), Some("would_apply"));
+
+                    let del_arg = json!({"thread_ids": [target], "dry_run": true});
+                    let del = control_api::implemented(&state, &thr_chat_main, "muteki_delete_threads", &del_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_delete_threads"))?
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(del["results"][0]["outcome"].as_str(), Some("would_apply"));
+                }
+
+                let ref_same_arg = json!({"thread_id": thr_a2_main, "reason": "check"});
+                let ref_same_ok = control_api::implemented(&state, &thr_a1_main, "muteki_reference", &ref_same_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_reference"))?
+                    .is_ok();
+                prop_assert!(ref_same_ok);
+                let upd_same_arg = json!({"changes": [{"thread_id": thr_a2_main, "op": "pin"}], "dry_run": true});
+                let upd_same = control_api::implemented(&state, &thr_a1_main, "muteki_update_threads", &upd_same_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_update_threads"))?
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(upd_same["results"][0]["outcome"].as_str(), Some("would_apply"));
+                let del_same_arg = json!({"thread_ids": [thr_a2_main], "dry_run": true});
+                let del_same = control_api::implemented(&state, &thr_a1_main, "muteki_delete_threads", &del_same_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_delete_threads"))?
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(del_same["results"][0]["outcome"].as_str(), Some("would_apply"));
+
+                for blocked in [&thr_b1_main, &thr_chat_main] {
+                    let ref_blk_arg = json!({"thread_id": blocked, "reason": "check"});
+                    let ref_blk = control_api::implemented(&state, &thr_a1_main, "muteki_reference", &ref_blk_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_reference"))?
+                        .unwrap_err();
+                    prop_assert_eq!(ref_blk["code"].as_str(), Some("control.scope.outside"));
+
+                    let upd_blk_arg = json!({"changes": [{"thread_id": blocked, "op": "pin"}], "dry_run": true});
+                    let upd_blk = control_api::implemented(&state, &thr_a1_main, "muteki_update_threads", &upd_blk_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_update_threads"))?
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(upd_blk["results"][0]["outcome"].as_str(), Some("skipped"));
+
+                    let del_blk_arg = json!({"thread_ids": [blocked], "dry_run": true});
+                    let del_blk = control_api::implemented(&state, &thr_a1_main, "muteki_delete_threads", &del_blk_arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_delete_threads"))?
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(del_blk["results"][0]["outcome"].as_str(), Some("skipped"));
+                }
+
+                let git_chat_arg = json!({"project_id": chat_proj2, "what": "status"});
+                let git_chat_err = control_api::implemented(&state, &thr_chat_main, "muteki_get_git", &git_chat_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_get_git"))?
+                    .unwrap_err();
+                let git_chat_msg = git_chat_err["message"].as_str().unwrap_or("");
+                let git_chat_no_scope = git_chat_err["code"].as_str() != Some("control.scope.outside")
+                    && !git_chat_msg.contains("outside");
+                prop_assert!(git_chat_no_scope, "unexpected scope error: {:?}", git_chat_err);
+
+                let obs_git_chat = control_observe::get_git(&state, &thr_chat_main, &git_chat_arg)
+                    .await
+                    .unwrap_err();
+                let obs_git_no_scope = obs_git_chat["code"].as_str() != Some("control.scope.outside")
+                    && !obs_git_chat["message"].as_str().unwrap_or("").contains("outside");
+                prop_assert!(obs_git_no_scope, "unexpected scope error: {:?}", obs_git_chat);
+
+                for blocked_proj in [&chat_proj, &proj2] {
+                    let arg = json!({"project_id": blocked_proj, "what": "status"});
+                    let err1 = control_api::implemented(&state, &thr_a1_main, "muteki_get_git", &arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_get_git"))?
+                        .unwrap_err();
+                    prop_assert_eq!(err1["code"].as_str(), Some("control.scope.outside"));
+                    let err2 = control_observe::get_git(&state, &thr_a1_main, &arg)
+                        .await
+                        .unwrap_err();
+                    prop_assert_eq!(err2["code"].as_str(), Some("control.scope.outside"));
+                }
+
+                let pr_chat_arg = json!({"thread_id": thr_a1_main, "key": "owner/repo#1"});
+                let pr_chat_err = control_api::implemented(&state, &thr_chat_main, "muteki_get_pull_request", &pr_chat_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_get_pull_request"))?
+                    .unwrap_err();
+                let pr_chat_not_scope = pr_chat_err["code"].as_str() != Some("control.scope.outside")
+                    && !pr_chat_err["message"].as_str().unwrap_or("").contains("outside")
+                    && !pr_chat_err["message"].as_str().unwrap_or("").contains("permission");
+                prop_assert!(pr_chat_not_scope, "unexpected scope/grant error: {:?}", pr_chat_err);
+
+                let pr_src_arg = json!({"thread_id": thr_b1_main, "key": "owner/repo#1"});
+                let pr_src_err = control_api::implemented(&state, &thr_a1_main, "muteki_get_pull_request", &pr_src_arg)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_get_pull_request"))?
+                    .unwrap_err();
+                prop_assert_eq!(pr_src_err["code"].as_str(), Some("control.scope.outside"));
+
+                let start_non_sub = json!({
+                    "subagent": false,
+                    "provider": "codex",
+                    "message": "hi",
+                    "request_id": format!("req-1-{suffix}")
+                });
+                let err_non_sub = control_api::implemented(&state, &thr_a1_main, "muteki_start_thread", &start_non_sub)
+                    .await
+                    .ok_or_else(|| TestCaseError::fail("missing muteki_start_thread"))?
+                    .unwrap_err();
+                prop_assert_eq!(err_non_sub["code"].as_str(), Some("control.scope.outside"));
+
+                for (idx, bad_proj) in [&chat_proj, &proj2].into_iter().enumerate() {
+                    let arg = json!({
+                        "subagent": true,
+                        "project_id": bad_proj,
+                        "provider": "codex",
+                        "message": "hi",
+                        "request_id": format!("req-p-{idx}-{suffix}")
+                    });
+                    let err = control_api::implemented(&state, &thr_a1_main, "muteki_start_thread", &arg)
+                        .await
+                        .ok_or_else(|| TestCaseError::fail("missing muteki_start_thread"))?
+                        .unwrap_err();
+                    prop_assert_eq!(err["code"].as_str(), Some("control.scope.outside"));
+                }
+
+                Ok::<(), TestCaseError>(())
+            })?;
+
+            let mut errs = Vec::new();
+            let chat_catalog = composer::catalog(
+                state.as_ref(),
+                &composer::CatalogRequest {
+                    engine: "claude",
+                    workspace_root: "",
+                    trigger: "@",
+                    query: "",
+                    project_id: &chat_proj,
+                    current_thread_id: &thr_chat_main,
+                    snapshot: None,
+                },
+                &mut errs,
+            );
+            let chat_cat_tids: std::collections::HashSet<String> = chat_catalog
+                .iter()
+                .filter_map(|row| row["thread_id"].as_str().map(str::to_owned))
+                .collect();
+            let chat_cat_ids: std::collections::HashSet<String> = chat_catalog
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect();
+            prop_assert!(chat_cat_tids.contains(&thr_chat_other));
+            prop_assert!(chat_cat_tids.contains(&thr_a1_main));
+            prop_assert!(chat_cat_tids.contains(&thr_b1_main));
+            let ctf_run_id = format!("run:{run_ctf}");
+            let comp_ref_id = format!("competition:{comp_1}");
+            prop_assert!(chat_cat_ids.contains(&ctf_run_id));
+            prop_assert!(chat_cat_ids.contains(&comp_ref_id));
+
+            let chat_doc = state
+                .store
+                .get("conversation_threads", &thr_chat_main)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+                .ok_or_else(|| TestCaseError::fail("missing chat_doc"))?;
+            let chat_refs = json!([
+                {"kind": "thread", "id": composer::opaque_id("thread", &thr_a1_main)},
+                {"kind": "run", "id": format!("run:{run_ctf}")},
+                {"kind": "run", "id": format!("run:{run_a1}")},
+                {"kind": "competition", "id": format!("competition:{comp_1}")}
+            ]);
+            let chat_resolved = composer::resolve(state.as_ref(), "claude", "", &chat_doc, &chat_refs);
+            let chat_resolved_ok = chat_resolved.is_ok();
+            prop_assert!(chat_resolved_ok);
+
+            let mut errs2 = Vec::new();
+            let src_catalog = composer::catalog(
+                state.as_ref(),
+                &composer::CatalogRequest {
+                    engine: "claude",
+                    workspace_root: "",
+                    trigger: "@",
+                    query: "",
+                    project_id: &proj1,
+                    current_thread_id: &thr_a1_main,
+                    snapshot: None,
+                },
+                &mut errs2,
+            );
+            let src_cat_tids: std::collections::HashSet<String> = src_catalog
+                .iter()
+                .filter_map(|row| row["thread_id"].as_str().map(str::to_owned))
+                .collect();
+            let src_cat_ids: std::collections::HashSet<String> = src_catalog
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect();
+            prop_assert!(src_cat_tids.contains(&thr_a1_sub));
+            prop_assert!(src_cat_tids.contains(&thr_a2_main));
+            prop_assert!(src_cat_tids.contains(&thr_a2_sub));
+            for hidden_tid in [&thr_b1_main, &thr_chat_main, &thr_solo1_main] {
+                prop_assert!(!src_cat_tids.contains(hidden_tid.as_str()));
+            }
+            let src_run_a1_id = format!("run:{run_a1}");
+            let src_run_b1_id = format!("run:{run_b1}");
+            for hidden_id in [&ctf_run_id, &src_run_a1_id, &src_run_b1_id, &comp_ref_id] {
+                prop_assert!(!src_cat_ids.contains(hidden_id.as_str()));
+            }
+
+            let a1_doc = state
+                .store
+                .get("conversation_threads", &thr_a1_main)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?
+                .ok_or_else(|| TestCaseError::fail("missing a1_doc"))?;
+            let a1_allowed_refs = json!([
+                {"kind": "thread", "id": composer::opaque_id("thread", &thr_a2_main)},
+                {"kind": "run", "id": format!("run:{run_a1}")}
+            ]);
+            let a1_allowed_ok = composer::resolve(state.as_ref(), "claude", "", &a1_doc, &a1_allowed_refs).is_ok();
+            prop_assert!(a1_allowed_ok);
+
+            for bad_ref in [
+                json!([{"kind": "thread", "id": composer::opaque_id("thread", &thr_b1_main)}]),
+                json!([{"kind": "thread", "id": composer::opaque_id("thread", &thr_chat_main)}]),
+                json!([{"kind": "run", "id": format!("run:{run_b1}")}]),
+                json!([{"kind": "run", "id": format!("run:{run_ctf}")}]),
+                json!([{"kind": "competition", "id": format!("competition:{comp_1}")}]),
+            ] {
+                let is_err = composer::resolve(state.as_ref(), "claude", "", &a1_doc, &bad_ref).is_err();
+                prop_assert!(is_err);
+            }
+
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "muteki_channel_wire_codec_and_header_dict_roundtrip",
+        (
+            prop_oneof![
+                Just(Method::GET),
+                Just(Method::POST),
+                Just(Method::PUT),
+                Just(Method::PATCH),
+                Just(Method::DELETE),
+            ],
+            prop_oneof![
+                Just("/api/threads/"),
+                Just("/api/runs/"),
+                Just("/api/settings/"),
+                Just("/api/auth/"),
+                Just("/api/"),
+            ],
+            "[a-z0-9/_-]{0,24}",
+            proptest::collection::vec(("[a-z0-9-]{1,16}", "[a-zA-Z0-9 _.:/;-]{0,32}"), 0..6),
+            proptest::collection::vec(any::<u8>(), 0..384),
+            any::<bool>(),
+            any::<[u8; 8]>(),
+        ),
+        |(method, prefix, suffix, custom_hdrs, body_bytes, use_zstd, nonce)| {
+            let caps = CAP_HDR_DICT | if use_zstd { CAP_ZSTD } else { 0 };
+            let preface = encode_preface(caps);
+            let decoded_caps = decode_preface(&preface)
+                .map_err(|e| TestCaseError::fail(format!("preface decode: {e}")))?;
+            prop_assert_eq!(decoded_caps, caps);
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            for (k, v) in custom_hdrs {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(format!("x-{k}").as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    headers.insert(hn, hv);
+                }
+            }
+
+            let path_and_query = format!("{prefix}{suffix}");
+            let frames = vec![
+                Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    body: FrameBody::Hello(HelloPayload {
+                        negotiated_flags: caps,
+                        max_frame_size: 16 * 1024 * 1024,
+                        initial_stream_window: 2 * 1024 * 1024,
+                        initial_conn_window: 8 * 1024 * 1024,
+                        auth_token: Some("tok-prop".into()),
+                        desktop_control_token: Some("ctrl-prop".into()),
+                        peer_label: "verify-props".into(),
+                    }),
+                },
+                Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    body: FrameBody::Ping(nonce),
+                },
+                Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    body: FrameBody::Pong(nonce),
+                },
+                Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    body: FrameBody::GoAway(GoAwayPayload {
+                        last_stream_id: 11,
+                        code: 0,
+                        reason: "done".into(),
+                    }),
+                },
+                Frame {
+                    stream_id: 1,
+                    flags: 0,
+                    body: FrameBody::WindowUpdate(4096),
+                },
+                Frame {
+                    stream_id: 1,
+                    flags: FLAG_FIN,
+                    body: FrameBody::OpenReq(OpenReqPayload {
+                        op_kind: OpKind::Rpc,
+                        method,
+                        path_and_query,
+                        headers: headers.clone(),
+                        body: Bytes::from(body_bytes.clone()),
+                    }),
+                },
+                Frame {
+                    stream_id: 1,
+                    flags: FLAG_FIN,
+                    body: FrameBody::OpenRes(OpenResPayload {
+                        status: StatusCode::OK,
+                        headers,
+                        body: Bytes::from(body_bytes.clone()),
+                    }),
+                },
+                Frame {
+                    stream_id: 3,
+                    flags: FLAG_BINARY,
+                    body: FrameBody::Data(Bytes::from(body_bytes)),
+                },
+                Frame {
+                    stream_id: 3,
+                    flags: 0,
+                    body: FrameBody::Reset(ResetPayload {
+                        code: 4,
+                        message: "cancel".into(),
+                    }),
+                },
+                Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    body: FrameBody::AuthUpdate(Some("next-token".into())),
+                },
+            ];
+
+            for frame in frames {
+                let (wire_dict, _, _) = encode_frame_with_stats(
+                    &frame,
+                    EncodeOptions {
+                        use_zstd,
+                        use_hdr_dict: true,
+                        compressible: true,
+                        max_frame_size: 16 * 1024 * 1024,
+                    },
+                )
+                .map_err(|e| TestCaseError::fail(format!("encode dict: {e}")))?;
+                let header: [u8; 9] = wire_dict[..9].try_into().unwrap();
+                let (decoded, _) = decode_frame(header, &wire_dict[9..], 16 * 1024 * 1024)
+                    .map_err(|e| TestCaseError::fail(format!("decode dict: {e}")))?;
+                prop_assert_eq!(&decoded, &frame);
+
+                let (wire_raw, _, _) = encode_frame_with_stats(
+                    &frame,
+                    EncodeOptions {
+                        use_zstd: false,
+                        use_hdr_dict: false,
+                        compressible: false,
+                        max_frame_size: 16 * 1024 * 1024,
+                    },
+                )
+                .map_err(|e| TestCaseError::fail(format!("encode raw: {e}")))?;
+                if matches!(frame.body, FrameBody::OpenReq(_) | FrameBody::OpenRes(_)) {
+                    prop_assert!(wire_dict.len() <= wire_raw.len());
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "muteki_channel_zstd_compression_and_incompressible_skip",
+        (30usize..80usize, "[a-z0-9]{4,12}"),
+        |(repeat_count, tag)| {
+            let mut payload = String::from("{\"rows\":[");
+            for idx in 0..repeat_count {
+                if idx > 0 {
+                    payload.push(',');
+                }
+                payload.push_str(&format!("{{\"id\":{idx},\"tag\":\"{tag}\"}}"));
+            }
+            payload.push_str("]}");
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let frame = Frame {
+                stream_id: 1,
+                flags: FLAG_FIN,
+                body: FrameBody::OpenRes(OpenResPayload {
+                    status: StatusCode::OK,
+                    headers,
+                    body: Bytes::from(payload),
+                }),
+            };
+            let (wire, raw_len, wire_len) = encode_frame_with_stats(
+                &frame,
+                EncodeOptions {
+                    use_zstd: true,
+                    use_hdr_dict: true,
+                    compressible: true,
+                    max_frame_size: 16 * 1024 * 1024,
+                },
+            )
+            .map_err(|e| TestCaseError::fail(format!("encode zstd: {e}")))?;
+            prop_assert!(raw_len >= 512);
+            prop_assert!(wire_len < raw_len);
+            prop_assert_ne!(wire[1] & FLAG_COMPRESSED_ZSTD, 0);
+            let header: [u8; 9] = wire[..9].try_into().unwrap();
+            let (decoded, _) = decode_frame(header, &wire[9..], 16 * 1024 * 1024)
+                .map_err(|e| TestCaseError::fail(format!("decode zstd: {e}")))?;
+            prop_assert_eq!(decoded, frame);
+
+            let binary_frame = Frame {
+                stream_id: 3,
+                flags: FLAG_BINARY,
+                body: FrameBody::Data(Bytes::from(vec![0x5a; 1024])),
+            };
+            let (bin_wire, _, _) = encode_frame_with_stats(
+                &binary_frame,
+                EncodeOptions {
+                    use_zstd: true,
+                    use_hdr_dict: true,
+                    compressible: false,
+                    max_frame_size: 16 * 1024 * 1024,
+                },
+            )
+            .map_err(|e| TestCaseError::fail(format!("encode binary: {e}")))?;
+            prop_assert_eq!(bin_wire[1] & FLAG_COMPRESSED_ZSTD, 0);
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio multi_thread runtime");
+
+    let channel_dir = tempfile::tempdir().expect("tempdir for channel engine prop");
+    let control_token = "a".repeat(64);
+    let engine = rt
+        .block_on(HeadlessEngine::boot(EngineConfig {
+            state_dir: channel_dir.path().to_path_buf(),
+            managed_desktop: true,
+            desktop_control_token: Some(control_token),
+            ..Default::default()
+        }))
+        .expect("boot HeadlessEngine");
+    let pipe_client = engine
+        .connect_in_process_pipe()
+        .expect("connect_in_process_pipe");
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let res = pipe_client
+                .request(ChannelRequest::new(Method::GET, "/api/readiness"))
+                .await
+                .expect("readiness request");
+            let (status, _, _) = res.collect_bytes().await.expect("readiness body");
+            if status == StatusCode::OK {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("HeadlessEngine readiness did not become 200 OK (last {status})");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+
+    let res = run_prop(
+        "muteki_channel_in_process_pipe_and_headless_engine",
+        "[a-z0-9]{1,12}",
+        |req_id| {
+            rt.block_on(async {
+                prop_assert!(engine.mcp_port().is_some());
+                let stored_port = engine
+                    .state()
+                    .store
+                    .get("system", "port")
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?
+                    .and_then(|v| v.as_u64());
+                prop_assert_eq!(stored_port, engine.mcp_port().map(u64::from));
+
+                let health_res = pipe_client
+                    .request(
+                        ChannelRequest::new(Method::GET, "/api/health")
+                            .with_header(
+                                HeaderName::from_static("x-request-id"),
+                                HeaderValue::from_str(&req_id).unwrap(),
+                            ),
+                    )
+                    .await
+                    .map_err(|e| TestCaseError::fail(format!("pipe health: {e}")))?;
+                let (status, _, _) = health_res
+                    .collect_bytes()
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(status, StatusCode::OK);
+
+                let act_res = pipe_client
+                    .request(ChannelRequest::new(Method::GET, "/api/desktop/activity"))
+                    .await
+                    .map_err(|e| TestCaseError::fail(format!("pipe desktop activity: {e}")))?;
+                let (act_status, _, act_body) = act_res
+                    .collect_bytes()
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(act_status, StatusCode::OK);
+                let act_json: Value = serde_json::from_slice(&act_body)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert!(act_json["active"].is_u64());
+
+                let mut put_req = ChannelRequest::new(Method::PUT, "/api/settings/remote-channel")
+                    .with_body_bytes(
+                        serde_json::to_vec(&json!({
+                            "enabled": true,
+                            "listen": "0.0.0.0:9443",
+                            "transport": "auto",
+                            "public_host": null
+                        }))
+                        .unwrap(),
+                    );
+                put_req.headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                let put_res = pipe_client
+                    .request(put_req)
+                    .await
+                    .map_err(|e| TestCaseError::fail(format!("pipe remote-channel put: {e}")))?;
+                let (put_status, _, put_body) = put_res
+                    .collect_bytes()
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(put_status, StatusCode::CONFLICT);
+                let put_json: Value = serde_json::from_slice(&put_body)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(put_json["error"]["code"].as_str(), Some("channel.auth_required"));
+
+                let rtt = pipe_client
+                    .ping()
+                    .await
+                    .map_err(|e| TestCaseError::fail(format!("pipe ping: {e}")))?;
+                prop_assert!(rtt < std::time::Duration::from_secs(5));
+                Ok::<(), TestCaseError>(())
+            })
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let (tls_client, quic_client, ws_client, cert_fp, tls_addr, quic_addr) = rt.block_on(async {
+        let cert_dir = channel_dir.path().join("prop-tls");
+        let material = load_or_generate_cert(&cert_dir, &[]).expect("prop cert");
+        let tls_listener = muteki_channel::TlsChannelListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &material,
+        )
+        .await
+        .expect("bind tls");
+        let tls_addr = tls_listener.local_addr();
+        let quic_listener = muteki_channel::QuicListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &material,
+        )
+        .expect("bind quic");
+        let quic_addr = quic_listener.local_addr();
+
+        let ws_tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ws");
+        let ws_addr = ws_tcp.local_addr().expect("ws local_addr");
+        let router = engine.router().clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                ws_tcp,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let handler_tls = std::sync::Arc::new(muteki_server::channel_server::ServerChannelHandler::new(
+            engine.router().clone(),
+            engine.state().clone(),
+            engine.access().clone(),
+        ));
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = tls_listener.accept().await {
+                let h = handler_tls.clone();
+                tokio::spawn(async move {
+                    let _ = muteki_channel::Server::serve(
+                        stream,
+                        h,
+                        muteki_channel::ServerConfig {
+                            transport: "tls",
+                            peer_addr: Some(peer),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let handler_quic = std::sync::Arc::new(muteki_server::channel_server::ServerChannelHandler::new(
+            engine.router().clone(),
+            engine.state().clone(),
+            engine.access().clone(),
+        ));
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = quic_listener.accept().await {
+                let h = handler_quic.clone();
+                tokio::spawn(async move {
+                    let _ = muteki_channel::Server::serve(
+                        stream,
+                        h,
+                        muteki_channel::ServerConfig {
+                            transport: "quic",
+                            peer_addr: Some(peer),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let tls_ep = ChannelEndpoint::Tls {
+            host: "127.0.0.1".into(),
+            port: tls_addr.port(),
+            pin_sha256: Some(material.fingerprint_sha256),
+        };
+        let tls_client = connect_endpoint(&tls_ep, ConnectOptions::default())
+            .await
+            .expect("connect tls with pin");
+
+        let quic_ep = ChannelEndpoint::Quic {
+            host: "127.0.0.1".into(),
+            port: quic_addr.port(),
+            pin_sha256: Some(material.fingerprint_sha256),
+        };
+        let quic_client = connect_endpoint(&quic_ep, ConnectOptions::default())
+            .await
+            .expect("connect quic with pin");
+
+        let ws_ep = ChannelEndpoint::Ws {
+            url: format!("ws://127.0.0.1:{}/api/channel", ws_addr.port()),
+        };
+        let ws_client = connect_endpoint(&ws_ep, ConnectOptions::default())
+            .await
+            .expect("connect ws channel");
+
+        (
+            tls_client,
+            quic_client,
+            ws_client,
+            material.fingerprint_sha256,
+            tls_addr,
+            quic_addr,
+        )
+    });
+
+    rt.block_on(async {
+        let mut wrong_pin = cert_fp;
+        wrong_pin[0] ^= 0xff;
+        let bad_tls = ChannelEndpoint::Tls {
+            host: "127.0.0.1".into(),
+            port: tls_addr.port(),
+            pin_sha256: Some(wrong_pin),
+        };
+        assert!(connect_endpoint(&bad_tls, ConnectOptions::default()).await.is_err());
+
+        let bad_quic = ChannelEndpoint::Quic {
+            host: "127.0.0.1".into(),
+            port: quic_addr.port(),
+            pin_sha256: Some(wrong_pin),
+        };
+        assert!(connect_endpoint(&bad_quic, ConnectOptions::default()).await.is_err());
+    });
+
+    let res = run_prop(
+        "muteki_channel_tls_quic_ws_byte_stream_roundtrip",
+        "[a-z0-9_-]{1,24}",
+        |req_id| {
+            rt.block_on(async {
+                for (client, expected_transport) in [
+                    (&tls_client, "tls"),
+                    (&quic_client, "quic"),
+                    (&ws_client, "ws"),
+                ] {
+                    prop_assert_eq!(client.stats().transport, expected_transport);
+                    let res = client
+                        .request(
+                            ChannelRequest::new(Method::GET, "/api/auth/status").with_header(
+                                HeaderName::from_static("x-request-id"),
+                                HeaderValue::from_str(&req_id).unwrap(),
+                            ),
+                        )
+                        .await
+                        .map_err(|e| TestCaseError::fail(format!("{expected_transport} req: {e}")))?;
+                    let (status, _, body) = res
+                        .collect_bytes()
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(status, StatusCode::OK);
+                    let v: Value = serde_json::from_slice(&body)
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(v["auth_required"].as_bool(), Some(false));
+                }
+                Ok::<(), TestCaseError>(())
+            })
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    rt.block_on(async {
+        let _ = pipe_client.close().await;
+        let _ = tls_client.close().await;
+        let _ = quic_client.close().await;
+        let _ = ws_client.close().await;
+        engine.shutdown().await;
+    });
+
+    let res = run_prop(
+        "src_pentest_wildcard_and_excluded_scope",
+        ("[a-z]{3,8}", "[a-z]{2,6}"),
+        |(sub, tail)| {
+            let url = format!("https://{sub}.example.com/api/{tail}");
+            let excluded_url = format!("https://admin.example.com/{tail}");
+            let excluded_path = format!("https://{sub}.example.com/pay/checkout");
+            let excluded_rel_path = format!("https://{sub}.example.com/secret/{tail}");
+            let excluded_prefix_star = format!("https://app.example.com/blocked/{tail}");
+            let contract = muteki_server::runs::pentest::compile_src_contract_with_options(
+                "Verify wildcard and excluded rules",
+                "https://app.example.com/",
+                &["https://*.example.com".to_owned()],
+                &[
+                    "https://admin.example.com".to_owned(),
+                    "*.example.com/pay/".to_owned(),
+                    "/secret/*".to_owned(),
+                    "https://app.example.com/blocked/*".to_owned(),
+                ],
+                &["https://app.example.com/".to_owned()],
+                &[],
+                &[],
+                &Value::Null,
+            )
+            .map_err(TestCaseError::fail)?;
+            prop_assert!(muteki_server::runs::pentest::in_scope_url(&url, &contract));
+            prop_assert!(!muteki_server::runs::pentest::in_scope_url(&excluded_url, &contract));
+            prop_assert!(!muteki_server::runs::pentest::in_scope_url(&excluded_path, &contract));
+            prop_assert!(!muteki_server::runs::pentest::in_scope_url(&excluded_rel_path, &contract));
+            prop_assert!(!muteki_server::runs::pentest::in_scope_url(&excluded_prefix_star, &contract));
+            prop_assert!(!muteki_server::runs::pentest::in_scope_url(
+                "https://evil.org/api",
+                &contract
+            ));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_dynamic_delta_lossless_and_redacted",
+        proptest::collection::vec(proptest::char::range('a', 'z'), 4200..4500),
+        |chars| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state_dir = dir
+                .path()
+                .canonicalize()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(state_dir.join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(state_dir))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = std::sync::Arc::new(muteki_server::AppState::new(store));
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Chat);
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Src);
+            let long_text: String = chars.into_iter().collect();
+            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            rt.block_on(async {
+                let resp = src_api::create_task(
+                    axum::extract::State(state.clone()),
+                    axum::Json(json!({
+                        "title": "Lossless Delta",
+                        "goal": "Verify lossless snapshot",
+                        "authorization": { "targets": ["https://*.example.com"] },
+                        "idempotency_key": "prop-lossless-delta"
+                    })),
+                )
+                .await;
+                let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let created: Value = serde_json::from_slice(&body_bytes)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let tid = created["output"]["thread_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing thread_id"))?;
+                let task_id = created["output"]["task_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing task_id"))?;
+                let _ = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.project.memory.save",
+                    &json!({
+                        "preferences": long_text[..2100],
+                        "notes": long_text,
+                        "mode": "replace"
+                    }),
+                )
+                .await;
+                let proxy = src_api::ensure_task_execution_proxy(state.clone(), task_id, false)
+                    .await
+                    .map_err(TestCaseError::fail)?;
+                let secret_pass = proxy["proxy_password"].as_str().unwrap_or("").to_owned();
+                let mut slot = json!({});
+                let delta = src_api::src_turn_context_delta(state.as_ref(), tid, &mut slot)
+                    .ok_or_else(|| TestCaseError::fail("expected dynamic snapshot"))?;
+                assert!(delta.0.contains(&long_text[..2100]));
+                assert!(!delta.0.contains('…'));
+                assert!(delta.0.contains("sha256:"));
+                if !secret_pass.is_empty() {
+                    assert!(!delta.0.contains(&secret_pass));
+                }
+                Ok(())
+            })
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_graph_and_finding_provenance_enforced",
+        Just(()),
+        |()| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state_dir = dir
+                .path()
+                .canonicalize()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(state_dir.join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(state_dir))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = std::sync::Arc::new(muteki_server::AppState::new(store));
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Chat);
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Src);
+            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            rt.block_on(async {
+                let created_resp = src_api::create_task(
+                    axum::extract::State(state.clone()),
+                    axum::Json(json!({
+                        "title": "Provenance Graph Test",
+                        "goal": "Verify graph and finding provenance",
+                        "authorization": { "targets": ["https://app.example.com/"] },
+                        "idempotency_key": "prop-provenance-1"
+                    })),
+                )
+                .await;
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(created_resp.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let task_id = created["output"]["task_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing task_id"))?;
+                let tid = created["output"]["thread_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing thread_id"))?;
+
+                let providers_res = control_api::providers(&state, tid, &json!({
+                    "include_models": false
+                }))
+                .await
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                for p in providers_res["providers"].as_array().into_iter().flatten() {
+                    assert!(p.get("models").is_none());
+                    for prof in p["profiles"].as_array().into_iter().flatten() {
+                        assert!(prof.get("models").is_none());
+                    }
+                    for r in p["runtimes"].as_array().into_iter().flatten() {
+                        assert!(r.get("models").is_none());
+                    }
+                }
+                for r in providers_res["runtimes"].as_array().into_iter().flatten() {
+                    assert!(r.get("models").is_none());
+                }
+
+                let unverified_fact = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.graph.commit",
+                    &json!({ "kind": "fact", "text": "Unbacked fact" }),
+                )
+                .await;
+                assert_eq!(unverified_fact.status(), axum::http::StatusCode::OK);
+                let unverified_fact_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(unverified_fact.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                assert_eq!(unverified_fact_json["state"].as_str(), Some("failed"));
+                assert_eq!(
+                    unverified_fact_json["error"]["code"].as_str(),
+                    Some("src.graph_unverified_fact")
+                );
+
+                let bad_claim = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.finding.claim.create",
+                    &json!({ "text": "Bad status", "status": "confirmed" }),
+                )
+                .await;
+                assert_eq!(bad_claim.status(), axum::http::StatusCode::BAD_REQUEST);
+
+                use base64::Engine;
+                let fake_bytes = b"subagent report claim";
+                let fake_sha = format!("{:x}", Sha256::digest(fake_bytes));
+                let fake_aid = "sart_subagent_fake";
+                state
+                    .store
+                    .put(
+                        "src_artifacts",
+                        &format!("{task_id}:{fake_aid}"),
+                        &json!({
+                            "artifact_id": fake_aid,
+                            "version": 1,
+                            "task_id": task_id,
+                            "size": fake_bytes.len(),
+                            "sha256": fake_sha,
+                            "name": "report-result.json",
+                            "media_type": "text/plain",
+                            "source_kind": "subagent_report",
+                            "data": base64::engine::general_purpose::STANDARD.encode(fake_bytes),
+                        }),
+                    )
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let rejected_self = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.finding.claim.create",
+                    &json!({
+                        "text": "Self reported vuln",
+                        "status": "observed",
+                        "idempotency_key": "prop-claim-self",
+                        "evidence_refs": [{
+                            "artifact_id": fake_aid,
+                            "task_id": task_id,
+                            "version": 1,
+                            "media_type": "text/plain",
+                            "size": fake_bytes.len(),
+                            "sha256": fake_sha
+                        }]
+                    }),
+                )
+                .await;
+                assert_eq!(rejected_self.status(), axum::http::StatusCode::OK);
+                let rejected_self_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(rejected_self.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                assert_eq!(rejected_self_json["state"].as_str(), Some("failed"));
+                assert_eq!(
+                    rejected_self_json["error"]["code"].as_str(),
+                    Some("src.finding_unverified_provenance")
+                );
+
+                let req_wire = b"GET /api/item HTTP/1.1\r\nHost: app.example.com\r\n\r\n";
+                let resp_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nokay";
+                let ex_resp = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.exchange.record",
+                    &json!({
+                        "source_kind": "http_send",
+                        "actor_ref": "prop-worker",
+                        "observed_url": "https://app.example.com/api/item",
+                        "method": "GET",
+                        "status_code": 200,
+                        "capture_state": "complete",
+                        "request_raw_b64": base64::engine::general_purpose::STANDARD.encode(req_wire),
+                        "response_raw_b64": base64::engine::general_purpose::STANDARD.encode(resp_wire)
+                    }),
+                )
+                .await;
+                assert_eq!(ex_resp.status(), axum::http::StatusCode::OK);
+                let ex_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(ex_resp.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let eid = ex_json["output"]["exchange_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing exchange_id"))?;
+
+                let graph_ok = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.graph.commit",
+                    &json!({
+                        "kind": "fact",
+                        "title": "Observed API",
+                        "text": "GET /api/item returned 200",
+                        "exchange_ids": [eid]
+                    }),
+                )
+                .await;
+                assert_eq!(graph_ok.status(), axum::http::StatusCode::OK);
+                let graph_ok_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(graph_ok.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                assert_eq!(graph_ok_json["state"].as_str(), Some("completed"));
+
+                let claim_ok = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.finding.claim.create",
+                    &json!({
+                        "text": "Observed endpoint exposure",
+                        "status": "observed",
+                        "idempotency_key": "prop-claim-ok",
+                        "exchange_ids": [eid]
+                    }),
+                )
+                .await;
+                assert_eq!(claim_ok.status(), axum::http::StatusCode::OK);
+                let claim_ok_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(claim_ok.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                assert_eq!(claim_ok_json["state"].as_str(), Some("completed"));
+
+                let deep_fail = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.run.deep_dive",
+                    &json!({ "target_url": "https://app.example.com/" }),
+                )
+                .await;
+                assert_eq!(deep_fail.status(), axum::http::StatusCode::OK);
+                let deep_fail_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(deep_fail.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                assert_eq!(deep_fail_json["state"].as_str(), Some("failed"), "{deep_fail_json}");
+                assert_eq!(
+                    deep_fail_json["error"]["code"].as_str(),
+                    Some("run.dispatch.planner_required"),
+                    "{deep_fail_json}"
+                );
+
+                Ok(())
+            })
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_proxy_bridge_strict_scope_and_header_strip",
+        Just(()),
+        |()| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state_dir = dir
+                .path()
+                .canonicalize()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(state_dir.join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(state_dir))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = std::sync::Arc::new(muteki_server::AppState::new(store));
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Chat);
+            state
+                .business
+                .mark_ready(muteki_server::business::Module::Src);
+            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let target_port = target_listener.local_addr().unwrap().port();
+                let seen_headers = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                let seen_clone = seen_headers.clone();
+                let server_task = tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = target_listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = sock.read(&mut buf).await {
+                            *seen_clone.lock().unwrap() =
+                                String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                                .await;
+                        }
+                    }
+                });
+
+                let target_url = format!("http://127.0.0.1:{target_port}/");
+                let created_resp = src_api::create_task(
+                    axum::extract::State(state.clone()),
+                    axum::Json(json!({
+                        "title": "Proxy Bridge Strict Scope",
+                        "goal": "Verify strict scope and header stripping",
+                        "authorization": { "targets": [target_url] },
+                        "idempotency_key": "prop-proxy-bridge-1"
+                    })),
+                )
+                .await;
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(created_resp.into_body(), 1024 * 1024)
+                        .await
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let task_id = created["output"]["task_id"]
+                    .as_str()
+                    .ok_or_else(|| TestCaseError::fail("missing task_id"))?;
+
+                let import_resp = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.identity.session.import",
+                    &json!({
+                        "context_id": "user_a",
+                        "domain": "127.0.0.1",
+                        "cookie_string": "sid=alice_token"
+                    }),
+                )
+                .await;
+                assert_eq!(import_resp.status(), axum::http::StatusCode::OK);
+
+                let proxy = src_api::ensure_task_execution_proxy(state.clone(), task_id, false)
+                    .await
+                    .map_err(TestCaseError::fail)?;
+                let proxy_port = proxy["port"].as_u64().unwrap() as u16;
+                let proxy_user = proxy["proxy_username"].as_str().unwrap_or("");
+                let proxy_pass = proxy["proxy_password"].as_str().unwrap_or("");
+                use base64::Engine;
+                let auth_b64 = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{proxy_user}:{proxy_pass}"));
+
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let in_scope_req = format!(
+                    "GET http://127.0.0.1:{target_port}/echo HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nProxy-Authorization: Basic {auth_b64}\r\nX-Muteki-Identity: user_a\r\nX-Muteki-Strict-Scope: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .write_all(in_scope_req.as_bytes())
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let mut resp1 = Vec::new();
+                let _ = stream.read_to_end(&mut resp1).await;
+                let resp1_str = String::from_utf8_lossy(&resp1);
+                assert!(resp1_str.starts_with("HTTP/1.1 200"));
+                let _ = server_task.await;
+                let captured = seen_headers.lock().unwrap().to_ascii_lowercase();
+                assert!(!captured.contains("x-muteki-identity"));
+                assert!(!captured.contains("x-muteki-strict-scope"));
+                assert!(captured.contains("cookie: sid=alice_token"));
+
+                let mut blocked_stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let out_scope_req = format!(
+                    "GET http://evil.example.invalid/secret HTTP/1.1\r\nHost: evil.example.invalid\r\nProxy-Authorization: Basic {auth_b64}\r\nX-Muteki-Strict-Scope: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                blocked_stream
+                    .write_all(out_scope_req.as_bytes())
+                    .await
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let mut resp2 = Vec::new();
+                let _ = blocked_stream.read_to_end(&mut resp2).await;
+                let resp2_str = String::from_utf8_lossy(&resp2);
+                assert!(resp2_str.contains("403 Forbidden"));
+                assert!(resp2_str.contains("X-Muteki-Blocked: out_of_scope"));
+
+                let _ = src_api::command_view(
+                    state.clone(),
+                    task_id,
+                    "src.proxy_bridge.stop",
+                    &json!({}),
+                )
+                .await;
+                Ok(())
+            })
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "streaming_turn_compaction_lossless_and_zero_gap",
+        (
+            1usize..=6,
+            1usize..=4,
+            proptest::collection::vec(0u8..8, 12..140),
+        ),
+        |(agent_count, turns, event_kinds)| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(dir.path().join("compact-prop.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let tid = "thread-prop-compact";
+            let mut stream_seq = 1u64;
+            for turn_idx in 0..turns {
+                let turn_id = format!("turn-{turn_idx}");
+                let mut pending = Vec::new();
+                pending.push(json!({
+                    "event_id": format!("ev-{stream_seq}"),
+                    "stream_seq": stream_seq,
+                    "event_type": "core.turn.started",
+                    "payload": {"thread_id": tid, "turn_id": turn_id}
+                }));
+                stream_seq += 1;
+                for (step, kind) in event_kinds.iter().enumerate() {
+                    let ev = match kind {
+                        0 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.message.delta",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "message_id": "m1", "text": "tok "}
+                        }),
+                        1 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.tool.progress",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "tool_call_id": "call-1", "chunk": "c"}
+                        }),
+                        2 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.tool.progress",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "tool_call_id": "call-1", "chunk": "res", "resources": [{"kind": "file", "path": "a.txt"}]}
+                        }),
+                        3 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.reasoning.summary",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "item_id": "r1", "partial": true, "text": "think"}
+                        }),
+                        4 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.reasoning.summary",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "item_id": "r1", "partial": false, "text": format!("summary-{step}")}
+                        }),
+                        5 => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.agent.event",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "event": {"type": "item_updated", "id": "item-1", "text": format!("u-{step}")}}
+                        }),
+                        6 => {
+                            let aid = format!("agent-{}", step % agent_count);
+                            json!({
+                                "event_id": format!("ev-{stream_seq}"),
+                                "stream_seq": stream_seq,
+                                "event_type": "core.agent.updated",
+                                "payload": {"thread_id": tid, "turn_id": turn_id, "patch": true, "agents": [{"agent_id": aid, "activity": format!("act-{step}")}]}
+                            })
+                        }
+                        _ => json!({
+                            "event_id": format!("ev-{stream_seq}"),
+                            "stream_seq": stream_seq,
+                            "event_type": "core.agent.event",
+                            "payload": {"thread_id": tid, "turn_id": turn_id, "event": {"type": "delta", "item_id": "item-1", "text": "x".repeat(600)}}
+                        }),
+                    };
+                    pending.push(ev);
+                    stream_seq += 1;
+                }
+                pending.push(json!({
+                    "event_id": format!("ev-{stream_seq}"),
+                    "stream_seq": stream_seq,
+                    "event_type": "core.tool.completed",
+                    "payload": {"thread_id": tid, "turn_id": turn_id, "tool_call_id": "call-1", "output": "done"}
+                }));
+                stream_seq += 1;
+                pending.push(json!({
+                    "event_id": format!("ev-{stream_seq}"),
+                    "stream_seq": stream_seq,
+                    "event_type": "core.message.completed",
+                    "payload": {"thread_id": tid, "turn_id": turn_id, "message_id": "m1", "text": "final"}
+                }));
+                stream_seq += 1;
+                pending.push(json!({
+                    "event_id": format!("ev-{stream_seq}"),
+                    "stream_seq": stream_seq,
+                    "event_type": "core.turn.completed",
+                    "payload": {"thread_id": tid, "turn_id": turn_id}
+                }));
+                stream_seq += 1;
+
+                let doc = json!({
+                    "thread": {"thread_id": tid, "title": "prop"},
+                    "_pending_events": pending,
+                });
+                store
+                    .chat_commit(tid, &doc)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            }
+
+            for turn_idx in 0..turns {
+                let turn_id = format!("turn-{turn_idx}");
+                store
+                    .compact_turn_events(tid, &turn_id)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let second = store
+                    .compact_turn_events(tid, &turn_id)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(second, 0);
+            }
+            let ops = store
+                .operations_metrics("ep-prop")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(ops["stream_gap_count"].as_i64(), Some(0));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "seal_src_artifact_zero_clone_property",
+        (
+            prop_oneof![
+                Just("conversation_threads".to_owned()),
+                Just("runs".to_owned()),
+                Just("src_artifacts".to_owned()),
+            ],
+            any::<bool>(),
+            proptest::collection::vec(any::<u8>(), 0..256),
+        ),
+        |(collection, pre_sealed, raw_bytes)| {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+            let mut doc = json!({"data": b64});
+            if pre_sealed {
+                doc["sha256"] = json!("preset-sha");
+            }
+            let sealed = store::seal_src_artifact(&collection, &doc)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            if collection == "src_artifacts" && !pre_sealed {
+                prop_assert!(matches!(sealed, std::borrow::Cow::Owned(_)));
+                let expected = format!("{:x}", Sha256::digest(&raw_bytes));
+                prop_assert_eq!(sealed["sha256"].as_str(), Some(expected.as_str()));
+                prop_assert_eq!(sealed["integrity_version"].as_i64(), Some(1));
+            } else {
+                prop_assert!(matches!(sealed, std::borrow::Cow::Borrowed(_)));
+                prop_assert!(std::ptr::eq(sealed.as_ref(), &doc));
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "activity_hub_and_receipt_cache_byte_budgets",
+        (
+            proptest::collection::vec((0usize..20, 0usize..6, 2usize..=4), 24..40),
+            proptest::collection::vec((0usize..120, 1usize..=128), 32..96),
+        ),
+        |(shots, receipts)| {
+            let hub = activity::Hub::default();
+            for (idx, (tid_n, key_n, mib)) in shots.into_iter().enumerate() {
+                let mut png = Vec::with_capacity(mib * 1024 * 1024);
+                png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                png.resize(mib * 1024 * 1024, (idx & 0xff) as u8);
+                let ok = hub.record_picture(
+                    &format!("t-{tid_n}"),
+                    "turn-1",
+                    &format!("browser:{key_n}"),
+                    "browser",
+                    png,
+                );
+                prop_assert!(ok);
+                prop_assert!(hub.total_bytes() <= activity::MAX_TOTAL_BYTES);
+            }
+
+            let mut cache = ControlReceiptCache::default();
+            for (idx, (k_idx, kib)) in receipts.into_iter().enumerate() {
+                let payload = json!({
+                    "seq": idx,
+                    "blob": "R".repeat(kib * 1024),
+                });
+                cache.insert(format!("rcpt-{k_idx}"), payload);
+                prop_assert!(cache.len() <= ControlReceiptCache::MAX_ENTRIES);
+                prop_assert!(cache.total_bytes() <= ControlReceiptCache::MAX_TOTAL_BYTES);
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "run_registry_idle_handle_eviction",
+        (26usize..=44, 1usize..=4),
+        |(total_runs, active_subscribers)| {
+            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(dir.path().join("runs-evict.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(dir.path()))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = muteki_server::AppState::new(store);
+            let mut active_rxs = Vec::new();
+            for i in 0..total_runs {
+                let run_id = format!("run-{i}");
+                state
+                    .store
+                    .put("runs", &run_id, &json!({"run_id": run_id, "running": false, "status": "finished"}))
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let h = state.runs.handle(&state, &run_id);
+                if i < active_subscribers {
+                    active_rxs.push(h.bus.subscribe());
+                }
+                drop(h);
+            }
+            state
+                .runs
+                .evict_idle_handles(runs::MAX_IDLE_RUN_HANDLES, 0);
+            let count = state.runs.handle_count();
+            prop_assert!(count <= runs::MAX_IDLE_RUN_HANDLES + active_subscribers);
+            prop_assert!(count >= active_subscribers);
+            let reloaded = state.runs.handle(&state, "run-0");
+            prop_assert!(reloaded.bus.receiver_count() >= 1);
+            drop(active_rxs);
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let queue_field_strategy = || {
+        prop_oneof![
+            Just(None),
+            Just(Some(Value::Null)),
+            Just(Some(json!("corrupt"))),
+            Just(Some(json!(123))),
+            Just(Some(json!([{"name": "a.png"}]))),
+        ]
+    };
+    let res = run_prop(
+        "conversation_view_queue_arrays_normalized",
+        proptest::collection::vec((queue_field_strategy(), queue_field_strategy()), 0..=6),
+        |specs| {
+            let items: Vec<Value> = specs
+                .iter()
+                .enumerate()
+                .map(|(idx, (attachments, capability_refs))| {
+                    let mut row = json!({
+                        "queue_id": format!("q-{idx}"),
+                        "thread_id": "t-prop",
+                        "origin": "user",
+                        "text": format!("msg-{idx}"),
+                        "status": "queued",
+                    });
+                    if let Some(obj) = row.as_object_mut() {
+                        if let Some(att) = attachments {
+                            obj.insert("attachments".into(), att.clone());
+                        }
+                        if let Some(caps) = capability_refs {
+                            obj.insert("capability_refs".into(), caps.clone());
+                        }
+                    }
+                    row
+                })
+                .collect();
+            let doc = json!({
+                "thread": { "thread_id": "t-prop", "state": {} },
+                "runtime": {},
+                "messages": [],
+                "turns": [],
+                "artifacts": [],
+                "tools": [],
+                "queue": items,
+            });
+            for projected in [
+                conversation_view::timeline(&doc, 50),
+                conversation_view::snapshot(&doc),
+            ] {
+                let queue = projected["queue"]
+                    .as_array()
+                    .ok_or_else(|| TestCaseError::fail("queue must be an array"))?;
+                prop_assert_eq!(queue.len(), specs.len());
+                for (row, (attachments, capability_refs)) in queue.iter().zip(specs.iter()) {
+                    prop_assert!(row["attachments"].is_array());
+                    prop_assert!(row["capability_refs"].is_array());
+                    match attachments {
+                        Some(v) if v.is_array() => prop_assert_eq!(&row["attachments"], v),
+                        _ => prop_assert_eq!(&row["attachments"], &json!([])),
+                    }
+                    match capability_refs {
+                        Some(v) if v.is_array() => prop_assert_eq!(&row["capability_refs"], v),
+                        _ => prop_assert_eq!(&row["capability_refs"], &json!([])),
+                    }
+                }
+            }
             Ok(())
         },
     );

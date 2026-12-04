@@ -8,4 +8,4 @@ RUN mkdir -p /opt/muteki && tar -xzf /tmp/release.tar.gz -C /opt/muteki --strip-
 WORKDIR /opt/muteki
 ENV MUTEKI_UI_HOST=0.0.0.0 MUTEKI_DEPLOYMENT_MODE=compose
 EXPOSE 3101
-ENTRYPOINT ["/opt/muteki/bin/node", "/opt/muteki/launcher.mjs", "web"]
+ENTRYPOINT ["/opt/muteki/bin/muteki-server", "web"]

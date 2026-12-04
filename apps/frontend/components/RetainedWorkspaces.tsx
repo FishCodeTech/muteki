@@ -1,7 +1,7 @@
 "use client";
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
 import { ConversationChromeContext, useConversationChrome } from "@/components/conversationChrome";
 import { useDesktopChrome } from "@/components/DesktopConnection";
 import { RetainedOverlayScope } from "@muteki/ui";

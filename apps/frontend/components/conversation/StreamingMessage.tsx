@@ -16,6 +16,7 @@ import {
   CopyMessageButton,
   MessageActionBar,
   MessageActionButton,
+  MessageVersionSwitcher,
   messageDeepLink,
 } from "@/components/chat/timeline/MessageActions";
 import type { ResourceLinkTarget } from "@/lib/resourcePreview";
@@ -32,16 +33,23 @@ export interface Citation {
 
 export type MessageViewMode = "rendered" | "source";
 
+export interface MessageVersionControl {
+  index: number;
+  count: number;
+  onSelect: (index: number) => void;
+  disabled?: boolean;
+}
+
 export interface StreamingTextProps {
   text: string;
   isStreaming?: boolean;
+  restoreKey?: object | true;
   citations?: Citation[];
   onCopy?: () => void;
   onRetry?: () => void;
   onFork?: () => void;
   onRewind?: () => void;
-  rewindDisabled?: boolean;
-  rewindTitle?: string;
+  versions?: MessageVersionControl;
   showActions?: boolean;
   actionsDisabled?: boolean;
   className?: string;
@@ -60,8 +68,7 @@ export interface StreamingTextActionsProps {
   onRetry?: () => void;
   onFork?: () => void;
   onRewind?: () => void;
-  rewindDisabled?: boolean;
-  rewindTitle?: string;
+  versions?: MessageVersionControl;
   disabled?: boolean;
   showCopy?: boolean;
   viewMode?: MessageViewMode;
@@ -74,22 +81,23 @@ export interface StreamingTextActionsProps {
 }
 
 function StreamingTextMenuItems({
-  text = "", onCopy, onRetry, onFork, onRewind, rewindDisabled = true, rewindTitle,
+  text = "", onCopy, onRetry, onFork, onRewind,
   disabled = false, viewMode = "rendered", onToggleViewMode, showViewModeToggle, messageId,
-}: StreamingTextActionsProps) {
+  complete = false,
+}: StreamingTextActionsProps & { complete?: boolean }) {
   const { copy } = useCopy();
   return <>
-    <MenuItem icon="copy" onSelect={() => { if (onCopy) onCopy(); else void copy(text); }}>复制回复</MenuItem>
+    {complete ? <MenuItem icon="copy" onSelect={() => { if (onCopy) onCopy(); else void copy(text); }}>复制回复</MenuItem> : null}
     {messageId ? <MenuItem icon="link" onSelect={() => {
       void copy(messageDeepLink(messageId)).then((ok) => { if (ok) toast({ title: "已复制消息链接", tone: "success" }); });
     }}>复制消息链接</MenuItem> : null}
     {showViewModeToggle && onToggleViewMode ? <MenuItem icon={viewMode === "rendered" ? "code" : "eye"} onSelect={onToggleViewMode}>
       {viewMode === "rendered" ? "查看 Markdown 原文" : "查看渲染结果"}
     </MenuItem> : null}
-    {onRetry || onFork || onRewind ? <MenuSeparator /> : null}
-    {onRetry ? <MenuItem icon="retry" disabled={disabled} onSelect={onRetry}>重新生成</MenuItem> : null}
-    {onFork ? <MenuItem icon="gitFork" disabled={disabled} onSelect={onFork}>从此处分叉对话</MenuItem> : null}
-    {onRewind ? <MenuItem icon="undo" disabled={disabled || rewindDisabled} description={disabled || rewindDisabled ? rewindTitle || "原生回退不可用" : undefined} onSelect={onRewind}>回退到此处</MenuItem> : null}
+    {(complete && (onRetry || onFork)) || onRewind ? <MenuSeparator /> : null}
+    {complete && onRetry ? <MenuItem icon="retry" disabled={disabled} onSelect={onRetry}>重新生成</MenuItem> : null}
+    {complete && onFork ? <MenuItem icon="gitFork" disabled={disabled} onSelect={onFork}>从这里分叉</MenuItem> : null}
+    {onRewind ? <MenuItem icon="undo" disabled={disabled} onSelect={onRewind}>回退到这里</MenuItem> : null}
   </>;
 }
 
@@ -99,8 +107,7 @@ function StreamingTextActions({
   onRetry,
   onFork,
   onRewind,
-  rewindDisabled = true,
-  rewindTitle = "",
+  versions,
   disabled = false,
   showCopy = true,
   viewMode = "rendered",
@@ -111,27 +118,27 @@ function StreamingTextActions({
   meta,
   pinned = false,
 }: StreamingTextActionsProps) {
-  const hasMore = Boolean(onRewind || onFork || messageId || (showViewModeToggle && onToggleViewMode));
+  const hasMore = Boolean(onRewind || messageId || (showViewModeToggle && onToggleViewMode));
   return (
     <MessageActionBar className={className} meta={meta} pinned={pinned}>
-      {showCopy ? (
-        onCopy ? (
-          <MessageActionButton icon="copy" label="复制回复" onClick={onCopy} disabled={disabled} />
-        ) : (
-          <CopyMessageButton text={text} label="复制回复" disabled={disabled} />
-        )
-      ) : null}
+      {showCopy ? <CopyMessageButton text={text} label="复制回复" disabled={disabled} onCopy={onCopy} testId="message-copy" /> : null}
       {onRetry ? (
         <MessageActionButton icon="retry" label="重新生成" onClick={onRetry} disabled={disabled} testId="c11-retry" />
       ) : null}
+      {onFork ? (
+        <MessageActionButton icon="gitFork" label="从这里分叉" onClick={onFork} disabled={disabled} testId="message-fork" />
+      ) : null}
       {hasMore ? (
         <Menu
-          placement="bottom-start"
+          placement="top-start"
           ariaLabel="更多消息操作"
           trigger={<IconButton icon="more" label="更多消息操作" size="sm" className="size-7 rounded-lg" />}
         >
-          <StreamingTextMenuItems {...{ text, onCopy, onRetry, onFork, onRewind, rewindDisabled, rewindTitle, disabled, viewMode, onToggleViewMode, showViewModeToggle, messageId }} />
+          <StreamingTextMenuItems {...{ text, onCopy, onRetry, onFork, onRewind, disabled, viewMode, onToggleViewMode, showViewModeToggle, messageId }} />
         </Menu>
+      ) : null}
+      {versions && versions.count > 1 ? (
+        <MessageVersionSwitcher index={versions.index} count={versions.count} onSelect={versions.onSelect} disabled={versions.disabled} />
       ) : null}
     </MessageActionBar>
   );
@@ -140,13 +147,13 @@ function StreamingTextActions({
 export function StreamingText({
   text,
   isStreaming = false,
+  restoreKey,
   citations = [],
   onCopy,
   onRetry,
   onFork,
   onRewind,
-  rewindDisabled = true,
-  rewindTitle,
+  versions,
   showActions = true,
   actionsDisabled = false,
   className = "",
@@ -164,7 +171,7 @@ export function StreamingText({
   const toggleViewMode = useCallback(() => {
     setViewMode((current) => (current === "rendered" ? "source" : "rendered"));
   }, []);
-  const shownText = useSmoothText(text, isStreaming);
+  const shownText = useSmoothText(text, isStreaming, restoreKey);
   const revealing = isStreaming || shownText.length < text.length;
   const streamed = useEver(isStreaming);
   const hasText = Boolean(text.trim());
@@ -188,7 +195,7 @@ export function StreamingText({
             {text}
           </pre>
         ) : (
-          <ChatMarkdown text={shownText} streaming={revealing} threadId={threadId} messageId={visualizationMessageId ?? messageId} visualizationSources={visualizationSources} onResourceLink={onResourceLink} />
+          <ChatMarkdown text={shownText} streaming={revealing} animateWords={!restoreKey} threadId={threadId} messageId={visualizationMessageId ?? messageId} visualizationSources={visualizationSources} onResourceLink={onResourceLink} />
         )}
       </div>
 
@@ -200,7 +207,7 @@ export function StreamingText({
             onClick={() => setSourcesOpen((current) => !current)}
             className="cx-press inline-flex h-7 w-fit items-center gap-1.5 rounded-full border border-cx-border px-2.5 text-cx-xs font-medium text-cx-fg-2 hover:bg-cx-hover hover:text-cx-fg"
           >
-            <Icon name="book" size={13} />
+            <Icon name="book" size={14} />
             {citations.length} 个参考来源
             <Icon name="chevronDown" size={12} className={cn("transition-transform duration-150", sourcesOpen && "rotate-180")} />
           </button>
@@ -223,7 +230,7 @@ export function StreamingText({
       ) : null}
 
       {hasText && showMessageActions ? contextMenu.render(
-        <StreamingTextMenuItems {...{ text, onCopy, onRetry, onFork, onRewind, rewindDisabled, rewindTitle, messageId, viewMode }} disabled={actionsDisabled} onToggleViewMode={toggleViewMode} showViewModeToggle />,
+        <StreamingTextMenuItems {...{ text, onCopy, onRetry, onFork, onRewind, messageId, viewMode }} complete disabled={actionsDisabled} onToggleViewMode={toggleViewMode} showViewModeToggle />,
         "助手消息操作",
       ) : null}
       {hasText && showMessageActions ? (
@@ -233,8 +240,7 @@ export function StreamingText({
           onRetry={onRetry}
           onFork={onFork}
           onRewind={onRewind}
-          rewindDisabled={rewindDisabled}
-          rewindTitle={rewindTitle}
+          versions={versions}
           disabled={actionsDisabled}
           viewMode={viewMode}
           onToggleViewMode={toggleViewMode}

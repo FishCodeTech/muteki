@@ -167,7 +167,7 @@ export function Dialog({
           <div className={cn("flex shrink-0 items-start gap-3 px-6 pt-5", children ? "pb-1" : "pb-2")}>
             {glyph ? (
               <span className={cn("grid size-9 shrink-0 place-items-center rounded-[10px]", TONE_ICON[tone])}>
-                <Icon name={glyph} size={18} />
+                <Icon name={glyph} size={16} />
               </span>
             ) : null}
             <div className={cn("min-w-0 flex-1", glyph && "pt-0.5")}>

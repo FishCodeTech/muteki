@@ -1,5 +1,7 @@
 [build]
 target-dir = ".cache/target"
+build-dir = "{cargo-cache-home}/muteki/worktrees/{workspace-path-hash}/build"
+rustc-wrapper = "scripts/muteki-sccache.sh"
 jobs = 4
 
 [env]

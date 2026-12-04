@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { cn } from "@/lib/cn";
 import { Icon } from "@muteki/ui";
 import { Button, Callout, Dialog, Spinner, StatusDot, type Tone } from "@muteki/ui";
+import { DisclosureChevron } from "@/components/chat/timeline/Disclosure";
 import { ElapsedTimer } from "@/components/chat/timeline/ElapsedTimer";
 import { ToolEntry } from "@/components/chat/timeline/ToolEntry";
 import { formatTurnDuration } from "@/components/chat/timeline/toolPresentation";
@@ -259,7 +260,7 @@ export function SubagentActivityPill({ active, total, onOpen }: { active: number
         <Spinner size={12} className="text-cx-accent" />
         <span className="truncate">{active} 个委派线程进行中</span>
         {total > active ? <span className="shrink-0 text-cx-fg-4">· 共 {total} 个</span> : null}
-        <Icon name="chevronRight" size={13} className="shrink-0 text-cx-fg-4" />
+        <Icon name="chevronRight" size={14} className="shrink-0 text-cx-fg-4" />
       </button>
     </div>
   );
@@ -390,7 +391,7 @@ function SubagentRow({
               disabled={agent.cancelRequested}
               onClick={() => onRequestCancel?.(agent)}
             >
-              <Icon name="stopCircle" size={13} />
+              <Icon name="stopCircle" size={14} />
             </button>
           ) : null}
           <button
@@ -399,7 +400,7 @@ function SubagentRow({
             aria-label={`查看 ${name} 详情`}
             onClick={() => onOpenDrawer(agentDrawerPayload(agent))}
           >
-            <Icon name="maximize" size={13} />
+            <Icon name="maximize" size={14} />
           </button>
         </span>
       </div>
@@ -542,7 +543,7 @@ export function ConversationSubagentGroup({
           {earliestRunningStart != null ? (
             <ElapsedTimer startMs={earliestRunningStart} className="shrink-0 text-cx-xs text-cx-fg-4" />
           ) : null}
-          <Icon name={open ? "chevronUp" : "chevronDown"} size={14} className="ml-auto shrink-0 text-cx-fg-4" />
+          <DisclosureChevron open={open} className="ml-auto text-cx-fg-4" />
         </button>
         {threadId ? (
           <button

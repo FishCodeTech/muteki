@@ -3,7 +3,7 @@
 
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { Button, Checkbox, Dialog, Input, Select, TextField } from "@muteki/ui";
 import { defaultRangeExtractor, useVirtualizer, type Range } from "@muteki/ui/engines/virtual";
 import { useMediaQuery } from "@/lib/useMediaQuery";

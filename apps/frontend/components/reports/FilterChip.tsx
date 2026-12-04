@@ -13,7 +13,7 @@ export function FilterChip({ label, removeLabel, onRemove }: { label: ReactNode;
         onClick={onRemove}
         className="grid size-4 shrink-0 place-items-center rounded hover:bg-[color-mix(in_srgb,var(--cx-accent)_16%,transparent)]"
       >
-        <Icon name="x" size={11} />
+        <Icon name="x" size={12} />
       </button>
     </span>
   );

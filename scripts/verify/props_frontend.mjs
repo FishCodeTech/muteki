@@ -39,11 +39,11 @@ function resolveTsFile(baseDir, specifier) {
   throw new Error(`Cannot resolve TypeScript module "${specifier}" from "${baseDir}"`);
 }
 
-function loadTsModule(filePath) {
+function loadTsModule(filePath, extraGlobals = null, cache = moduleCache) {
   const canonical = path.resolve(filePath);
-  if (moduleCache.has(canonical)) return moduleCache.get(canonical).exports;
+  if (cache.has(canonical)) return cache.get(canonical).exports;
   const mod = { exports: {} };
-  moduleCache.set(canonical, mod);
+  cache.set(canonical, mod);
   const source = fs.readFileSync(canonical, 'utf8');
   const transpiled = ts.transpileModule(source, {
     fileName: canonical,
@@ -57,7 +57,7 @@ function loadTsModule(filePath) {
 
   const localRequire = (specifier) => {
     const resolved = resolveTsFile(path.dirname(canonical), specifier);
-    if (resolved) return loadTsModule(resolved);
+    if (resolved) return loadTsModule(resolved, extraGlobals, cache);
     return req(specifier);
   };
   const context = {
@@ -83,10 +83,12 @@ function loadTsModule(filePath) {
     URL,
     URLSearchParams,
     TextEncoder,
+    TextDecoder,
     Uint8Array,
     Uint32Array,
     DataView,
     ArrayBuffer,
+    ...(extraGlobals || {}),
   };
   vm.runInNewContext(transpiled, context, { filename: canonical });
   return mod.exports;
@@ -145,6 +147,12 @@ const {
   undoSnapshotKey,
   undoStep,
 } = loadTsModule(path.join(frontendRoot, 'lib/composerUndoHistory.ts'));
+const {
+  hasUnreachableModelVariants,
+  modelVariantForParameter,
+  modelVariantSummary,
+} = loadTsModule(path.join(frontendRoot, 'lib/modelVariants.ts'));
+const { modelThinkingControls } = loadTsModule(path.join(frontendRoot, 'lib/modelReasoning.ts'));
 
 function runProp(name, arbitrary, predicate) {
   fc.assert(fc.property(arbitrary, predicate), { numRuns });
@@ -1937,5 +1945,761 @@ await fc.assert(
   { numRuns },
 );
 console.log(`PASS  [frontend-prop] folderArrangeQueue_serializes_rapid_moves_and_reconciles_baseline (${numRuns} runs)`);
+
+const notificationStorage = new Map();
+const mockStorage = Object.defineProperties({}, {
+  getItem: { value: (k) => (notificationStorage.has(k) ? notificationStorage.get(k) : null) },
+  setItem: { value: (k, v) => { notificationStorage.set(String(k), String(v)); } },
+  removeItem: { value: (k) => { notificationStorage.delete(String(k)); } },
+  clear: { value: () => { notificationStorage.clear(); } },
+});
+const mockWindow = {
+  localStorage: mockStorage,
+  location: { origin: 'http://127.0.0.1:8100' },
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() { return true; },
+  setTimeout,
+  clearTimeout,
+};
+const notifCache = new Map();
+const notifScope = loadTsModule(path.join(frontendRoot, 'lib/conversationStorageScope.ts'), { window: mockWindow, CustomEvent: class CustomEvent {} }, notifCache);
+const notifModule = loadTsModule(path.join(frontendRoot, 'lib/threadNotifications.ts'), { window: mockWindow, CustomEvent: class CustomEvent {} }, notifCache);
+
+assert.equal(notifModule.defaultNotificationPrefs().mode, 'notifications-and-sound');
+
+runProp(
+  'shouldSuppressDesktopNotification_requires_focus_or_native_visibility',
+  fc.record({
+    targetThreadId: fc.string({ minLength: 1, maxLength: 24 }),
+    otherIds: fc.array(fc.string({ minLength: 1, maxLength: 24 }), { maxLength: 4 }),
+    includeTargetInNative: fc.boolean(),
+    threadVisibleInShell: fc.boolean(),
+    windowFocused: fc.boolean(),
+  }),
+  ({ targetThreadId, otherIds, includeTargetInNative, threadVisibleInShell, windowFocused }) => {
+    const visibleThreadIds = includeTargetInNative
+      ? [...otherIds, targetThreadId]
+      : otherIds.filter((id) => id !== targetThreadId);
+    const suppressed = notifModule.shouldSuppressDesktopNotification({
+      targetThreadId,
+      visibleThreadIds,
+      threadVisibleInShell,
+      windowFocused,
+    });
+    const expected = includeTargetInNative || (windowFocused && threadVisibleInShell);
+    assert.equal(suppressed, expected);
+    if (!includeTargetInNative && !windowFocused) {
+      assert.equal(suppressed, false);
+    }
+  },
+);
+
+runProp(
+  'notificationPrefs_preserve_persisted_mode_across_scope_transitions',
+  fc.record({
+    scopeA: fc.stringMatching(/^svc-[a-z0-9]{1,8}:op$/),
+    scopeB: fc.stringMatching(/^svc-[a-z0-9]{1,8}:op$/),
+    modeA: fc.constantFrom('off', 'notifications', 'sound', 'notifications-and-sound'),
+    modeB: fc.constantFrom('off', 'notifications', 'sound', 'notifications-and-sound'),
+  }),
+  ({ scopeA, scopeB, modeA, modeB }) => {
+    notificationStorage.clear();
+    const seen = [];
+    const unsubscribe = notifModule.subscribeNotificationPrefs((prefs) => {
+      seen.push(prefs.mode);
+    });
+    try {
+      notifScope.setConversationStorageScope(scopeA);
+      notifModule.updateNotificationPrefs({ mode: modeA });
+      if (scopeB !== scopeA) {
+        notifScope.setConversationStorageScope(scopeB);
+        notifModule.updateNotificationPrefs({ mode: modeB });
+        notifScope.setConversationStorageScope('');
+        notifScope.setConversationStorageScope(scopeA);
+        assert.equal(notifModule.readNotificationPrefs().mode, modeA);
+        assert.equal(seen[seen.length - 1], modeA);
+      } else {
+        notifScope.setConversationStorageScope('');
+        notifScope.setConversationStorageScope(scopeA);
+        assert.equal(notifModule.readNotificationPrefs().mode, modeA);
+        assert.equal(seen[seen.length - 1], modeA);
+      }
+    } finally {
+      unsubscribe();
+      notifScope.setConversationStorageScope('');
+    }
+  },
+);
+
+const paneStorage = new Map();
+const paneWindow = {
+  localStorage: {
+    getItem: (k) => (paneStorage.has(k) ? paneStorage.get(k) : null),
+    setItem: (k, v) => { paneStorage.set(String(k), String(v)); },
+    removeItem: (k) => { paneStorage.delete(String(k)); },
+  },
+  history: { state: null, replaceState(state) { this.state = state; }, pushState(state) { this.state = state; } },
+  location: { origin: 'http://127.0.0.1:8100', href: 'http://127.0.0.1:8100/chat' },
+  addEventListener() {},
+  removeEventListener() {},
+  setTimeout,
+  clearTimeout,
+};
+const paneCache = new Map();
+const paneModule = loadTsModule(path.join(frontendRoot, 'lib/paneLayoutStore.ts'), { window: paneWindow, CustomEvent: class CustomEvent {}, setTimeout, clearTimeout }, paneCache);
+const paneThreadArb = fc.constantFrom('', 't-a', 't-b', 't-c', 't-d', 't-e', 't-f', 't-g');
+const paneTargetArb = fc.oneof(
+  paneThreadArb.map((threadId) => ({ threadId, search: '' })),
+  fc.constantFrom('d1', 'd2').map((draft) => ({ threadId: '', search: `draft=${draft}` })),
+  paneThreadArb.filter(Boolean).map((threadId) => ({ threadId, search: 'agent=sub-1' })),
+);
+const paneOpArb = fc.oneof(
+  fc.record({ op: fc.constant('split'), pick: fc.nat(8), axis: fc.constantFrom('horizontal', 'vertical'), target: fc.option(paneTargetArb, { nil: undefined }) }),
+  fc.record({ op: fc.constant('open'), pick: fc.nat(8), target: paneTargetArb }),
+  fc.record({ op: fc.constant('primary'), target: paneTargetArb }),
+  fc.record({ op: fc.constant('close'), pick: fc.nat(8) }),
+  fc.record({ op: fc.constant('closeOthers'), pick: fc.nat(8) }),
+  fc.record({ op: fc.constant('zoom'), pick: fc.nat(8) }),
+  fc.record({ op: fc.constant('focus'), dir: fc.constantFrom('prev', 'next') }),
+  fc.record({ op: fc.constant('ratio'), pick: fc.nat(8), ratio: fc.double({ min: -2, max: 3, noNaN: false }) }),
+  fc.record({ op: fc.constant('preset'), preset: fc.constantFrom('single', 'columns', 'one_beside_two', 'grid', 'spread_agents'), agents: fc.array(paneThreadArb, { maxLength: 7 }) }),
+);
+
+function paneSplitIds(node) {
+  return node.kind === 'leaf' ? [] : [node, ...paneSplitIds(node.first), ...paneSplitIds(node.second)];
+}
+
+function assertPaneInvariants(state) {
+  const leaves = paneModule.listPaneLeaves(state.root);
+  assert.ok(leaves.length >= 1 && leaves.length <= paneModule.MAX_PANES);
+  assert.equal(leaves.filter((leaf) => leaf.id === paneModule.PRIMARY_PANE_ID).length, 1);
+  assert.equal(new Set(leaves.map((leaf) => leaf.id)).size, leaves.length);
+  const keys = leaves.map((leaf) => paneModule.paneContentKey(leaf)).filter(Boolean);
+  assert.equal(new Set(keys).size, keys.length, 'a conversation or draft is shown in at most one pane');
+  for (const node of paneSplitIds(state.root)) assert.ok(node.ratio >= 0.05 && node.ratio <= 0.95);
+  assert.ok(leaves.some((leaf) => leaf.id === state.activePaneId));
+  if (state.zoomedPaneId !== null) assert.ok(leaves.some((leaf) => leaf.id === state.zoomedPaneId));
+}
+
+let paneWorkspaceSeq = 0;
+runProp(
+  'paneLayoutStore_ops_keep_unique_targets_bounded_ratios_and_stable_presets',
+  fc.array(paneOpArb, { minLength: 1, maxLength: 30 }),
+  (ops) => {
+    const store = paneModule.createPaneLayoutStore(`prop-${paneWorkspaceSeq += 1}`, { persist: false });
+    const pickLeaf = (pick) => {
+      const leaves = paneModule.listPaneLeaves(store.getSnapshot().root);
+      return leaves[pick % leaves.length];
+    };
+    for (const step of ops) {
+      if (step.op === 'split') store.splitPane(pickLeaf(step.pick).id, step.axis, step.target);
+      else if (step.op === 'open') store.openInPane(pickLeaf(step.pick).id, step.target);
+      else if (step.op === 'primary') store.setPrimaryTarget(step.target.threadId, paneModule.paneDraftId(step.target.search));
+      else if (step.op === 'close') store.closePane(pickLeaf(step.pick).id);
+      else if (step.op === 'closeOthers') {
+        const kept = pickLeaf(step.pick);
+        const promoted = store.closeOtherPanes(kept.id);
+        const only = paneModule.listPaneLeaves(store.getSnapshot().root);
+        assert.equal(only.length, 1);
+        assert.equal(only[0].id, paneModule.PRIMARY_PANE_ID);
+        if (kept.id !== paneModule.PRIMARY_PANE_ID) {
+          assert.equal(JSON.stringify(promoted), JSON.stringify({ threadId: kept.threadId, search: kept.search || '' }));
+          assert.equal(only[0].threadId, kept.threadId, 'the kept secondary conversation moves into the primary pane');
+        } else {
+          assert.equal(promoted, null);
+        }
+      } else if (step.op === 'zoom') store.toggleZoomPane(pickLeaf(step.pick).id);
+      else if (step.op === 'focus') store.focusDirection(step.dir);
+      else if (step.op === 'ratio') {
+        const splits = paneSplitIds(store.getSnapshot().root);
+        if (splits.length) store.setSplitRatio(splits[step.pick % splits.length].id, step.ratio);
+      } else if (step.op === 'preset') {
+        store.applyPreset(step.preset, step.agents);
+        const once = paneModule.listPaneLeaves(store.getSnapshot().root).map((leaf) => [leaf.id, leaf.threadId, leaf.search || '']);
+        store.applyPreset(step.preset, step.agents);
+        const twice = paneModule.listPaneLeaves(store.getSnapshot().root).map((leaf) => [leaf.id, leaf.threadId, leaf.search || '']);
+        assert.equal(JSON.stringify(twice), JSON.stringify(once), 're-applying a preset keeps pane ids and targets');
+      }
+      assertPaneInvariants(store.getSnapshot());
+    }
+  },
+);
+
+runProp(
+  'paneLayoutStore_persisted_layout_restores_after_cold_start',
+  fc.array(paneOpArb.filter((step) => step.op !== 'zoom'), { minLength: 1, maxLength: 20 }),
+  (ops) => {
+    paneStorage.clear();
+    const workspace = `cold-${paneWorkspaceSeq += 1}`;
+    const store = paneModule.createPaneLayoutStore(workspace);
+    for (const step of ops) {
+      const leaves = paneModule.listPaneLeaves(store.getSnapshot().root);
+      const leaf = leaves[(step.pick || 0) % leaves.length];
+      if (step.op === 'split') store.splitPane(leaf.id, step.axis, step.target);
+      else if (step.op === 'open') store.openInPane(leaf.id, step.target);
+      else if (step.op === 'close') store.closePane(leaf.id);
+      else if (step.op === 'preset') store.applyPreset(step.preset, step.agents);
+    }
+    store.flush();
+    const before = store.getSnapshot();
+    const restored = paneModule.createPaneLayoutStore(workspace).getSnapshot();
+    assert.equal(paneModule.serializePaneLayout(restored), paneModule.serializePaneLayout(before));
+    assertPaneInvariants(restored);
+  },
+);
+
+runProp(
+  'paneLayoutStore_rejects_malformed_or_duplicate_persisted_layouts',
+  fc.anything(),
+  (raw) => {
+    const parsed = paneModule.parsePaneLayout(raw);
+    if (parsed) assertPaneInvariants(parsed);
+  },
+);
+const visibleBridgeCalls = [];
+const visibleWindow = {
+  mutekiDesktop: { setVisibleThreads: async (ids) => { visibleBridgeCalls.push([...ids].sort()); } },
+  addEventListener() {},
+  removeEventListener() {},
+  location: { origin: 'http://127.0.0.1:8100', pathname: '/chat', search: '', hash: '' },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  setTimeout,
+  clearTimeout,
+};
+const visibleModule = loadTsModule(path.join(frontendRoot, 'lib/visibleThreads.ts'), { window: visibleWindow, CustomEvent: class CustomEvent {}, setTimeout, clearTimeout }, new Map());
+
+runProp(
+  'reportVisibleThread_keeps_thread_visible_until_last_instance_releases',
+  fc.array(fc.record({ thread: fc.constantFrom('t-a', 't-b', 't-c'), release: fc.nat(20) }), { minLength: 1, maxLength: 24 }),
+  (steps) => {
+    const open = [];
+    for (const step of steps) {
+      if (open.length && step.release % 3 === 0) {
+        const [entry] = open.splice(step.release % open.length, 1);
+        entry.release();
+        entry.release();
+      } else {
+        open.push({ thread: step.thread, release: visibleModule.reportVisibleThread(step.thread) });
+      }
+      const expected = [...new Set(open.map((entry) => entry.thread))].sort();
+      for (const thread of ['t-a', 't-b', 't-c']) {
+        assert.equal(visibleModule.isThreadVisibleInShell(thread), expected.includes(thread));
+      }
+      if (visibleBridgeCalls.length) assert.equal(JSON.stringify(visibleBridgeCalls[visibleBridgeCalls.length - 1]), JSON.stringify(expected));
+    }
+    for (const entry of open.splice(0)) entry.release();
+    assert.equal(JSON.stringify(visibleBridgeCalls[visibleBridgeCalls.length - 1]), '[]');
+  },
+);
+const { openableDelegatedThreadIds } = loadTsModule(path.join(frontendRoot, 'components/conversation/conversationAgentTree.ts'));
+
+runProp(
+  'openableDelegatedThreadIds_uses_mirror_thread_ids_and_skips_unopenable_native_agents',
+  fc.array(fc.record({
+    agent: fc.stringMatching(/^ag-[a-z0-9]{1,6}$/),
+    thread: fc.option(fc.stringMatching(/^th-[a-z0-9]{1,6}$/), { nil: null }),
+    origin: fc.option(fc.constantFrom('app_owned', 'native', 'codex_native', 'agy_native'), { nil: undefined }),
+  }), { maxLength: 8 }),
+  (nodes) => {
+    const view = {
+      thread: { thread_id: 'parent' },
+      turns: [],
+      state: { subagents: nodes.map((node) => ({ agent_id: node.agent, thread_id: node.thread, origin: node.origin, status: 'running' })) },
+    };
+    const ids = openableDelegatedThreadIds(view, 'parent');
+    const expected = [...new Set(nodes.map((node) => {
+      if (node.thread) return node.thread;
+      return node.origin && node.origin !== 'app_owned' ? '' : node.agent;
+    }).filter((id) => id && id !== 'parent'))];
+    assert.equal(JSON.stringify([...ids]), JSON.stringify(expected));
+  },
+);
+const {
+  docSections,
+  draftToReport,
+  normalizeSteps,
+  normalizeTemplateId,
+} = loadTsModule(path.join(frontendRoot, 'components/studio-prototype/real/reportDraftNormalize.ts'));
+
+runProp(
+  'src_report_draftToReport_normalizes_document_and_sections_defensively',
+  fc.record({
+    draftId: fc.stringMatching(/^draft-[a-z0-9-]{3,16}$/),
+    title: fc.stringMatching(/^[A-Za-z0-9\u4e00-\u9fff _-]{4,36}$/).filter((s) => s.trim().length > 0),
+    target: fc.constantFrom('https://www.example.com/search?s=1', 'https://api.example.com/v1/items'),
+    template: fc.constantFrom('generic-zh-v1', 'enterprise-src-v1', 'edusrc-v1', 'butian-v1', 'general_src'),
+    steps: fc.array(fc.stringMatching(/^[A-Za-z0-9\u4e00-\u9fff _-]{4,24}$/).filter((s) => s.trim().length > 0), { minLength: 1, maxLength: 4 }),
+    useDocumentEnvelope: fc.boolean(),
+    stepsAsString: fc.boolean(),
+  }),
+  ({ draftId, title, target, template, steps, useDocumentEnvelope, stepsAsString }) => {
+    const trimmedTitle = title.trim();
+    const cleanSteps = steps.map((s) => s.trim());
+    const rawSteps = stepsAsString
+      ? cleanSteps.map((s, idx) => `${idx + 1}) ${s}`).join(' ')
+      : cleanSteps.map((s, idx) => `${idx + 1}. ${s}`);
+    const body = {
+      title: trimmedTitle,
+      target,
+      scope_and_target: `授权范围 ${target}`,
+      attacker: '匿名外部访客',
+      overview: '输入未经转义直接进入 eval',
+      normal_behavior: '返回常规搜索结果',
+      actual_behavior: '页面执行任意脚本',
+      steps: rawSteps,
+      impact: '同源 DOM 与 Cookie 读写',
+      counter_evidence: '静态页不触发',
+      cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N = 6.1',
+      remediation: '使用安全转义替换 eval',
+      limitations: '仅验证主搜索页',
+      restoration: '只读请求无副作用',
+    };
+    const row = useDocumentEnvelope
+      ? { draft_id: draftId, template, document: body, revision: 1 }
+      : { draft_id: draftId, title: trimmedTitle, target, template_id: template, sections: body, revision: 1 };
+    const report = draftToReport(row, 'proj-test');
+    assert.equal(report.id, draftId);
+    assert.equal(report.title, trimmedTitle);
+    assert.equal(report.target, target);
+    assert.equal(report.templateId, normalizeTemplateId(template));
+    assert.equal(JSON.stringify([...report.sections.steps]), JSON.stringify(cleanSteps));
+    assert.equal(report.sections.preconditions, '匿名外部访客');
+    assert.equal(report.sections.mechanism, '输入未经转义直接进入 eval');
+    assert.ok(report.sections.normalVsActual.includes('页面执行任意脚本'));
+    assert.equal(report.sections.cvssVector, 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N');
+    assert.equal(report.sections.cvssScore, 6.1);
+    assert.ok(report.sections.limitations.includes('只读请求无副作用'));
+    assert.equal(JSON.stringify([...normalizeSteps(report.sections.steps)]), JSON.stringify(cleanSteps));
+    assert.equal(docSections(body).mechanism, '输入未经转义直接进入 eval');
+  },
+);
+
+const { resolveConversationRoute, shouldSkipNotificationNavigation } = loadTsModule(
+  path.join(frontendRoot, 'lib/threadRoute.ts'),
+);
+runProp(
+  'resolveConversationRoute_routes_src_and_chat_threads',
+  fc.record({
+    threadId: fc.stringMatching(/^thr-[a-z0-9]{1,6}(?: [a-z0-9]{1,4})?$/),
+    taskId: fc.stringMatching(/^task-[a-z0-9]{1,6}(?: [a-z0-9]{1,4})?$/),
+    rootThreadId: fc.stringMatching(/^root-[a-z0-9]{1,8}$/),
+    isSubagent: fc.boolean(),
+    preserveSubagentQuery: fc.boolean(),
+    existingQuery: fc.constantFrom('', '?workspace=findings', '?workspace=reports&ref=r1'),
+  }),
+  ({ threadId, taskId, rootThreadId, isSubagent, preserveSubagentQuery, existingQuery }) => {
+    const lineage = isSubagent ? { parent_thread_id: rootThreadId, root_thread_id: rootThreadId } : null;
+    const directSrc = resolveConversationRoute(
+      { thread_id: threadId, mode: 'src', src_task_id: taskId, lineage },
+      { preserveSubagentQuery },
+    );
+    const expectedBase = `/src/tasks/${encodeURIComponent(taskId)}`;
+    const expectedSrc = preserveSubagentQuery && isSubagent
+      ? `${expectedBase}?agent=${encodeURIComponent(threadId)}`
+      : expectedBase;
+    assert.equal(directSrc, expectedSrc);
+    assert.equal(directSrc.startsWith('/chat/'), false);
+
+    const fallbackSrc = resolveConversationRoute(
+      { thread_id: threadId, mode: 'src', src_task_id: null },
+      { fallbackThread: { mode: 'src', src_task_id: taskId } },
+    );
+    assert.equal(fallbackSrc, expectedBase);
+
+    const unresolvedSrc = resolveConversationRoute({ thread_id: threadId, mode: 'src', src_task_id: null });
+    assert.equal(unresolvedSrc, '/src');
+    assert.equal(unresolvedSrc.startsWith('/chat/'), false);
+
+    const normalChat = resolveConversationRoute({ thread_id: threadId, mode: 'conversation', src_task_id: null });
+    assert.equal(normalChat, `/chat/${encodeURIComponent(threadId)}`);
+
+    assert.equal(
+      shouldSkipNotificationNavigation(expectedBase, `${expectedBase}${existingQuery}`, expectedBase),
+      true,
+    );
+    assert.equal(
+      shouldSkipNotificationNavigation('/chat', '/chat', expectedBase),
+      false,
+    );
+  },
+);
+
+const { appOrigin, resolveAppUrl, isSameAppOrigin } = loadTsModule(
+  path.join(frontendRoot, 'lib/appOrigin.ts'),
+);
+
+runProp(
+  'appOrigin_and_resolveAppUrl_handle_muteki_app_and_http_origins',
+  fc.record({
+    host: fc.stringMatching(/^[a-z0-9][a-z0-9-]{0,10}$/),
+    port: fc.option(fc.integer({ min: 1024, max: 65535 }), { nil: undefined }),
+    scheme: fc.constantFrom('muteki-app', 'http', 'https'),
+    pathSeg: fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/),
+    queryVal: fc.stringMatching(/^[a-zA-Z0-9_-]{0,10}$/),
+    hashSeg: fc.stringMatching(/^[a-zA-Z0-9_-]{0,8}$/),
+  }),
+  ({ host, port, scheme, pathSeg, queryVal, hashSeg }) => {
+    const authority = scheme === 'muteki-app' ? host : (port ? `${host}.local:${port}` : `${host}.local`);
+    const expectedOrigin = `${scheme}://${authority}`;
+    const fullUrl = `${expectedOrigin}/${pathSeg}${queryVal ? `?q=${queryVal}` : ''}${hashSeg ? `#${hashSeg}` : ''}`;
+    assert.equal(appOrigin(fullUrl), expectedOrigin);
+    assert.notEqual(appOrigin(fullUrl), 'null');
+
+    const relHref = `/${pathSeg}/nested${queryVal ? `?q=${queryVal}` : ''}${hashSeg ? `#${hashSeg}` : ''}`;
+    const resolved = resolveAppUrl(relHref, fullUrl);
+    assert.equal(appOrigin(resolved), expectedOrigin);
+    assert.equal(resolved.pathname, `/${pathSeg}/nested`);
+    assert.equal(isSameAppOrigin(relHref, fullUrl), true);
+    assert.equal(isSameAppOrigin(resolved, fullUrl), true);
+
+    const otherOrigin = `${scheme === 'https' ? 'http' : 'https'}://other-${host}.example`;
+    assert.equal(isSameAppOrigin(`${otherOrigin}/${pathSeg}`, fullUrl), false);
+    if (scheme === 'muteki-app') {
+      assert.equal(isSameAppOrigin(`muteki-app://${host}-other/${pathSeg}`, fullUrl), false);
+    }
+    assert.equal(isSameAppOrigin('about:blank', fullUrl), false);
+  },
+);
+
+const {
+  FRAME_TYPE,
+  OP_KIND,
+  PATH_PREFIX_TOKENS,
+  STATIC_HEADER_NAMES,
+  STATIC_HEADER_VALUES,
+  encodePreface,
+  decodePreface,
+  encodeVarint,
+  decodeVarint,
+  encodeFrame,
+  decodeFrame,
+  encodeHello,
+  decodeHello,
+  encodeGoAway,
+  decodeGoAway,
+  encodeReset,
+  decodeReset,
+  encodeAuthUpdate,
+  decodeAuthUpdate,
+  encodeOpenReq,
+  decodeOpenReq,
+  encodeOpenRes,
+  decodeOpenRes,
+} = loadTsModule(path.join(frontendRoot, 'lib/channelClient.ts'));
+
+const headerNameArb = fc.oneof(
+  fc.constantFrom(...STATIC_HEADER_NAMES),
+  fc.stringMatching(/^x-[a-z0-9-]{1,16}$/),
+);
+
+const headerValueArb = fc.oneof(
+  fc.constantFrom(...STATIC_HEADER_VALUES),
+  fc.string({ maxLength: 32 }),
+);
+
+const pathArb = fc.oneof(
+  fc.tuple(
+    fc.constantFrom(...PATH_PREFIX_TOKENS.map(([, p]) => p)),
+    fc.stringMatching(/^[a-zA-Z0-9_/?=&.-]{0,40}$/),
+  ).map(([p, s]) => `${p}${s}`),
+  fc.stringMatching(/^\/[a-zA-Z0-9_/?=&.-]{0,40}$/),
+);
+
+runProp(
+  'mtp1_frame_and_open_req_res_roundtrip',
+  fc.record({
+    caps: fc.integer({ min: 0, max: 0xffff }),
+    varintVal: fc.integer({ min: 0, max: 0x7fffffff }),
+    frameType: fc.constantFrom(
+      FRAME_TYPE.HELLO,
+      FRAME_TYPE.PING,
+      FRAME_TYPE.PONG,
+      FRAME_TYPE.GOAWAY,
+      FRAME_TYPE.WINDOW_UPDATE,
+      FRAME_TYPE.OPEN_REQ,
+      FRAME_TYPE.OPEN_RES,
+      FRAME_TYPE.DATA,
+      FRAME_TYPE.RESET,
+      FRAME_TYPE.AUTH_UPDATE,
+    ),
+    flags: fc.integer({ min: 0, max: 0xff }),
+    streamId: fc.integer({ min: 0, max: 0xffffffff }),
+    rawBytes: fc.uint8Array({ maxLength: 256 }),
+    opKind: fc.constantFrom(OP_KIND.RPC, OP_KIND.EVENT_STREAM, OP_KIND.DUPLEX_STREAM),
+    method: fc.constantFrom('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'MKCOL'),
+    pathAndQuery: pathArb,
+    headers: fc.array(fc.tuple(headerNameArb, headerValueArb), { maxLength: 10 }),
+    status: fc.integer({ min: 100, max: 599 }),
+    token: fc.option(fc.string({ maxLength: 40 }), { nil: null }),
+    peerLabel: fc.string({ maxLength: 24 }),
+    reason: fc.string({ maxLength: 40 }),
+  }),
+  ({
+    caps,
+    varintVal,
+    frameType,
+    flags,
+    streamId,
+    rawBytes,
+    opKind,
+    method,
+    pathAndQuery,
+    headers,
+    status,
+    token,
+    peerLabel,
+    reason,
+  }) => {
+    const preface = decodePreface(encodePreface(caps));
+    assert.equal(preface.version, 1);
+    assert.equal(preface.caps, caps);
+
+    const vBytes = encodeVarint(varintVal);
+    const vDec = decodeVarint(vBytes, 0);
+    assert.equal(vDec.value, varintVal);
+    assert.equal(vDec.nextOffset, vBytes.length);
+
+    const wireFrame = encodeFrame({ frameType, flags, streamId, payload: rawBytes });
+    const partial = decodeFrame(wireFrame.subarray(0, Math.max(0, wireFrame.length - 1)), 0);
+    if (wireFrame.length > 0) assert.equal(partial, null);
+    const decodedFrame = decodeFrame(wireFrame, 0);
+    assert.ok(decodedFrame);
+    assert.equal(decodedFrame.nextOffset, wireFrame.length);
+    assert.equal(decodedFrame.frame.frameType, frameType);
+    assert.equal(decodedFrame.frame.flags, flags);
+    assert.equal(decodedFrame.frame.streamId, streamId);
+    assert.deepEqual(Array.from(decodedFrame.frame.payload), Array.from(rawBytes));
+
+    const req = { opKind, method, pathAndQuery, headers, body: rawBytes };
+    const reqRoundtrip = decodeOpenReq(encodeOpenReq(req));
+    assert.equal(reqRoundtrip.opKind, req.opKind);
+    assert.equal(reqRoundtrip.method, req.method);
+    assert.equal(reqRoundtrip.pathAndQuery, req.pathAndQuery);
+    assert.equal(JSON.stringify([...reqRoundtrip.headers]), JSON.stringify(headers));
+    assert.deepEqual(Array.from(reqRoundtrip.body), Array.from(rawBytes));
+
+    const res = { status, headers, body: rawBytes };
+    const resRoundtrip = decodeOpenRes(encodeOpenRes(res));
+    assert.equal(resRoundtrip.status, res.status);
+    assert.equal(JSON.stringify([...resRoundtrip.headers]), JSON.stringify(headers));
+    assert.deepEqual(Array.from(resRoundtrip.body), Array.from(rawBytes));
+
+    const hello = {
+      flags: caps,
+      maxFrameSize: 16 * 1024 * 1024,
+      initStreamWin: 2 * 1024 * 1024,
+      initConnWin: 8 * 1024 * 1024,
+      authToken: token,
+      desktopControlToken: token,
+      peerLabel,
+    };
+    const helloDec = decodeHello(encodeHello(hello));
+    assert.equal(helloDec.flags, hello.flags);
+    assert.equal(helloDec.maxFrameSize, hello.maxFrameSize);
+    assert.equal(helloDec.initStreamWin, hello.initStreamWin);
+    assert.equal(helloDec.initConnWin, hello.initConnWin);
+    assert.equal(helloDec.authToken, hello.authToken);
+    assert.equal(helloDec.desktopControlToken, hello.desktopControlToken);
+    assert.equal(helloDec.peerLabel, hello.peerLabel);
+
+    const goAway = decodeGoAway(encodeGoAway(streamId, 42, reason));
+    assert.equal(goAway.lastStreamId, streamId);
+    assert.equal(goAway.code, 42);
+    assert.equal(goAway.reason, reason);
+
+    const reset = decodeReset(encodeReset(7, reason));
+    assert.equal(reset.code, 7);
+    assert.equal(reset.message, reason);
+
+    assert.equal(decodeAuthUpdate(encodeAuthUpdate(token)), token);
+  },
+);
+
+const {
+  describeCommand,
+  toolActivityRows,
+  countActivity,
+  summarizeToolActivity,
+  mergeRepeatedReads,
+  formatTurnHeader,
+} = loadTsModule(path.join(frontendRoot, 'components/chat/timeline/toolPresentation.ts'));
+
+runProp(
+  'describeCommand_total_and_consistent_for_arbitrary_input',
+  fc.oneof(fc.string({ maxLength: 120 }), fc.stringMatching(/^[a-z0-9 .\/|&;>"'\-]{0,80}$/)),
+  (command) => {
+    const info = describeCommand(command);
+    assert.ok(['search', 'list', 'read', 'query', 'run'].includes(info.intent));
+    assert.equal(typeof info.target, 'string');
+    if (info.explore) assert.ok(['search', 'list', 'read'].includes(info.intent));
+    if (info.intent === 'run') assert.equal(info.explore, false);
+  },
+);
+
+for (const [command, expected] of [
+  ['rg -n "core\\.tool\\.progress" crates/', { intent: 'search', target: 'core\\.tool\\.progress', detail: 'crates/', explore: true }],
+  ['grep -rn subagent crates/ apps/ | head -20', { intent: 'search', target: 'subagent', detail: 'crates/, apps/', explore: true }],
+  ['cd /repo && cat src/agy.rs', { intent: 'read', target: 'agy.rs', explore: true }],
+  ["sed -n '1,40p' crates/server/src/agy.rs", { intent: 'read', target: 'agy.rs', explore: true }],
+  ['ls -la crates', { intent: 'list', target: 'crates', explore: true }],
+  ['find . -name "*.rs"', { intent: 'list', target: '.', detail: '*.rs', explore: true }],
+  ['sqlite3 /data/muteki.sqlite "select count(*) from chat_events"', { intent: 'query', target: 'muteki.sqlite', explore: false }],
+  ['git status', { intent: 'run', target: 'git status', explore: false }],
+  ['/bin/zsh -lc "cargo test -p muteki-server"', { intent: 'run', target: 'cargo test -p muteki-server', explore: false }],
+  ['rg foo | python3 -c "print(1)"', { intent: 'run', explore: false }],
+  ['cat a.txt > b.txt', { intent: 'run', explore: false }],
+  ['sed -i s/a/b/ file.txt', { intent: 'run', explore: false }],
+]) {
+  const info = describeCommand(command);
+  for (const [key, value] of Object.entries(expected)) assert.equal(info[key], value, `${command} -> ${key}`);
+}
+console.log('PASS  [frontend-prop] describeCommand_classifies_common_shell_commands');
+
+const readTool = (id, path, status = 'completed') => ({
+  id, name: 'read_file', title: 'read', kind: 'read', status, argsSummary: JSON.stringify({ path }), outputSummary: '',
+});
+const shellTool = (id, command, status = 'completed') => ({
+  id, name: 'bash', title: 'bash', kind: 'execute', status, argsSummary: JSON.stringify({ command }), outputSummary: '',
+});
+
+runProp(
+  'toolActivity_merges_repeated_reads_and_counts_distinct_targets',
+  fc.record({
+    reads: fc.array(fc.constantFrom('a/agy.rs', 'b/mod.rs', 'c/lib.rs'), { minLength: 1, maxLength: 12 }),
+    commands: fc.integer({ min: 0, max: 5 }),
+  }),
+  ({ reads, commands }) => {
+    const toolList = [
+      ...reads.map((file, index) => readTool(`r${index}`, file)),
+      ...Array.from({ length: commands }, (_, index) => shellTool(`c${index}`, `git log -${index + 1}`)),
+    ];
+    const entries = mergeRepeatedReads(toolList.flatMap((tool) => toolActivityRows(tool).map((row) => ({ row, tool }))));
+    const distinct = new Set(reads).size;
+    assert.equal(entries.length, distinct + commands);
+    assert.equal(entries.reduce((sum, entry) => sum + entry.tools.length, 0), toolList.length);
+    const counts = countActivity(entries.map((entry) => entry.row));
+    assert.equal(counts.explore, distinct);
+    assert.equal(counts.command, commands);
+    const summary = summarizeToolActivity(entries.map((entry) => entry.row));
+    assert.ok(summary.startsWith('已'));
+    assert.equal(summary.includes('条命令'), commands > 0);
+    assert.ok(summarizeToolActivity(entries.map((entry) => entry.row), true).startsWith('正在'));
+  },
+);
+
+runProp(
+  'formatTurnHeader_omits_zero_parts_and_keeps_status_words',
+  fc.record({
+    status: fc.constantFrom('completed', 'failed', 'cancelled', 'interrupted'),
+    ms: fc.option(fc.integer({ min: 0, max: 7_200_000 }), { nil: undefined }),
+    explore: fc.integer({ min: 0, max: 40 }),
+    command: fc.integer({ min: 0, max: 40 }),
+    agents: fc.integer({ min: 0, max: 8 }),
+  }),
+  ({ status, ms, explore, command, agents }) => {
+    const label = formatTurnHeader(status, ms, { explore, command, agents });
+    assert.equal(label.includes('探索'), explore > 0);
+    assert.equal(label.includes('条命令'), command > 0);
+    assert.equal(label.includes('个子代理'), agents > 0);
+    const lead = { failed: '执行失败', cancelled: '已取消', interrupted: '已中断' }[status];
+    if (lead) assert.ok(label.startsWith(lead));
+    else assert.ok(label.startsWith(ms == null ? '工作过程' : '已工作'));
+  },
+);
+
+const { groupWork, liveThoughtLine } = loadTsModule(path.join(frontendRoot, 'components/conversation/turnWorkGroups.ts'));
+
+runProp(
+  'groupWork_keeps_order_and_splits_only_at_other_units',
+  fc.array(fc.constantFrom('thinking', 'tools', 'narration', 'compaction'), { maxLength: 40 }),
+  (kinds) => {
+    const units = kinds.map((kind, index) => {
+      if (kind === 'thinking') return { kind, key: `u${index}`, segments: [{ id: index }] };
+      if (kind === 'tools') return { kind, key: `u${index}`, tools: [{ id: index }] };
+      return { kind, key: `u${index}` };
+    });
+    const grouped = groupWork(units);
+    const flowIds = units.flatMap((unit) => (unit.kind === 'thinking' ? unit.segments.map((s) => s.id) : unit.kind === 'tools' ? unit.tools.map((t) => t.id) : []));
+    const groupedIds = grouped.flatMap((unit) => (unit.kind === 'work'
+      ? unit.parts.flatMap((part) => (part.kind === 'thinking' ? [part.segment.id] : part.tools.map((t) => t.id)))
+      : []));
+    assert.equal(JSON.stringify(groupedIds), JSON.stringify(flowIds));
+    const others = units.filter((unit) => unit.kind === 'narration' || unit.kind === 'compaction').map((unit) => unit.key);
+    assert.equal(JSON.stringify(grouped.filter((unit) => unit.kind !== 'work').map((unit) => unit.key)), JSON.stringify(others));
+    for (let i = 1; i < grouped.length; i += 1) assert.ok(!(grouped[i].kind === 'work' && grouped[i - 1].kind === 'work'));
+    let runs = 0;
+    kinds.forEach((kind, index) => {
+      const flows = kind === 'thinking' || kind === 'tools';
+      if (flows && !(index > 0 && (kinds[index - 1] === 'thinking' || kinds[index - 1] === 'tools'))) runs += 1;
+    });
+    assert.equal(grouped.filter((unit) => unit.kind === 'work').length, runs);
+    for (const unit of grouped) {
+      if (unit.kind !== 'work') continue;
+      for (let i = 1; i < unit.parts.length; i += 1) assert.ok(!(unit.parts[i].kind === 'tools' && unit.parts[i - 1].kind === 'tools'));
+    }
+  },
+);
+
+runProp(
+  'liveThoughtLine_prefers_bold_heading_and_never_spans_lines',
+  fc.record({ heading: fc.stringMatching(/^[a-z0-9 ]{1,20}$/), body: fc.stringMatching(/^[a-z0-9 .]{0,40}$/) }),
+  ({ heading, body }) => {
+    const titled = liveThoughtLine(`**${heading}**\n\n${body}`);
+    assert.equal(titled, heading.replace(/\s+/g, ' ').trim());
+    assert.ok(!liveThoughtLine(`${body}\n${heading}`).includes('\n'));
+  },
+);
+
+const optionalVariantParamsArb = fc.oneof(
+  fc.constant(undefined),
+  fc.constant(null),
+  fc.constant({}),
+  fc.record(
+    {
+      effort: fc.constantFrom('low', 'medium', 'high'),
+      speed: fc.constantFrom('Standard', 'Fast'),
+      thinking: fc.constantFrom('Thinking', 'No Thinking'),
+    },
+    { withDeletedKeys: true },
+  ),
+);
+
+runProp(
+  'modelVariants_and_reasoning_tolerate_missing_parameters',
+  fc.record({
+    models: fc.array(
+      fc.record({
+        id: idArb,
+        label: idArb,
+        defaultVariant: fc.boolean(),
+        parameters: optionalVariantParamsArb,
+      }),
+      { minLength: 1, maxLength: 6 },
+    ),
+    currentIdx: fc.nat(5),
+    effort: fc.constantFrom('', 'default', 'low', 'medium', 'high'),
+  }),
+  ({ models: specs, currentIdx, effort }) => {
+    const models = specs.map((spec, index) => ({
+      id: `${spec.id}-${index}`,
+      label: spec.label || `model-${index}`,
+      variant: {
+        family_id: 'claude-opus-5-5',
+        default: spec.defaultVariant,
+        ...(spec.parameters !== undefined ? { parameters: spec.parameters } : {}),
+      },
+    }));
+    const current = models[currentIdx % models.length];
+    const summary = modelVariantSummary(current);
+    assert.equal(typeof summary, 'string');
+    const swapped = modelVariantForParameter(models, current, 'speed', 'Fast');
+    assert.ok(swapped === undefined || typeof swapped.id === 'string');
+    const unreachable = hasUnreachableModelVariants(models, current);
+    assert.equal(typeof unreachable, 'boolean');
+    const controls = modelThinkingControls(current, models, effort);
+    assert.ok(Array.isArray(controls.choices));
+  },
+);
 
 console.log('ALL FRONTEND PROPERTY SUITES PASSED');

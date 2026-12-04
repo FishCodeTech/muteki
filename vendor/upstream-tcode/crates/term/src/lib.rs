@@ -235,7 +235,7 @@ impl Terminal {
     ) -> io::Result<(Self, async_channel::Receiver<Vec<u8>>)> {
         let pty = PtyHandle::spawn(cwd)?;
         let emulator = GridEmulator::with_size_and_title(DEFAULT_COLS, DEFAULT_ROWS, pty.label());
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::bounded(256);
         Ok((Self::from_parts(pty, emulator, Some(tx))?, rx))
     }
 
@@ -246,7 +246,7 @@ impl Terminal {
     ) -> io::Result<Self> {
         emulator.set_fallback_title(pty.label());
 
-        let (notifications, events) = async_channel::unbounded();
+        let (notifications, events) = async_channel::bounded(256);
         let pty_events = pty.events();
         let output_emulator = emulator.clone();
         let pty_notifications = notifications.clone();

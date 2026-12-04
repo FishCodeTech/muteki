@@ -134,7 +134,7 @@ async fn visualization(State(s): State<Shared>, Path(thread_id): Path<String>, Q
         chat::load(&s, &thread_id)
     };
     let Ok(doc) = doc else { return not_found() };
-    if doc["thread"]["mode"] != "conversation" {
+    if !matches!(doc["thread"]["mode"].as_str(), Some("conversation" | "src")) {
         return not_found();
     }
     let registry = match open(&s).await {

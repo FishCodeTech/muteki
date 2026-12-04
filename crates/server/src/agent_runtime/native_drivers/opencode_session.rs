@@ -56,7 +56,9 @@ impl State {
     }
     fn close_child(&mut self,sid:&str,status:ItemStatus,output:Option<String>){
         let link=self.children.get_mut(sid).map(|child|{child.running=false;(child.parent.clone(),child.call.clone())});
-        if let Some((parent,Some(call)))=link{if let Some(tool)=self.tools.get_mut(&call){tool.terminal=true;let item=ThreadItem{id:call,parent_item_id:(parent!=self.root).then(||format!("agent:{parent}")),content:ItemContent::ToolCall{presentation: None,image_reads:Vec::new(),name:tool.name.clone(),input:tool.input.clone(),output:output.clone(),status}};self.event(&parent,AgentEvent::ItemCompleted(item));}}
+        if let Some((parent,Some(call)))=link{if let Some(tool)=self.tools.get_mut(&call){tool.terminal=true;let name = std::mem::take(&mut tool.name);let input = std::mem::replace(&mut tool.input, Value::Null);let item=ThreadItem{id:call,parent_item_id:(parent!=self.root).then(||format!("agent:{parent}")),content:ItemContent::ToolCall{presentation: None,image_reads:Vec::new(),name,input,output:output.clone(),status}};self.event(&parent,AgentEvent::ItemCompleted(item));}}
+        let prefix = format!("{sid}:");
+        self.texts.retain(|key, _| !key.starts_with(&prefix));
         self.child_status(sid,status,output.as_deref());
         self.event(sid,AgentEvent::ItemCompleted(ThreadItem{id:format!("agent:{sid}"),parent_item_id:None,content:ItemContent::ToolCall{presentation: None,image_reads:Vec::new(),name:"subagent".into(),input:json!({}),output,status}}));
     }
@@ -313,20 +315,42 @@ impl State {
             }
             "session.text.delta"|"session.text.ended"|"session.reasoning.delta"|"session.reasoning.ended"=>{
                 let reasoning=kind.starts_with("session.reasoning");let id=format!("{sid}:{}:{}:{}",if reasoning{"reasoning"}else{"text"},data["assistantMessageID"].as_str().unwrap_or("assistant"),data["ordinal"].as_u64().unwrap_or(0));
-                let old=self.texts.entry(id.clone()).or_default();let ended=kind.ends_with(".ended");
-                let next=if ended{text(data,"text").unwrap_or("").into()}else{format!("{}{}",old,text(data,"delta").unwrap_or(""))};
-                if *old==next && !ended{return;}*old=next.clone();
-                let content=if reasoning{ItemContent::Reasoning{text:next}}else{ItemContent::AssistantMessage{text:next}};
-                let item=ThreadItem{id,parent_item_id:child.then(||format!("agent:{sid}")),content};
-                self.event(&sid,if ended{AgentEvent::ItemCompleted(item)}else{AgentEvent::ItemUpdated(item)});
+                let ended=kind.ends_with(".ended");
+                if ended {
+                    let final_text = text(data, "text").unwrap_or("").to_owned();
+                    if child && !reasoning {
+                        self.texts.insert(id.clone(), final_text.clone());
+                    } else {
+                        self.texts.remove(&id);
+                    }
+                    let content=if reasoning{ItemContent::Reasoning{text:final_text}}else{ItemContent::AssistantMessage{text:final_text}};
+                    let item=ThreadItem{id,parent_item_id:child.then(||format!("agent:{sid}")),content};
+                    self.event(&sid, AgentEvent::ItemCompleted(item));
+                } else {
+                    let delta = text(data, "delta").unwrap_or("");
+                    if delta.is_empty() { return; }
+                    if child && !reasoning {
+                        self.texts.entry(id.clone()).or_default().push_str(delta);
+                    }
+                    self.event(&sid, AgentEvent::Delta {
+                        item_id: id,
+                        kind: if reasoning { agent::DeltaKind::ReasoningText } else { agent::DeltaKind::AssistantText },
+                        text: delta.to_owned(),
+                    });
+                }
             }
             "session.tool.input.started"|"session.tool.called"|"session.tool.progress"|"session.tool.success"|"session.tool.failed"=>{
                 if let Some(call)=text(data,"id") {
                     let id=format!("{sid}:{call}");let entry=self.tools.entry(id.clone()).or_insert(Tool{name:text(data,"name").unwrap_or("tool").into(),input:json!({}),terminal:false});
                     if entry.terminal{return;}if let Some(name)=text(data,"name"){entry.name=name.into();}if !data["input"].is_null(){entry.input=data["input"].clone();}
-                    let name=entry.name.clone();let input=entry.input.clone();let metadata=&data["metadata"];
+                    let metadata=&data["metadata"];
                     let terminal=(kind.ends_with(".success")||kind.ends_with(".failed")) && metadata["status"]!="running";
                     entry.terminal=terminal;
+                    let (name, input) = if terminal {
+                        (std::mem::take(&mut entry.name), std::mem::replace(&mut entry.input, Value::Null))
+                    } else {
+                        (entry.name.clone(), entry.input.clone())
+                    };
                     if let Some(child_id)=text(metadata,"sessionID") {
                         let origin=self.origin(&sid);
                         let child=self.children.entry(child_id.into()).or_insert(Child{parent:sid.clone(),origin,call:None,stopped:false,running:true});child.call=Some(id.clone());
@@ -374,6 +398,11 @@ impl State {
         if let Ok(rows)=self.call(Method::GET,&self.path(&self.root,"/message?order=desc&limit=5&type=assistant"),None).await.and_then(|v|envelope(v,"message.list")) && let Some(row)=rows.as_array().and_then(|rows|rows.first()) && let(Some(provider),Some(model))=(text(&row["model"],"providerID"),text(&row["model"],"id")){emit(&self.tx,AgentEvent::ServedModel{model:format!("{provider}/{model}"),reason:None});}
         emit(&self.tx,AgentEvent::TurnCompleted{turn_id:turn.id,status,usage:Some(turn.usage)});
         self.boundary=None;
+        self.texts.clear();
+        self.tools.retain(|_, tool| !tool.terminal);
+        self.steps.clear();
+        self.delivered.clear();
+        self.children.retain(|_, child| child.running && !child.stopped);
     }
     async fn reconcile(&mut self)->Result<Vec<Value>,RuntimeError>{
         let active=envelope(self.call(Method::GET,"/api/session/active",None).await?,"session.active")?;

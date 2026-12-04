@@ -76,6 +76,8 @@ pub enum ProviderKind {
 pub struct BackgroundTask {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     #[serde(default)]
     pub kind: BackgroundKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -806,6 +808,25 @@ pub(crate) fn complete_mapped_turn(
         status,
         usage,
     }]
+}
+
+/// Option selection carrying extra directories (a JSON array of absolute
+/// paths) the session may write besides `cwd`. Claude receives them as
+/// `--add-dir`, Codex as workspace-write writable roots; other providers
+/// ignore it.
+pub const WRITABLE_ROOTS_SELECTION: &str = "muteki:writable_roots";
+
+/// The directories of [`WRITABLE_ROOTS_SELECTION`], if selected.
+pub fn writable_roots(selections: &[OptionSelection]) -> Vec<String> {
+    selections
+        .iter()
+        .filter(|selection| selection.id == WRITABLE_ROOTS_SELECTION)
+        .filter_map(|selection| selection.value.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|root| !root.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1734,8 +1755,8 @@ where
     ) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (commands, command_rx) = smol::channel::unbounded();
-    let (event_tx, events) = smol::channel::unbounded();
+    let (commands, command_rx) = smol::channel::bounded(256);
+    let (event_tx, events) = smol::channel::bounded(512);
     let (ready_tx, ready) = smol::channel::bounded(1);
     smol::spawn(actor(opts, command_rx, event_tx, ready_tx)).detach();
     ready

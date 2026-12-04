@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { HighlighterCore, ThemedToken } from "shiki/core";
 
 /**
@@ -125,7 +125,67 @@ async function ensureLanguage(highlighter: HighlighterCore, lang: string): Promi
 }
 
 const MAX_HIGHLIGHT_CHARS = 200_000;
-const cache = new Map<string, CodeLines>();
+export const SHIKI_CACHE_MAX_ENTRIES = 80;
+export const SHIKI_CACHE_MAX_CHARS = 2_000_000;
+const STREAMING_HIGHLIGHT_THROTTLE_MS = 120;
+
+export interface ShikiTokenCache {
+  get(key: string): CodeLines | undefined;
+  set(key: string, lines: CodeLines, chars: number): boolean;
+  clear(): void;
+  readonly size: number;
+  readonly totalChars: number;
+}
+
+export function createShikiTokenCache(
+  maxEntries = SHIKI_CACHE_MAX_ENTRIES,
+  maxTotalChars = SHIKI_CACHE_MAX_CHARS,
+): ShikiTokenCache {
+  const entries = new Map<string, { lines: CodeLines; chars: number }>();
+  let totalChars = 0;
+
+  return {
+    get(key: string): CodeLines | undefined {
+      const hit = entries.get(key);
+      if (!hit) return undefined;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit.lines;
+    },
+    set(key: string, lines: CodeLines, chars: number): boolean {
+      const weight = Number.isFinite(chars) && chars > 0 ? Math.trunc(chars) : 0;
+      if (maxEntries <= 0 || weight > maxTotalChars) return false;
+      const existing = entries.get(key);
+      if (existing) {
+        totalChars = Math.max(0, totalChars - existing.chars);
+        entries.delete(key);
+      }
+      while (entries.size > 0 && (entries.size >= maxEntries || totalChars + weight > maxTotalChars)) {
+        const oldestKey = entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = entries.get(oldestKey);
+        entries.delete(oldestKey);
+        if (oldest) totalChars = Math.max(0, totalChars - oldest.chars);
+      }
+      if (entries.size >= maxEntries || totalChars + weight > maxTotalChars) return false;
+      entries.set(key, { lines, chars: weight });
+      totalChars += weight;
+      return true;
+    },
+    clear(): void {
+      entries.clear();
+      totalChars = 0;
+    },
+    get size(): number {
+      return entries.size;
+    },
+    get totalChars(): number {
+      return totalChars;
+    },
+  };
+}
+
+const cache = createShikiTokenCache();
 
 function toLines(tokens: ThemedToken[][]): CodeLines {
   return tokens.map((line) => line.map((token) => {
@@ -139,13 +199,24 @@ function toLines(tokens: ThemedToken[][]): CodeLines {
   }));
 }
 
+export interface HighlightCodeOptions {
+  cache?: boolean;
+}
+
 /** Tokenizes `code`; resolves null when the language is unknown or input is too large. */
-export async function highlightCode(code: string, language: string | null | undefined): Promise<CodeLines | null> {
+export async function highlightCode(
+  code: string,
+  language: string | null | undefined,
+  options?: HighlightCodeOptions,
+): Promise<CodeLines | null> {
   const lang = normalizeLanguage(language);
   if (!lang || code.length > MAX_HIGHLIGHT_CHARS) return null;
+  const allowCache = options?.cache !== false;
   const key = `${lang}\u0000${code}`;
-  const hit = cache.get(key);
-  if (hit) return hit;
+  if (allowCache) {
+    const hit = cache.get(key);
+    if (hit) return hit;
+  }
   try {
     const highlighter = await getHighlighter();
     await ensureLanguage(highlighter, lang);
@@ -155,25 +226,43 @@ export async function highlightCode(code: string, language: string | null | unde
       defaultColor: "light",
     });
     const lines = toLines(result.tokens);
-    if (cache.size > 200) cache.delete(cache.keys().next().value as string);
-    cache.set(key, lines);
+    if (allowCache) cache.set(key, lines, code.length);
     return lines;
   } catch {
     return null;
   }
 }
 
+export interface UseHighlightedCodeOptions {
+  streaming?: boolean;
+  throttleMs?: number;
+}
+
 /** React hook: plain lines render immediately, tokens swap in once ready. */
-export function useHighlightedCode(code: string, language: string | null | undefined, enabled = true): CodeLines | null {
+export function useHighlightedCode(
+  code: string,
+  language: string | null | undefined,
+  enabled = true,
+  options?: UseHighlightedCodeOptions,
+): CodeLines | null {
+  const streaming = Boolean(options?.streaming);
+  const throttleMs = options?.throttleMs ?? STREAMING_HIGHLIGHT_THROTTLE_MS;
   const [lines, setLines] = useState<CodeLines | null>(null);
+  const lastRunAtRef = useRef(0);
+
   useEffect(() => {
     if (!enabled) { setLines(null); return; }
     let cancelled = false;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const delay = streaming ? Math.max(0, lastRunAtRef.current + throttleMs - now) : 0;
     const handle = window.setTimeout(() => {
-      void highlightCode(code, language).then((next) => { if (!cancelled) setLines(next); });
-    }, 0);
+      lastRunAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+      void highlightCode(code, language, { cache: !streaming }).then((next) => {
+        if (!cancelled) setLines(next);
+      });
+    }, delay);
     return () => { cancelled = true; window.clearTimeout(handle); };
-  }, [code, language, enabled]);
+  }, [code, language, enabled, streaming, throttleMs]);
   return lines;
 }
 

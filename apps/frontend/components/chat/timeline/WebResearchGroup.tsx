@@ -6,6 +6,7 @@ import { Icon } from "@muteki/ui";
 import { Collapse, ShimmerText } from "@muteki/ui";
 import { SourceChips, SourceFavicon, SourceStack, toSourceViews } from "./SourceChips";
 import { CountUp, SwapText, useEver, useFreshKeys } from "./turnMotion";
+import { DisclosureChevron } from "./Disclosure";
 import {
   isWebSearchTool,
   parseToolArgs,
@@ -20,14 +21,6 @@ const SOURCES_BEAT_MS = 160;
 
 function isActive(tool: PresentableTool): boolean {
   return tool.status === "running" || tool.status === "pending";
-}
-
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <span aria-hidden className="cx-chevron inline-flex shrink-0" data-open={open || undefined}>
-      <Icon name="chevronRight" size={12} />
-    </span>
-  );
 }
 
 function RowLabel({ row, active }: { row: ToolActivityRow; active: boolean }) {
@@ -65,7 +58,7 @@ function SourcesRow({ tool, animate }: { tool: PresentableTool; animate: boolean
         >
           <span>来源</span>
           <SourceStack sources={sources} animate={animate} />
-          <Chevron open={open} />
+          <DisclosureChevron open={open} />
         </button>
         <Collapse open={open} enterDuration={0.26} exitDuration={0.18}>
           <SourceChips sources={sources.map((source) => ({ url: source.url, title: source.title }))} label="host" maxVisible={12} className="pb-1.5 pt-0.5" />
@@ -77,11 +70,11 @@ function SourcesRow({ tool, animate }: { tool: PresentableTool; animate: boolean
 }
 
 function StepIcon({ tool }: { tool: PresentableTool }) {
-  if (tool.status === "failed") return <Icon name="x" size={13} className="shrink-0 text-cx-danger" title="执行失败" />;
-  if (isWebSearchTool(tool)) return <Icon name="globe" size={13} className="shrink-0 text-cx-fg-3" />;
+  if (tool.status === "failed") return <Icon name="x" size={14} className="shrink-0 text-cx-danger" title="执行失败" />;
+  if (isWebSearchTool(tool)) return <Icon name="globe" size={14} className="shrink-0 text-cx-fg-3" />;
   const url = String(parseToolArgs(tool.argsSummary).url || "");
   const [view] = url ? toSourceViews([{ url }]) : [];
-  return view ? <SourceFavicon source={view} size={14} /> : <Icon name="globe" size={13} className="shrink-0 text-cx-fg-3" />;
+  return view ? <SourceFavicon source={view} size={14} /> : <Icon name="globe" size={14} className="shrink-0 text-cx-fg-3" />;
 }
 
 function ResearchStep({
@@ -161,11 +154,11 @@ export function WebResearchGroup({
         title={summary}
         className="flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus"
       >
-        <Icon name="search" size={13} className="shrink-0" />
+        <Icon name="search" size={14} className="shrink-0" />
         <SwapText value={`${live ? "live" : "done"}:${label}`} className="min-w-0">
           {live ? <ShimmerText className="inline">{label}</ShimmerText> : label}
         </SwapText>
-        <Chevron open={open} />
+        <DisclosureChevron open={open} />
       </button>
       <Collapse open={open} enterDuration={0.28} exitDuration={0.22}>
         <ul className="cx-tree" data-live={live || anyActive || undefined}>

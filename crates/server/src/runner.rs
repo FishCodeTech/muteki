@@ -13,7 +13,7 @@ pub(crate) fn canonical_digest(mut value:Value)->Result<String,String>{
 }
 
 pub const PROTOCOL: u64 = 1;
-static LOCAL_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static LOCAL_SOCKET: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 struct LocalOwner { pid:u32, instance_id:String }
 static LOCAL_OWNER:tokio::sync::Mutex<Option<LocalOwner>>=tokio::sync::Mutex::const_new(None);
 static INSTANCE_ID:std::sync::LazyLock<String>=std::sync::LazyLock::new(||uuid::Uuid::new_v4().to_string());
@@ -21,10 +21,14 @@ static INSTANCE_ID:std::sync::LazyLock<String>=std::sync::LazyLock::new(||uuid::
 static LOCAL_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHUTDOWN: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+fn local_socket() -> Option<PathBuf> {
+    LOCAL_SOCKET.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn configured_socket() -> Option<PathBuf> {
     if std::env::args().nth(1).as_deref() == Some("runner") { return None; }
     std::env::var_os("MUTEKI_RUNNER_SOCKET").filter(|s| !s.is_empty()).map(PathBuf::from)
-        .or_else(|| LOCAL_SOCKET.get().cloned())
+        .or_else(local_socket)
 }
 
 /// Stops only the Runner this Web process spawned and still owns. Attached and
@@ -32,7 +36,7 @@ pub fn configured_socket() -> Option<PathBuf> {
 pub async fn stop_local()->Result<bool,String>{
     if std::env::var_os("MUTEKI_RUNNER_SOCKET").is_some_and(|s|!s.is_empty()){return Ok(false);}
     let mut owner=LOCAL_OWNER.lock().await;
-    let Some(socket)=LOCAL_SOCKET.get().cloned() else {return Ok(false)};
+    let Some(socket)=local_socket() else {return Ok(false)};
     LOCAL_STOPPED.store(true,std::sync::atomic::Ordering::SeqCst);
     let Some(expected)=owner.as_ref() else{return Ok(false)};
     let health=match request(&socket,"/v1/health").await{
@@ -50,9 +54,16 @@ pub async fn stop_local()->Result<bool,String>{
 }
 
 fn remember_local(socket:PathBuf)->Result<(),String>{
-    if let Some(current)=LOCAL_SOCKET.get(){return if current==&socket{Ok(())}else{Err("Local Runner root changed".into())};}
-    LOCAL_SOCKET.set(socket.clone()).or_else(|_|if LOCAL_SOCKET.get()==Some(&socket){Ok(())}else{Err(socket)})
-        .map_err(|_|"Local Runner root changed".into())
+    let mut guard=LOCAL_SOCKET.write().unwrap_or_else(|e|e.into_inner());
+    if let Some(current)=guard.as_ref(){return if current==&socket{Ok(())}else{Err("Local Runner root changed".into())};}
+    LOCAL_STOPPED.store(false,std::sync::atomic::Ordering::SeqCst);
+    *guard=Some(socket);
+    Ok(())
+}
+
+pub fn clear_local(){
+    LOCAL_STOPPED.store(true,std::sync::atomic::Ordering::SeqCst);
+    *LOCAL_SOCKET.write().unwrap_or_else(|e|e.into_inner())=None;
 }
 
 /// Select the process boundary before probing it. An unavailable Runner must
@@ -62,9 +73,9 @@ pub fn configure_local(root:&Path)->Result<(),String>{
     remember_local(root.join("runner/control.sock"))
 }
 
-pub fn supervise_local(root:PathBuf){
-    if std::env::var_os("MUTEKI_RUNNER_SOCKET").is_some_and(|socket|!socket.is_empty()){return;}
-    tokio::spawn(async move {loop {
+pub fn supervise_local(root:PathBuf) -> Option<tokio::task::JoinHandle<()>> {
+    if std::env::var_os("MUTEKI_RUNNER_SOCKET").is_some_and(|socket|!socket.is_empty()){return None;}
+    Some(tokio::spawn(async move {loop {
         if LOCAL_STOPPED.load(std::sync::atomic::Ordering::SeqCst){return;}
         let socket=root.join("runner/control.sock");
         if matches!(tokio::time::timeout(Duration::from_secs(2),request(&socket,"/v1/health")).await,Ok(Ok(value)) if value["protocol_version"]==PROTOCOL&&value["service"]=="muteki-runner"){
@@ -75,7 +86,7 @@ pub fn supervise_local(root:PathBuf){
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
-    }});
+    }}))
 }
 
 /// Start once, then reattach across Web restarts. The Runner outlives its Web parent.
@@ -101,8 +112,10 @@ pub async fn ensure_local(root:&Path)->Result<(),String>{
         if std::fs::symlink_metadata(&directory).map_err(|e|e.to_string())?.file_type().is_symlink(){return Err("Runner directory cannot be a symlink".into());}
         std::fs::set_permissions(&directory,std::fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?;
     }
-    let log=std::fs::OpenOptions::new().create(true).append(true).open(directory.join("runner.log")).map_err(|e|e.to_string())?;
-    let mut child=crate::host_process::command(std::env::current_exe().map_err(|e|e.to_string())?)
+    let log_path = directory.join("runner.log");
+    crate::host_process::rotate_log_if_over(&log_path, 16 * 1024 * 1024);
+    let log=std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e|e.to_string())?;
+    let mut child=crate::host_process::command(crate::runtime_guardian::server_executable().map_err(|e|e.to_string())?)
         .args(["runner","--state-dir"]).arg(root).env_remove("MUTEKI_RUNNER_SOCKET")
         .stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e|e.to_string())?).stderr(log)
         .kill_on_drop(false).spawn().map_err(|e|e.to_string())?;
@@ -175,9 +188,7 @@ pub async fn request(socket: &Path,path:&str)->Result<Value,String>{exchange(soc
 pub async fn push_shell_environment() {
     #[cfg(unix)]
     {
-        let socket = LOCAL_SOCKET
-            .get()
-            .cloned()
+        let socket = local_socket()
             .or_else(|| std::env::var_os("MUTEKI_RUNNER_SOCKET").filter(|s| !s.is_empty()).map(PathBuf::from));
         let Some(socket) = socket.filter(|path| path.exists()) else {
             return;

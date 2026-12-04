@@ -1,5 +1,4 @@
 use super::*;
-use base64::Engine;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -323,10 +322,17 @@ fn save(s: &AppState, task_id: &str, body: &Value, command_id: &str, actor_id: &
             "media_type":"application/json","size":config_bytes.len(),"version":1,
             "source_run_id":null,"source_event_seq":null,"original":true,
             "complete":"complete","name":name});
-        let artifact = json!({"artifact_id":artifact_id,"task_id":task_id,
-            "media_type":"application/json","size":config_bytes.len(),"version":1,
-            "data":base64::engine::general_purpose::STANDARD.encode(&config_bytes),
-            "name":name,"created_at":stamp});
+        let mut extra = serde_json::Map::new();
+        extra.insert("created_at".into(), json!(stamp));
+        let artifact = build_cas_artifact_row(
+            s,
+            task_id,
+            &artifact_id,
+            &config_bytes,
+            &name,
+            "application/json",
+            Some(extra),
+        )?;
         let executable_version = body["executable_version"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -628,11 +634,10 @@ pub(super) fn grant_for_connector(
         return Ok(Some((store_key_for_task_grant(task_id, connector_id), row)));
     }
     if let Some(pid) = task_pid {
-        let rows = s.store.list_inserted_with_rowid(RECORDS).map_err(db)?;
-        for (_, stored) in rows.into_iter().rev() {
+        let rows = s.store.list_src_live_records_by_kind(GRANT_KIND).map_err(db)?;
+        for stored in rows.into_iter().rev() {
             let row = &stored["values"];
-            if row["kind"] == GRANT_KIND
-                && row["natural_key"] == connector_id
+            if row["natural_key"] == connector_id
                 && row["payload"]["project_id"] == pid
             {
                 let owner_task = row["task_id"].as_str().unwrap_or(task_id);

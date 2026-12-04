@@ -171,7 +171,7 @@ export function MenuItem({
         className,
       )}
     >
-      {icon ? <Icon name={icon} size={15} className={cn("text-cx-fg-3 group-focus:text-cx-fg", danger && "text-cx-danger group-focus:text-cx-danger")} /> : null}
+      {icon ? <Icon name={icon} size={16} className={cn("text-cx-fg-3 group-focus:text-cx-fg", danger && "text-cx-danger group-focus:text-cx-danger")} /> : null}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate">{children}</span>
         {description ? <span className={cn("text-cx-xs leading-4 text-cx-fg-3", wrapDescription ? "whitespace-normal break-words" : "truncate")}>{description}</span> : null}
@@ -242,7 +242,7 @@ export function MenuSub({ label, icon, children, disabled }: { label: ReactNode;
             disabled && "pointer-events-none opacity-40",
           )}
         >
-          {icon ? <Icon name={icon} size={15} className="text-cx-fg-3" /> : null}
+          {icon ? <Icon name={icon} size={16} className="text-cx-fg-3" /> : null}
           <span className="flex-1 truncate">{label}</span>
           <Icon name="chevronRight" size={14} className="text-cx-fg-4" />
         </div>

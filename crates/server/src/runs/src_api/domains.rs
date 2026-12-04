@@ -49,6 +49,7 @@ mod research_workflow;
 mod run_lifecycle;
 mod run_destroy;
 mod task_destroy;
+mod task_graph;
 mod task_lifecycle;
 mod retest;
 mod traffic_index;
@@ -58,15 +59,35 @@ pub(super) fn monitor_health_error(s:&AppState,id:&str,error:&Error)->Api<()>{mo
 pub(super) fn cleanup_destroyed_task_cas(s: &AppState, id: &str) -> Api<()> { task_destroy::cleanup_cas(s, id) }
 pub(super) fn sync_inspection(s:&AppState,id:&str)->Api<Vec<String>>{inspection::sync_task(s,id)}
 pub(super) fn src_thread_instructions(s:&AppState,tid:&str)->String{coordination::src_thread_instructions(s,tid)}
+pub(super) fn src_turn_context_delta(s:&AppState,tid:&str,session_slot:&mut Value)->Option<(String,Value)>{coordination::src_turn_context_delta(s,tid,session_slot)}
+pub(super) fn normalize_project_memory_text(raw:&str)->String{workbench_records::normalize_memory_text(raw)}
+pub(super) fn normalize_report_draft_payload(raw:&Value)->Value{workbench_records::normalize_report_draft_payload(raw)}
+pub(super) fn normalize_report_template_id(raw:&str)->String{workbench_records::normalize_report_template_id(raw)}
+pub(super) fn normalize_workbench_focus_request(body:&Value)->Api<Value>{workbench_records::normalize_workbench_focus_request(body)}
+pub(super) fn notify_workbench_domain_changed(s:&AppState,task_id:&str,domain:&str,ref_kind:&str,ref_id:&str){workbench_records::notify_workbench_domain_changed(s,task_id,domain,ref_kind,ref_id)}
 pub(super) fn sync_session_files_before_turn(s:&AppState,tid:&str,cwd:&std::path::Path){coordination::sync_session_files_before_turn(s,tid,cwd)}
 pub(super) fn sync_session_files_after_turn(s:&AppState,tid:&str,cwd:&std::path::Path){coordination::sync_session_files_after_turn(s,tid,cwd)}
 pub(super) fn enqueue_run_milestone(s:&AppState,id:&str,run_id:&str,seq:u64,record_kind:&str,record_id:&str,data:&Value,candidate_record_id:Option<&str>){coordination::enqueue_run_milestone(s,id,run_id,seq,record_kind,record_id,data,candidate_record_id)}
+pub(super) fn sync_task_graph_from_pentest_event(s:&AppState,id:&str,run_id:&str,data:&Value){task_graph::sync_from_pentest_event(s,id,run_id,data)}
+pub(super) fn seed_pentest_run_graph(s:&AppState,id:&str,run_id:&str){task_graph::seed_pentest_run_graph(s,id,run_id)}
+pub(super) fn query_task_graph(s:&AppState,id:&str,params:&Value)->Api<Value>{task_graph::query(s,id,params)}
+pub(super) fn commit_task_graph(s:&AppState,id:&str,body:&Value,actor_id:&str)->Api<Value>{task_graph::commit(s,id,body,actor_id)}
+pub(super) fn task_graph_summary(s:&AppState,id:&str)->Value{task_graph::summary_for_snapshot(s,id)}
 pub(super) async fn coordination_wake(s:std::sync::Arc<AppState>,id:&str)->Api<Value>{coordination::reconcile_and_wake(s,id).await}
 pub(super) fn coordination_policy_get(s:&AppState,id:&str)->Api<Value>{coordination::policy_get(s,id)}
 pub(super) fn record_duplicate_run_prevented(s:&AppState,id:&str){coordination::record_duplicate_run_prevented(s,id)}
 pub(super) async fn apply_login_recipe_replay(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{identity::replay_login_recipe(s,id,body).await}
 pub(super) async fn apply_session_probe(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{identity::probe_session(s,id,body).await}
 pub(super) async fn apply_proxy_bridge_start(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{proxy_bridge::start(s,id,body).await}
+pub(super) async fn ensure_proxy_running(s:std::sync::Arc<AppState>,id:&str,allow_lan:bool)->Api<Value>{proxy_bridge::ensure_running(s,id,allow_lan).await}
+pub(super) async fn apply_http_send(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{egress::http_send(s,id,body).await}
+pub(super) async fn apply_identity_diff(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{egress::identity_diff(s,id,body).await}
+pub(super) fn list_identities(s:&AppState,id:&str)->Api<Value>{identity::list_contexts(s,id)}
+pub(super) fn proxy_bridge_status(s:&AppState,id:&str)->Api<Value>{proxy_bridge::status(s,id)}
+pub(super) fn resolve_exchange_artifacts(s:&AppState,id:&str,eids:&[String])->Api<Vec<Value>>{task_graph::resolve_exchange_artifacts(s,id,eids)}
+pub(super) fn search_traffic(s:&AppState,id:&str,params:&Value)->Api<Value>{traffic_index::search(s,id,params)}
+pub(super) fn mint_oast_token(s:&AppState,id:&str,body:&Value)->Api<Value>{oast::token_mint(s,id,body)}
+pub(super) fn poll_oast(s:&AppState,id:&str,body:&Value)->Api<Value>{oast::poll(s,id,body)}
 pub(super) async fn apply_mutator_test(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{request_mutator::test_run(&s,id,body).await}
 pub(super) async fn apply_race_probe(s:std::sync::Arc<AppState>,id:&str,body:&Value,command_id:Option<&str>)->Api<Value>{race_probe::race_probe(s,id,body,command_id).await}
 pub(super) async fn apply_notify_test(s:std::sync::Arc<AppState>,id:&str,body:&Value)->Api<Value>{notify_gateway::test_channel(&s,id,body).await}
@@ -108,6 +129,7 @@ pub(super) fn atomic_records(s:&AppState,id:&str,updates:&[(&str,&str,Value,Opti
     s.store.put_many_if(&expected,&records).map_err(crate::runs::src_api::db)
 }
 pub(super) fn recover_browser(s:&AppState,id:&str)->Api<Value>{browser_runtime::recover(s,id)}
+pub(super) fn ingest_browser_network_logs(s:&AppState,id:&str,entries:&[Value])->Api<Value>{browser_runtime::ingest_network_logs(s,id,entries)}
 
 const ASSET_SOURCE_EVENTS: &str = "src_asset_observation_event_keys";
 pub(super) const EXCHANGE_APPLIED: &str = "src_exchange_command_applied";
@@ -1019,6 +1041,7 @@ pub(super) fn query(s: &AppState, id: &str, kind: &str, p: &Value) -> Api<Value>
         "src.monitor.notifications" => monitor_runtime::notifications(s, id, p),
         "src.monitor.scheduler_health" => monitor_runtime::scheduler_health(s, id),
         "src.artifact.read" => read_artifact(s, id, p),
+        "src.graph.query" => task_graph::query(s, id, p),
         _ => Err(Error::new(
             StatusCode::NOT_IMPLEMENTED,
             "capability.unsupported",
@@ -1309,9 +1332,15 @@ pub(super) fn save_research_skill(
     let artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":id,
         "size":content.len(),"name":"skill-source","media_type":"text/markdown",
         "original":true,"complete":"complete"});
-    let saved_artifact = json!({"artifact_id":artifact_id,"version":1,"task_id":id,
-        "size":content.len(),"name":"skill-source","media_type":"text/markdown",
-        "data":base64::engine::general_purpose::STANDARD.encode(&content),"created_at":now()});
+    let saved_artifact = build_cas_artifact_row(
+        s,
+        id,
+        &artifact_id,
+        &content,
+        "skill-source",
+        "text/markdown",
+        None,
+    )?;
     let material_id = body["material_id"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -3454,15 +3483,20 @@ fn derive_asset_relations(
 fn find_dataset_record(s: &AppState, dataset_id: &str) -> Api<Value> {
     let row = s
         .store
-        .list(RECORDS)
+        .find_src_live_record_by_kind_and_key("knowledge_dataset", dataset_id)
         .map_err(super::db)?
-        .into_iter()
         .map(|stored| stored["values"].clone())
-        .find(|row| {
-            row["kind"] == "knowledge_dataset"
-                && (row["record_id"] == dataset_id
-                    || row["natural_key"] == dataset_id
-                    || row["payload"]["dataset_id"] == dataset_id)
+        .or_else(|| {
+            s.store
+                .list_src_live_records_by_kind("knowledge_dataset")
+                .ok()?
+                .into_iter()
+                .map(|stored| stored["values"].clone())
+                .find(|row| {
+                    row["record_id"] == dataset_id
+                        || row["natural_key"] == dataset_id
+                        || row["payload"]["dataset_id"] == dataset_id
+                })
         })
         .ok_or_else(|| {
             Error::new(
@@ -3869,12 +3903,12 @@ fn asset_detail(s: &AppState, id: &str, p: &Value) -> Api<Value> {
             error
         }
     })?;
-    let inserted = s.store.list_inserted(RECORDS).map_err(db)?;
-    let observations: Vec<Value> = inserted
-        .iter()
-        .map(|stored| &stored["values"])
-        .filter(|record| record["task_id"] == id && record["kind"] == "asset_observation")
-        .map(|record| record["payload"].clone())
+    let observations: Vec<Value> = s
+        .store
+        .list_src_live_records_with_rowid(id, "asset_observation")
+        .map_err(db)?
+        .into_iter()
+        .map(|(_, stored)| stored["values"]["payload"].clone())
         .filter(|payload| payload["asset_id"] == aid && payload["revoked_at"].is_null())
         .collect();
     let sources: std::collections::BTreeSet<(String, String)> = observations
@@ -3892,11 +3926,12 @@ fn asset_detail(s: &AppState, id: &str, p: &Value) -> Api<Value> {
             json!({"source_kind":source_kind,"source_id":source_id})
         })
         .collect();
-    let relations: Vec<Value> = inserted
-        .iter()
-        .map(|stored| &stored["values"])
-        .filter(|record| record["task_id"] == id && record["kind"] == "asset_relation")
-        .map(|record| record["payload"].clone())
+    let relations: Vec<Value> = s
+        .store
+        .list_src_live_records_with_rowid(id, "asset_relation")
+        .map_err(db)?
+        .into_iter()
+        .map(|(_, stored)| stored["values"]["payload"].clone())
         .filter(|payload| payload["from_asset_id"] == aid || payload["to_asset_id"] == aid)
         .collect();
     Ok(json!({"asset":row["payload"],"observations":observations,
@@ -4207,7 +4242,7 @@ fn record_exchange_commit(s:&AppState,id:&str,body:&Value,command_id:Option<&str
     if !matches!(exchange["capture_state"].as_str(),Some("complete"|"partial"|"unavailable")){return Err(Error::invalid("invalid capture_state"));}
     if let Some(row)=&prior{let current=&row["payload"];for field in ["source_kind","source_run_id","source_event_seq","replay_of","redirect_parent"]{if current[field]!=exchange[field]{return Err(Error::conflict("exchange provenance is immutable"));}}if matches!(current["execution_state"].as_str(),Some("completed"|"failed"|"outcome_unknown"|"cancelled"|"denied"))&&current["execution_state"]!=exchange["execution_state"]{return Err(Error::conflict("terminal exchange cannot be reopened"));}}
     if !exchange["metadata"].is_object(){return Err(Error::invalid("exchange metadata must be an object"));}
-    if !matches!(exchange["source_kind"].as_str(),Some("browser"|"http_tool"|"proxy"|"import")){return Err(Error::invalid("invalid exchange source_kind"));}
+    if !matches!(exchange["source_kind"].as_str(),Some("browser"|"http_tool"|"http_send"|"proxy"|"import"|"replay"|"manual")){return Err(Error::invalid("invalid exchange source_kind"));}
     if !matches!(exchange["execution_state"].as_str(),Some("created"|"waiting_approval"|"denied"|"ready"|"dispatched"|"completed"|"failed"|"outcome_unknown"|"cancelled")){return Err(Error::invalid("invalid exchange execution_state"));}
     for field in ["identity_revision","browser_generation"]{if !exchange[field].is_u64(){return Err(Error::invalid(format!("exchange {field} must be nonnegative integer")));}}
     for field in ["tags","capture_limitations"]{if !exchange[field].as_array().is_some_and(|rows|rows.iter().all(Value::is_string)){return Err(Error::invalid(format!("exchange {field} must be text array")));}}
@@ -4473,6 +4508,30 @@ pub(in crate::runs::src_api::domains) fn cas_file(
             .join(sha256),
     )
 }
+pub(in crate::runs::src_api) fn build_cas_artifact_row(
+    s: &AppState,
+    task_id: &str,
+    artifact_id: &str,
+    bytes: &[u8],
+    name: &str,
+    media_type: &str,
+    extra: Option<serde_json::Map<String, Value>>,
+) -> Api<Value> {
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let in_cas = write_cas(s, task_id, &sha256, bytes)?;
+    let mut row = if in_cas {
+        json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,"size":bytes.len(),"sha256":sha256,"cas_sha256":sha256,"name":name,"media_type":media_type,"data":null,"created_at":now()})
+    } else {
+        json!({"artifact_id":artifact_id,"version":1,"task_id":task_id,"size":bytes.len(),"sha256":sha256,"name":name,"media_type":media_type,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"created_at":now()})
+    };
+    if let (Some(map), Some(dest)) = (extra, row.as_object_mut()) {
+        for (k, v) in map {
+            dest.insert(k, v);
+        }
+    }
+    Ok(row)
+}
+
 pub(in crate::runs::src_api::domains) fn write_cas(
     s: &AppState,
     task_id: &str,
@@ -4592,7 +4651,7 @@ fn artifact_record(s: &AppState, id: &str, reference: &Value) -> Api<(String, Va
         "证据工件不存在",
     ))
 }
-fn verify_ref(s: &AppState, id: &str, reference: &Value) -> Api<Value> {
+pub(in crate::runs::src_api) fn verify_ref(s: &AppState, id: &str, reference: &Value) -> Api<Value> {
     if reference["task_id"] != id {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
@@ -4634,7 +4693,36 @@ fn verify_ref(s: &AppState, id: &str, reference: &Value) -> Api<Value> {
         "artifact_id":saved["artifact_id"],"media_type":saved["media_type"],"task_id":id}))
 }
 fn read_artifact(s: &AppState, id: &str, p: &Value) -> Api<Value> {
-    publication::readable_ref(s, id, &p["ref_data"])
+    let mut reference = if p["ref_data"].is_object() {
+        p["ref_data"].clone()
+    } else if let Some(aid) = p["artifact_id"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        json!({"artifact_id": aid, "task_id": id})
+    } else {
+        p["ref_data"].clone()
+    };
+    if let Some(obj) = reference.as_object_mut() {
+        let same_task = obj
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none_or(|owner| owner == id);
+        if same_task
+            && obj.get("artifact_id").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())
+            && (obj.get("size").is_none() || obj.get("version").is_none() || obj.get("task_id").is_none())
+        {
+            obj.entry("task_id".to_owned()).or_insert_with(|| json!(id));
+            if let Ok((_, saved)) = artifact_record(s, id, &Value::Object(obj.clone())) {
+                if obj.get("size").is_none() {
+                    obj.insert("size".into(), saved["size"].clone());
+                }
+                if obj.get("version").is_none() {
+                    obj.insert("version".into(), json!(saved["version"].as_u64().unwrap_or(1)));
+                }
+            }
+        }
+    }
+    publication::readable_ref(s, id, &reference)
 }
 pub(super) fn verify_workbench_evidence(
     s: &AppState,
@@ -5842,7 +5930,6 @@ fn revert_ingestion_inner(s: &AppState, id: &str, body: &Value) -> Api<Value> {
         .collect();
     let removed_observations = obs_to_remove.len();
 
-    let all_task_records = s.store.list(RECORDS).map_err(super::db)?;
     let mut delete_keys = Vec::new();
     for obs_row in &obs_to_remove {
         let oid = obs_row["payload"]["observation_id"]
@@ -5866,6 +5953,7 @@ fn revert_ingestion_inner(s: &AppState, id: &str, body: &Value) -> Api<Value> {
 
     let mut removed_assets = 0usize;
     let mut preserved_assets = Vec::new();
+    let mut all_records_cache: Option<Vec<Value>> = None;
     for aid in &touched_assets {
         let Ok(asset_record) = asset_row(s, id, aid) else {
             continue;
@@ -5884,7 +5972,13 @@ fn revert_ingestion_inner(s: &AppState, id: &str, body: &Value) -> Api<Value> {
         let natural_key = asset_record["natural_key"].as_str().unwrap_or(aid);
         if remaining.is_empty() && asset_record["payload"]["lifecycle"] == "active" {
             let mut protected = Vec::new();
-            for stored in &all_task_records {
+            let all_task_records = if let Some(cached) = &all_records_cache {
+                cached
+            } else {
+                let loaded = s.store.list_inserted(RECORDS).map_err(db)?;
+                all_records_cache.insert(loaded)
+            };
+            for stored in all_task_records {
                 let record = &stored["values"];
                 let rkind = record["kind"].as_str().unwrap_or("");
                 let rtask = record["task_id"].as_str().unwrap_or("");

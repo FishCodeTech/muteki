@@ -220,7 +220,7 @@ export function CapabilityMenu({
           onMouseDown={(event) => event.preventDefault()}
         >
           <div className="flex h-9 shrink-0 items-center gap-2 border-b border-cx-border-subtle px-3">
-            <Icon name={triggerIcon(trigger)} size={13} className="text-cx-fg-3" />
+            <Icon name={triggerIcon(trigger)} size={14} className="text-cx-fg-3" />
             <span className="text-cx-xs font-medium text-cx-fg-2">{local?.title ?? triggerLabel(trigger)}</span>
             {local ? (
               local.scopeLabel ? <span className="ml-auto truncate text-cx-xs text-cx-fg-4">{local.scopeLabel}</span> : null

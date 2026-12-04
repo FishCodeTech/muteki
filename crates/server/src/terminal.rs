@@ -25,6 +25,9 @@ use std::{
 use tokio::sync::broadcast;
 
 const MAX_SESSIONS_PER_THREAD: usize = 6;
+const MAX_ENDED_SESSIONS_TOTAL: usize = 32;
+const MAX_ENDED_SESSIONS_PER_THREAD: usize = 8;
+const ENDED_HISTORY_CLEAR_TTL_SECS: f64 = 900.0;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
 const DEFAULT_IDLE_TTL_SECS: f64 = 2700.0;
 const SUBSCRIBER_QUEUE: usize = 256;
@@ -203,12 +206,17 @@ impl TerminalSession {
     }
 
     fn close_idle_shell(&self) {
-        let terminal = self.terminal.lock().unwrap();
-        let Some(terminal) = terminal.as_ref() else { return; };
-        let mark = terminal.activity_mark();
-        if terminal.idle_shell() != Some(true) || terminal.activity_mark() != mark { return; }
+        let terminal = {
+            let mut guard = self.terminal.lock().unwrap();
+            let Some(terminal) = guard.as_ref() else { return; };
+            let mark = terminal.activity_mark();
+            if terminal.idle_shell() != Some(true) || terminal.activity_mark() != mark { return; }
+            guard.take()
+        };
+        let Some(terminal) = terminal else { return; };
         let snapshot = terminal.peek_snapshot();
         terminal.kill();
+        drop(terminal);
         let mut state = self.state.lock().unwrap();
         state.final_screen = Some((snapshot.text(), snapshot.exited, snapshot.exit_code));
         state.closed = true;
@@ -343,7 +351,7 @@ pub struct Terminals {
 }
 
 impl Terminals {
-    fn reap_idle(&self) {
+    pub(crate) fn reap_idle(&self) {
         let ttl = env_number("MUTEKI_TERMINAL_IDLE_TTL_SECONDS", DEFAULT_IDLE_TTL_SECS, 60.0);
         let now = unix_now();
         let idle: Vec<_> = self
@@ -360,6 +368,68 @@ impl Terminals {
         for session in idle {
             session.close("空闲超时，会话已关闭", "idle_timeout");
         }
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|session| {
+            if session.running() {
+                return true;
+            }
+            let mut state = session.state.lock().unwrap();
+            let idle_for = now - state.last_active_at;
+            if idle_for > ttl {
+                return false;
+            }
+            if idle_for > ENDED_HISTORY_CLEAR_TTL_SECS && !state.history.is_empty() {
+                state.history.clear();
+                state.history.shrink_to_fit();
+                state.truncated = true;
+            }
+            true
+        });
+        let mut per_thread: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut ended_total = 0usize;
+        for session in sessions.iter() {
+            if !session.running() {
+                *per_thread.entry(session.thread_id.clone()).or_default() += 1;
+                ended_total += 1;
+            }
+        }
+        if ended_total > MAX_ENDED_SESSIONS_TOTAL
+            || per_thread.values().any(|&c| c > MAX_ENDED_SESSIONS_PER_THREAD)
+        {
+            let mut i = 0;
+            while i < sessions.len() {
+                if !sessions[i].running() {
+                    let t_ended = per_thread.get(&sessions[i].thread_id).copied().unwrap_or(0);
+                    if t_ended > MAX_ENDED_SESSIONS_PER_THREAD || ended_total > MAX_ENDED_SESSIONS_TOTAL {
+                        let removed = sessions.remove(i);
+                        ended_total = ended_total.saturating_sub(1);
+                        if let Some(cnt) = per_thread.get_mut(&removed.thread_id) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    pub(crate) fn spawn_reaper(state: Arc<AppState>) {
+        let weak = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                state.terminals.reap_idle();
+                state.runs.evict_idle_handles_default();
+            }
+        });
     }
 
     pub(crate) fn get(&self, thread_id: &str, session_id: &str) -> Option<Arc<TerminalSession>> {
@@ -416,6 +486,12 @@ impl Terminals {
         if !control_owned && running >= MAX_SESSIONS_PER_THREAD {
             return Err(TerminalError::new("conversation.terminal.limit", "每个会话最多 6 个终端标签").failure());
         }
+        if control_owned {
+            self.sessions
+                .lock()
+                .unwrap()
+                .retain(|session| !(session.control_owned && session.thread_id == thread_id && !session.running()));
+        }
         let root = std::fs::canonicalize(shellexpand_home(root))
             .map_err(|error| surface(StatusCode::BAD_REQUEST, &format!("工作区目录不可用：{error}")))?;
         let (terminal, output) = term::Terminal::spawn_with_output(&root)
@@ -455,12 +531,36 @@ impl Terminals {
             frames,
         });
         let reader = session.clone();
+        let events = reader
+            .terminal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|terminal| terminal.events());
         tokio::spawn(async move {
-            while let Ok(bytes) = output.recv().await {
-                if bytes.is_empty() {
-                    break;
+            let mut events = events;
+            loop {
+                tokio::select! {
+                    recv = output.recv() => match recv {
+                        Ok(bytes) => {
+                            if bytes.is_empty() {
+                                break;
+                            }
+                            reader.output(&bytes);
+                        }
+                        Err(_) => break,
+                    },
+                    ev = async {
+                        match events.as_ref() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if events.is_some() => {
+                        if ev.is_err() {
+                            events = None;
+                        }
+                    }
                 }
-                reader.output(&bytes);
             }
             let code = reader
                 .terminal
@@ -583,33 +683,120 @@ async fn stream(
     binding: Option<Extension<SessionBinding>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let found = s.terminals.get(&tid, &sid);
-    if let Some(session) = &found
-        && let Ok((workspace_id, root)) = thread_workspace(&s, &tid)
-    {
-        session.ensure_workspace(Some(root.as_str()).filter(|root| !root.is_empty()), &workspace_id);
-    }
     let binding = binding.map(|Extension(binding)| binding);
     upgrade
-        .on_upgrade(move |socket| async move {
-            match found {
-                Some(session) => attach(socket, session, access, binding).await,
-                None => {
-                    let mut socket = socket;
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame { code: 4404, reason: "Terminal session not found".into() })))
-                        .await;
-                }
-            }
+        .on_upgrade(move |socket| {
+            attach_stream(s, access, binding, tid, sid, TerminalStream::Ws(socket))
         })
         .into_response()
 }
 
-async fn send(socket: &mut WebSocket, frame: &Value) -> bool {
-    socket.send(Message::Text(frame.to_string().into())).await.is_ok()
+pub(crate) async fn attach_channel(
+    state: Arc<AppState>,
+    access: Arc<Access>,
+    binding: Option<SessionBinding>,
+    thread_id: String,
+    session_id: String,
+    duplex: muteki_channel::ChannelDuplex,
+) {
+    attach_stream(
+        state,
+        access,
+        binding,
+        thread_id,
+        session_id,
+        TerminalStream::Channel(duplex),
+    )
+    .await;
 }
 
-async fn attach(mut socket: WebSocket, session: Arc<TerminalSession>, access: Arc<Access>, binding: Option<SessionBinding>) {
+enum TerminalStream {
+    Ws(WebSocket),
+    Channel(muteki_channel::ChannelDuplex),
+}
+
+impl TerminalStream {
+    async fn send_json(&mut self, frame: &Value) -> bool {
+        match self {
+            Self::Ws(socket) => socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_ok(),
+            Self::Channel(duplex) => duplex
+                .send(muteki_channel::DuplexMessage::Text(frame.to_string()))
+                .await
+                .is_ok(),
+        }
+    }
+
+    async fn recv_text(&mut self) -> Option<Option<String>> {
+        match self {
+            Self::Ws(socket) => match socket.recv().await {
+                Some(Ok(Message::Text(text))) => Some(Some(text.to_string())),
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => None,
+                Some(Ok(_)) => Some(None),
+            },
+            Self::Channel(duplex) => match duplex.recv().await {
+                Some(Ok(muteki_channel::DuplexMessage::Text(text))) => Some(Some(text)),
+                Some(Ok(muteki_channel::DuplexMessage::Binary(bytes))) => {
+                    Some(String::from_utf8(bytes.to_vec()).ok())
+                }
+                Some(Ok(muteki_channel::DuplexMessage::Close(_))) | None | Some(Err(_)) => None,
+            },
+        }
+    }
+
+    async fn close_with(&mut self, code: u16, reason: &str) {
+        match self {
+            Self::Ws(socket) => {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.to_owned().into(),
+                    })))
+                    .await;
+            }
+            Self::Channel(duplex) => {
+                let _ = duplex
+                    .send(muteki_channel::DuplexMessage::Close(Some(
+                        reason.to_owned(),
+                    )))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn attach_stream(
+    s: Arc<AppState>,
+    access: Arc<Access>,
+    binding: Option<SessionBinding>,
+    tid: String,
+    sid: String,
+    mut stream: TerminalStream,
+) {
+    let found = s.terminals.get(&tid, &sid);
+    if let Some(session) = &found
+        && let Ok((workspace_id, root)) = thread_workspace(&s, &tid)
+    {
+        session.ensure_workspace(
+            Some(root.as_str()).filter(|root| !root.is_empty()),
+            &workspace_id,
+        );
+    }
+    let Some(session) = found else {
+        stream.close_with(4404, "Terminal session not found").await;
+        return;
+    };
+    attach(stream, session, access, binding).await;
+}
+
+async fn attach(
+    mut stream: TerminalStream,
+    session: Arc<TerminalSession>,
+    access: Arc<Access>,
+    binding: Option<SessionBinding>,
+) {
     let (hello, history, status, mut frames) = {
         let state = session.state.lock().unwrap();
         let public = session.public_locked(&state);
@@ -622,28 +809,24 @@ async fn attach(mut socket: WebSocket, session: Arc<TerminalSession>, access: Ar
         )
     };
     for frame in [&hello, &history, &status] {
-        if !send(&mut socket, frame).await {
+        if !stream.send_json(frame).await {
             return;
         }
     }
     let mut check = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            incoming = socket.recv() => {
-                let Some(Ok(message)) = incoming else { return };
-                let text = match message {
-                    Message::Text(text) => text.to_string(),
-                    Message::Close(_) => return,
-                    _ => continue,
-                };
+            incoming = stream.recv_text() => {
+                let Some(maybe_text) = incoming else { return };
+                let Some(text) = maybe_text else { continue };
                 if let Some(reply) = client_frame(&session, &text)
-                    && !send(&mut socket, &reply).await
+                    && !stream.send_json(&reply).await
                 {
                     return;
                 }
             }
             frame = frames.recv() => match frame {
-                Ok(frame) => if !send(&mut socket, &frame).await { return },
+                Ok(frame) => if !stream.send_json(&frame).await { return },
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
@@ -651,7 +834,7 @@ async fn attach(mut socket: WebSocket, session: Arc<TerminalSession>, access: Ar
                 if let Some(binding) = &binding
                     && !access.still_valid(&binding.token, &binding.revision)
                 {
-                    let _ = socket.send(Message::Close(Some(CloseFrame { code: 4401, reason: "Session expired".into() }))).await;
+                    stream.close_with(4401, "Session expired").await;
                     return;
                 }
             }
@@ -711,7 +894,7 @@ async fn run_command(
         return Err(surface(StatusCode::BAD_REQUEST, "请输入命令"));
     }
     let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    let child = crate::host_process::command(shell)
+    let mut child = crate::host_process::command(shell)
         .args(["-lc", value])
         .current_dir(&root)
         .stdin(std::process::Stdio::null())
@@ -720,16 +903,56 @@ async fn run_command(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| surface(StatusCode::BAD_REQUEST, &error.to_string()))?;
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| surface(StatusCode::BAD_REQUEST, "命令执行超过 30 秒"))?
-        .map_err(|error| surface(StatusCode::BAD_REQUEST, &error.to_string()))?;
-    let mut combined = output.stdout;
-    combined.extend(output.stderr);
-    let truncated = combined.len() > MAX_COMMAND_OUTPUT;
-    combined.truncate(MAX_COMMAND_OUTPUT);
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut reader) = pipe else { return Ok::<_, std::io::Error>((Vec::new(), false)); };
+        let mut buf = Vec::new();
+        (&mut reader).take((MAX_COMMAND_OUTPUT + 1) as u64).read_to_end(&mut buf).await?;
+        let truncated = buf.len() > MAX_COMMAND_OUTPUT;
+        if truncated {
+            buf.truncate(MAX_COMMAND_OUTPUT);
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+        }
+        Ok((buf, truncated))
+    };
+    let read_err_capped = |pipe: Option<tokio::process::ChildStderr>| async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut reader) = pipe else { return Ok::<_, std::io::Error>((Vec::new(), false)); };
+        let mut buf = Vec::new();
+        (&mut reader).take((MAX_COMMAND_OUTPUT + 1) as u64).read_to_end(&mut buf).await?;
+        let truncated = buf.len() > MAX_COMMAND_OUTPUT;
+        if truncated {
+            buf.truncate(MAX_COMMAND_OUTPUT);
+            let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+        }
+        Ok((buf, truncated))
+    };
+    let (status, (mut combined, out_trunc), (err_bytes, err_trunc)) = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        tokio::try_join!(
+            child.wait(),
+            read_capped(stdout.take()),
+            read_err_capped(stderr.take()),
+        )
+    })
+    .await
+    .map_err(|_| surface(StatusCode::BAD_REQUEST, "命令执行超过 30 秒"))?
+    .map_err(|error| surface(StatusCode::BAD_REQUEST, &error.to_string()))?;
+    let mut truncated = out_trunc || err_trunc;
+    if combined.len() < MAX_COMMAND_OUTPUT && !err_bytes.is_empty() {
+        let room = MAX_COMMAND_OUTPUT - combined.len();
+        if err_bytes.len() > room {
+            combined.extend_from_slice(&err_bytes[..room]);
+            truncated = true;
+        } else {
+            combined.extend_from_slice(&err_bytes);
+        }
+    } else if !err_bytes.is_empty() {
+        truncated = true;
+    }
     Ok(Json(json!({
-        "command": value, "cwd": root.to_string_lossy(), "exit_code": output.status.code(),
+        "command": value, "cwd": root.to_string_lossy(), "exit_code": status.code(),
         "output": String::from_utf8_lossy(&combined), "truncated": truncated,
     })))
 }

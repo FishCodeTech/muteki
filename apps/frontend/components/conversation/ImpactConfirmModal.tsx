@@ -86,17 +86,17 @@ const FILE_MODE_OPTIONS: Array<SegmentOption<ImpactFileMode>> = [
 ];
 
 const MODE_TITLE: Record<string, string> = {
-  retry: "重新执行本轮",
-  edit_resend: "从此处编辑",
-  fork: "Fork 对话",
-  native_rewind: "回退聊天历史",
+  retry: "重新生成",
+  edit_resend: "编辑消息",
+  fork: "从这里分叉",
+  native_rewind: "回退到这里",
 };
 
 const MODE_OPTIONS: Array<SegmentOption<ImpactMode>> = [
-  { value: "retry", label: "重新执行", icon: "retry" },
+  { value: "retry", label: "重新生成", icon: "retry" },
   { value: "edit_resend", label: "编辑重发", icon: "pencilLine" },
-  { value: "fork", label: "Fork", icon: "gitFork" },
-  { value: "native_rewind", label: "回退聊天历史", icon: "undo" },
+  { value: "fork", label: "从这里分叉", icon: "gitFork" },
+  { value: "native_rewind", label: "回退到这里", icon: "undo" },
 ];
 
 const MAX_FILES = 8;
@@ -108,11 +108,11 @@ function isImpactMode(value: string): value is ImpactMode {
 function modeVisual(mode: ImpactMode, filePolicy: string): { icon: IconName; tone: NonNullable<DialogProps["tone"]>; confirm: string } {
   switch (mode) {
     case "retry":
-      return { icon: "retry", tone: "default", confirm: "重新执行" };
+      return { icon: "retry", tone: "default", confirm: "重新生成" };
     case "edit_resend":
       return { icon: "pencilLine", tone: "default", confirm: "编辑并重发" };
     case "fork":
-      return { icon: "gitFork", tone: "accent", confirm: "创建 Fork" };
+      return { icon: "gitFork", tone: "accent", confirm: "创建分叉" };
     case "native_rewind":
       return { icon: "undo", tone: filePolicy === "sync_files" ? "danger" : "warning", confirm: "回退" };
     default: {
@@ -167,7 +167,7 @@ function ImpactRow({
   }[tone];
   return (
     <li className="flex items-start gap-3 px-3 py-2.5">
-      <Icon name={icon} size={15} className={cn("mt-[3px] shrink-0", iconTone)} />
+      <Icon name={icon} size={16} className={cn("mt-[3px] shrink-0", iconTone)} />
       <div className="min-w-0 flex-1">
         <p className="text-cx-sm leading-5 text-cx-fg" data-testid={testId}>{children}</p>
         {hint ? <p className="mt-0.5 text-cx-xs leading-[18px] text-cx-fg-3">{hint}</p> : null}
@@ -218,14 +218,14 @@ export function ImpactConfirmModal({
     : "";
   const baseVisual = knownMode ? modeVisual(knownMode, filePolicy) : { icon: "retry" as IconName, tone: "default" as const, confirm: "继续" };
   const visual = restoring
-    ? { ...baseVisual, tone: "danger" as const, confirm: mode === "edit_resend" ? "回退文件并重发" : "回退文件并重新执行" }
+    ? { ...baseVisual, tone: "danger" as const, confirm: mode === "edit_resend" ? "回退文件并重发" : "回退文件并重新生成" }
     : baseVisual;
   const threadId = threadIdProp || (preview as { thread_id?: string }).thread_id || "";
   const confirmDisabled = loading || !knownMode || (mode === "edit_resend" && !editedText?.trim()) || (mode === "native_rewind" && rewindDisabled);
   const showRewind = mode === "native_rewind" || Boolean(onSwitchMode);
   const attachments = preview.attachments_affected || [];
   const rewindStatus = rewindDisabled
-    ? (rewindReason || preview.provider?.reason || "当前 Runtime 未确认支持原生回退")
+    ? (rewindReason || preview.provider?.reason || "当前模型不支持回退")
     : (preview.provider?.reason || "同步回退聊天与引擎历史，保留文件");
   const sideEffects = mapExternalSideEffects(preview.external_side_effects);
 
@@ -246,7 +246,7 @@ export function ImpactConfirmModal({
       description={restoring
         ? "重建对话文本历史，并按该轮开始时的快照回退工作区文件。"
         : preview.guarantees?.honest_label
-          || "明确区分文本重建、Fork 与 Provider 原生回退；默认保留工作区文件。"}
+          || "区分文本重建、分叉与模型原生回退；默认保留工作区文件。"}
       dismissable={!loading}
       testId="c11-impact-modal"
       footer={(
@@ -409,7 +409,7 @@ export function ImpactConfirmModal({
                   const removing = change.action === "delete";
                   return (
                     <li key={change.path} className="flex h-8 items-center gap-2 px-3">
-                      <Icon name={removing ? "trash" : "undo"} size={13} className={cn("shrink-0", removing ? "text-cx-danger" : "text-cx-fg-4")} />
+                      <Icon name={removing ? "trash" : "undo"} size={14} className={cn("shrink-0", removing ? "text-cx-danger" : "text-cx-fg-4")} />
                       <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs">
                         <span className="text-cx-fg-4">{dir}</span>
                         <span className="text-cx-fg">{name}</span>
@@ -463,7 +463,7 @@ export function ImpactConfirmModal({
                           className="group/file flex h-8 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-cx-hover"
                         >
                           {content}
-                          <Icon name="arrowUpRight" size={13} className="shrink-0 text-cx-fg-4 opacity-0 transition-opacity group-hover/file:opacity-100" />
+                          <Icon name="arrowUpRight" size={14} className="shrink-0 text-cx-fg-4 opacity-0 transition-opacity group-hover/file:opacity-100" />
                         </button>
                       ) : (
                         <div className="flex h-8 items-center gap-2 px-3">{content}</div>
@@ -503,15 +503,15 @@ export function ImpactConfirmModal({
         {mode === "native_rewind" && rewindDisabled ? (
           <Callout
             tone="warning"
-            title="原生回退不可用"
+            title="当前模型不支持回退"
             action={onSwitchMode ? (
               <>
-                <Button size="sm" variant="secondary" onClick={() => onSwitchMode("fork")} data-testid="c11-alt-fork">改用 Fork</Button>
-                <Button size="sm" variant="secondary" onClick={() => onSwitchMode("retry")} data-testid="c11-alt-retry">改用重新执行</Button>
+                <Button size="sm" variant="secondary" onClick={() => onSwitchMode("fork")} data-testid="c11-alt-fork">改用「从这里分叉」</Button>
+                <Button size="sm" variant="secondary" onClick={() => onSwitchMode("retry")} data-testid="c11-alt-retry">改用「重新生成」</Button>
               </>
             ) : undefined}
           >
-            替代：{preview.provider?.alternative || "可改用 Fork 或重新执行本轮（保留文件）"}
+            替代：{preview.provider?.alternative || "可用「从这里分叉」或「重新生成」代替"}
           </Callout>
         ) : null}
       </div>

@@ -81,9 +81,9 @@ function getStatusClass(status: ToolResultStatus) {
 }
 
 function KindIcon({ kind }: { kind: ToolResultKind }) {
-  if (kind === "terminal") return <Icon name="terminal" size={15} />;
-  if (kind === "request") return <Icon name="braces" size={15} />;
-  return <Icon name="wrench" size={15} />;
+  if (kind === "terminal") return <Icon name="terminal" size={16} />;
+  if (kind === "request") return <Icon name="braces" size={16} />;
+  return <Icon name="wrench" size={16} />;
 }
 
 function StatusIcon({ status }: { status: ToolResultStatus }) {

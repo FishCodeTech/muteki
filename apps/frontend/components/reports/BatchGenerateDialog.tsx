@@ -197,7 +197,7 @@ export function BatchGenerateDialog({ open, onClose }: { open: boolean; onClose:
           {groups.out.import.length > 0 && (
             <section>
               <h3 className="mb-1 flex items-center gap-2 text-cx-xs font-semibold text-cx-fg-2">
-                <Icon name="fileDown" size={13} className="text-cx-fg-3" />
+                <Icon name="fileDown" size={14} className="text-cx-fg-3" />
                 {t("reports.batch.groupImport", { n: groups.out.import.length })}
               </h3>
               <div className="flex flex-col">{groups.out.import.map((c) => row(c, "import"))}</div>
@@ -207,7 +207,7 @@ export function BatchGenerateDialog({ open, onClose }: { open: boolean; onClose:
             <section>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-cx-xs font-semibold text-cx-fg-2">
-                  <Icon name="sparkles" size={13} className="text-cx-fg-3" />
+                  <Icon name="sparkles" size={14} className="text-cx-fg-3" />
                   {t("reports.batch.groupGenerate", { n: groups.out.generate.length })}
                   <span className="font-normal text-cx-warning">{t("reports.batch.quotaHint")}</span>
                 </h3>

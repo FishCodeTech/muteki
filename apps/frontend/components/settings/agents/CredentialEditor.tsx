@@ -395,7 +395,7 @@ export function CredentialEditor({ mode, engine, engineLabel, credential, authJs
       {connection === "custom_endpoint" ? (
         <p className="flex items-center gap-1.5 text-cx-xs text-cx-fg-3">
           <Tooltip content={`Worker 使用 ${engineLabel} 引擎调用该端点；Reason / Titler 复用时由 Muteki 后端直接发送 HTTP 请求，不会启动该 Agent。`}>
-            <span tabIndex={0} aria-label="自定义端点的使用方式" className="grid size-5 place-items-center rounded-md outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"><Icon name="info" size={13} /></span>
+            <span tabIndex={0} aria-label="自定义端点的使用方式" className="grid size-5 place-items-center rounded-md outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]"><Icon name="info" size={14} /></span>
           </Tooltip>
           同时可供 Worker 和 Reason / Titler 使用
         </p>
@@ -516,7 +516,7 @@ export function CredentialEditor({ mode, engine, engineLabel, credential, authJs
       <div>
         <button type="button" aria-expanded={advanced} onClick={() => setAdvanced(value => !value)}
           className="inline-flex items-center gap-1.5 rounded-md text-cx-xs text-cx-fg-3 outline-none hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]">
-          <Icon name="chevronDown" size={13} className={cn("transition-transform", advanced && "rotate-180")} />高级：默认模型与候选模型
+          <Icon name="chevronDown" size={14} className={cn("transition-transform", advanced && "rotate-180")} />高级：默认模型与候选模型
         </button>
         <Collapse open={advanced}>
           <div className="mt-3 grid gap-4 sm:grid-cols-2">

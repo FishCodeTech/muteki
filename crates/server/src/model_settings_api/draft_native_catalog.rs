@@ -92,12 +92,55 @@ async fn run(command: &mut Command, seconds: u64, input: Option<String>) -> Resu
         })
 }
 
+struct PiProbeResult {
+    success: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    rpc: bool,
+}
+
+impl PiProbeResult {
+    fn from_output(output: Output, rpc: bool) -> Self {
+        Self {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            rpc,
+        }
+    }
+}
+
+fn isolated_env_pairs(agent_dir: &Path, home: &Path) -> Vec<(String, String)> {
+    let mut pairs = vec![
+        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+        ("XDG_CONFIG_HOME".to_owned(), home.join(".config").to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".to_owned(), home.join(".local/share").to_string_lossy().into_owned()),
+        ("XDG_CACHE_HOME".to_owned(), home.join(".cache").to_string_lossy().into_owned()),
+        ("PI_CODING_AGENT_DIR".to_owned(), agent_dir.to_string_lossy().into_owned()),
+        ("MUTEKI_HOST_DISCOVERY".to_owned(), "0".to_owned()),
+        ("NO_COLOR".to_owned(), "1".to_owned()),
+    ];
+    for key in [
+        "OPENAI_API_KEY",
+        "OPENAI_API_KEY_FILE",
+        "OPENAI_BASE_URL",
+        "MUTEKI_PI_PROVIDER",
+        "MUTEKI_PI_MODEL",
+        "PI_PROVIDER",
+        "PI_MODEL",
+    ] {
+        pairs.push((key.to_owned(), String::new()));
+    }
+    pairs
+}
+
 async fn local(
     state: &AppState,
     body: &Value,
-    script: &Path,
     scratch: &Path,
-) -> Result<(Output, bool), agent_runtime::RuntimeError> {
+) -> Result<PiProbeResult, agent_runtime::RuntimeError> {
     let descriptor = agent_runtime::descriptors::find("pi")
         .ok_or_else(|| agent_runtime::RuntimeError::new("cli_missing", "CLI 不存在"))?;
     let runtime = runtime_key(body);
@@ -119,35 +162,28 @@ async fn local(
     std::fs::create_dir_all(&agent_dir).map_err(|error| {
         agent_runtime::RuntimeError::new("catalog_request_failed", error.to_string())
     })?;
-    let mut probe = crate::host_process::node_command();
-    probe
-        .arg(script)
-        .arg(&binary.path)
-        .stdin(std::process::Stdio::null());
-    isolated_env(&mut probe, &agent_dir, scratch);
+    let mut envs = isolated_env_pairs(&agent_dir, scratch);
     if let Ok(path_env) = agent_runtime::binaries::launch_path(&binary.path) {
-        probe.env("PATH", path_env);
+        envs.push(("PATH".to_owned(), path_env));
     }
-    match run(&mut probe, 35, None).await {
-        Ok(output)
-            if output.status.success()
-                && output
-                    .stdout
-                    .iter()
-                    .skip_while(|byte| byte.is_ascii_whitespace())
-                    .next()
-                    == Some(&b'{') =>
-        {
-            Ok((output, true))
-        }
+    match super::pi_rpc_catalog::discover(&binary.path, &envs, 35).await {
+        Ok(payload) => Ok(PiProbeResult {
+            success: true,
+            code: Some(0),
+            stdout: payload.to_string(),
+            stderr: String::new(),
+            rpc: true,
+        }),
         Err(error) if error.code == "timeout" => Err(error),
-        _ => {
+        Err(_) => {
             let mut fallback = crate::host_process::binary_command(&binary.path)?;
             fallback
                 .arg("--list-models")
                 .stdin(std::process::Stdio::null());
             isolated_env(&mut fallback, &agent_dir, scratch);
-            run(&mut fallback, 45, None).await.map(|output| (output, false))
+            run(&mut fallback, 45, None)
+                .await
+                .map(|output| PiProbeResult::from_output(output, false))
         }
     }
 }
@@ -331,11 +367,9 @@ fn parsed_models(stdout: &str, rpc: bool, provider: &str) -> Vec<Value> {
     models
 }
 
-fn detail(output: &Output) -> String {
-    let code = output.status.code().unwrap_or(-1);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = [stderr.as_ref(), stdout.as_ref()]
+fn detail_parts(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let code = code.unwrap_or(-1);
+    let line = [stderr, stdout]
         .into_iter()
         .find_map(|text| text.trim().lines().last().filter(|line| !line.is_empty()));
     match line {
@@ -345,6 +379,14 @@ fn detail(output: &Output) -> String {
         ),
         None => format!("模型测试退出 {code}"),
     }
+}
+
+fn detail(output: &Output) -> String {
+    detail_parts(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
 }
 
 pub(super) async fn refresh_pi(state: &AppState, id: &str, body: &Value) -> Reply {
@@ -357,29 +399,29 @@ pub(super) async fn refresh_pi(state: &AppState, id: &str, body: &Value) -> Repl
         .prefix("muteki-pi-catalog-draft-")
         .tempdir_in(&root)
         .map_err(storage)?;
-    let script = scratch.path().join("pi-model-catalog.mjs");
-    std::fs::write(
-        &script,
-        include_str!(
-            "../../../../docker/worker-common/pi_model_catalog.mjs"
-        ),
-    )
-    .map_err(storage)?;
     let result = if text(body, "backend") == "container" {
-        container(&script).await
+        let script = scratch.path().join("pi-model-catalog.mjs");
+        std::fs::write(
+            &script,
+            include_str!(
+                "../../../../docker/worker-common/pi_model_catalog.mjs"
+            ),
+        )
+        .map_err(storage)?;
+        container(&script)
+            .await
+            .map(|(output, rpc)| PiProbeResult::from_output(output, rpc))
     } else {
-        local(state, body, &script, scratch.path()).await
+        local(state, body, scratch.path()).await
     };
     let (ok, models, detail, source, error_code) = match result {
-        Ok((output, rpc)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let models = parsed_models(&stdout, rpc, text(body, "provider"));
-            let success = output.status.success() && !models.is_empty();
+        Ok(probe) => {
+            let models = parsed_models(&probe.stdout, probe.rpc, text(body, "provider"));
+            let success = probe.success && !models.is_empty();
             let code = if success {
                 ""
             } else {
-                let log = format!("{}\n{}", stdout, String::from_utf8_lossy(&output.stderr))
-                    .to_lowercase();
+                let log = format!("{}\n{}", probe.stdout, probe.stderr).to_lowercase();
                 if [
                     "not logged in",
                     "login required",
@@ -393,7 +435,7 @@ pub(super) async fn refresh_pi(state: &AppState, id: &str, body: &Value) -> Repl
                 .any(|marker| log.contains(marker))
                 {
                     "not_logged_in"
-                } else if output.status.success() {
+                } else if probe.success {
                     "model_catalog_unsupported"
                 } else {
                     "catalog_request_failed"
@@ -402,7 +444,7 @@ pub(super) async fn refresh_pi(state: &AppState, id: &str, body: &Value) -> Repl
             let message = if success {
                 format!("发现 {} 个模型", models.len())
             } else {
-                detail(&output)
+                detail_parts(probe.code, &probe.stdout, &probe.stderr)
             };
             (success, models, message, "pi_cli", code)
         }

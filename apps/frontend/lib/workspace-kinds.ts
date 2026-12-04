@@ -31,6 +31,74 @@ export interface WorkspaceKindEntry {
   ready: boolean;
 }
 
+export const DEFAULT_WORKSPACE_KINDS: readonly WorkspaceKindEntry[] = [
+  {
+    id: "conversation",
+    moduleId: "builtin.conversation",
+    title: "对话",
+    description: "Local conversations",
+    icon: "message-circle",
+    route: "/chat",
+    createEntry: "/chat",
+    aggregateType: "thread",
+    state: "registered",
+    taskKinds: ["conversation", "coding"],
+    ready: false,
+  },
+  {
+    id: "single-security-task",
+    moduleId: "builtin.single-security-task",
+    title: "CTF 工作台",
+    description: "Security task",
+    icon: "flag",
+    route: "/ctf",
+    createEntry: "/ctf",
+    aggregateType: "run",
+    state: "registered",
+    taskKinds: ["ctf"],
+    ready: false,
+  },
+  {
+    id: "pentest",
+    moduleId: "builtin.pentest",
+    title: "渗透测试",
+    description: "Security assessment",
+    icon: "shield",
+    route: "/pentest",
+    createEntry: "/pentest",
+    aggregateType: "run",
+    state: "registered",
+    taskKinds: ["pentest"],
+    ready: false,
+  },
+  {
+    id: "src",
+    moduleId: "builtin.src",
+    title: "SRC 赏金",
+    description: "SRC 工作台",
+    icon: "target",
+    route: "/src",
+    createEntry: "/src",
+    aggregateType: "task",
+    state: "registered",
+    taskKinds: ["src.bounty"],
+    ready: false,
+  },
+  {
+    id: "competition",
+    moduleId: "builtin.competition",
+    title: "比赛",
+    description: "比赛工作台",
+    icon: "trophy",
+    route: "/competitions",
+    createEntry: "/competitions",
+    aggregateType: "competition",
+    state: "registered",
+    taskKinds: ["competition"],
+    ready: false,
+  },
+];
+
 async function fetchWorkspaceKinds(): Promise<WorkspaceKindInfo[]> {
   const res = await apiFetch("/api/workspace-kinds");
   if (!res.ok) {

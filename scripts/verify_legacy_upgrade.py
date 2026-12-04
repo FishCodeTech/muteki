@@ -196,7 +196,7 @@ def verify_native_web(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="0.5.3")
+    parser.add_argument("--version", default="0.5.4")
     parser.add_argument("--assets", type=Path, required=True)
     args = parser.parse_args()
 
@@ -328,7 +328,7 @@ def main() -> int:
                 raise RuntimeError(f"升级后的命令没有运行 {version}：{installed}")
             current = (install / "current").resolve()
             native = current / "native"
-            if not (native / "bin" / "muteki-server").is_file() or not (native / "frontend" / "server.js").is_file():
+            if not (native / "bin" / "muteki-server").is_file() or not (native / "frontend" / "index.html").is_file():
                 raise RuntimeError("升级后的托管安装缺少原生服务或前端")
             migrated_metadata = json.loads((install / "install.json").read_text(encoding="utf-8"))
             native_state = Path(migrated_metadata["native_state_root"]).resolve()

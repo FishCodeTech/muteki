@@ -325,7 +325,7 @@ export function AgentExtensionsSettings({navigation}: {navigation: SettingsNavig
     {sourceTab === "managed" ? <section className="ae-list" aria-label="已安装扩展">
       <div className="ae-list-head"><span>已安装扩展</span><span>组件</span><span>{ENGINES[engine]} 兼容与连接</span><span>{selectedMode.label}适用</span></div>
       {browserVisible && <div className="ae-row ae-row-builtin" data-testid="agent-browser-builtin">
-        <div className="ae-row-name"><span className="ae-row-icon"><Icon name="globe" size={17} /></span>
+        <div className="ae-row-name"><span className="ae-row-icon"><Icon name="globe" size={16} /></span>
           <div><strong>agent-browser</strong><p>共享 Run 会话与 Cookie；Worker 独立标签页，关键页面可保存截图。</p>
             <small>运行时内置 · 容器 Worker</small></div></div>
         <div className="ae-row-components"><span>Skill</span><span>浏览器 CLI</span></div>
@@ -350,7 +350,7 @@ export function AgentExtensionsSettings({navigation}: {navigation: SettingsNavig
         return <div className="ae-row" key={item.id} data-plugin-id={item.id}
           onContextMenu={event => { contextMenu.onContextMenu(event); if (event.defaultPrevented) setContextPackageId(item.id); }}
           onKeyDown={event => { contextMenu.onKeyDown(event); if (event.defaultPrevented) setContextPackageId(item.id); }}>
-          <div className="ae-row-name"><span className="ae-row-icon"><Icon name={item.mcp_servers.length ? "plug" : "sparkles"} size={17} /></span>
+          <div className="ae-row-name"><span className="ae-row-icon"><Icon name={item.mcp_servers.length ? "plug" : "sparkles"} size={16} /></span>
             <div><button type="button" onClick={() => setDetailId(item.id)}>{item.name}</button><p>{item.description}</p>
               <small>{item.version} · {item.enabled ? "全局启用" : "全局停用"}</small></div></div>
           <div className="ae-row-components">{item.skills.length > 0 && <span>{item.skills.length} Skill</span>}{item.mcp_servers.length > 0 && <span>{item.mcp_servers.length} MCP</span>}
@@ -365,7 +365,7 @@ export function AgentExtensionsSettings({navigation}: {navigation: SettingsNavig
         </div>;
       })}
       {!catalog && !error && <div className="ae-empty">正在加载…</div>}
-      {catalog && packages.length === 0 && !browserVisible && <div className="ae-empty"><Icon name="layers" size={23} /><strong>{query || filter !== "all" ? "没有匹配的扩展" : "尚未安装扩展"}</strong>
+      {catalog && packages.length === 0 && !browserVisible && <div className="ae-empty"><Icon name="layers" size={24} /><strong>{query || filter !== "all" ? "没有匹配的扩展" : "尚未安装扩展"}</strong>
         <p>{query || filter !== "all" ? "试试其他名称或类型。" : `添加 Skill、插件或 MCP，并选择在${selectedMode.label}中使用。`}</p>
         {!query && filter === "all" && <Button variant="outline" className="mt-2" onClick={openInstall}>添加扩展</Button>}</div>}
     </section> : <section className="ae-native" aria-label="服务宿主 Agent 能力">

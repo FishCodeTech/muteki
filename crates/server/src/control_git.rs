@@ -16,14 +16,10 @@ fn check(
     s: &AppState,
     caller: &str,
     target: &str,
-    remote: bool,
+    _remote: bool,
     mutation: bool,
 ) -> Result<Value, Value> {
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, target, &grant)?;
-    if remote && !grant.categories.contains(&control::Category::GitRemote) {
-        return Err(error("git_remote permission is required"));
-    }
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     let doc = chat::load(s, target).map_err(|(_, b)| b.0["error"].clone())?;
     if mutation && doc["thread"]["state"]["lineage"]["native_subagent"].is_string() {
         return Err(error("provider-native mirror threads are read-only"));
@@ -50,14 +46,12 @@ pub(crate) fn repository_boundary(cwd: &Path, bound: &Path) -> Result<PathBuf, S
 }
 pub async fn read(s: &Arc<AppState>, caller: &str, p: GetGitParams) -> Result<Value, Value> {
     let (target, cwd, bound) = if let Some(project) = &p.project_id {
-        let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-        let own =
-            chat::load(s, caller).map_err(|(_, b)| b.0["error"].clone())?["thread"]["project_id"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned();
-        if !grant.scope.reaches(&own, project) {
-            return Err(error("project is outside the caller's scope"));
+        if !control::src_isolation_allows_project(s, caller, project) {
+            return Err(json!({
+                "code": "control.scope.outside",
+                "category": "permission",
+                "message": format!("project {project} is outside your SRC Project isolation scope.")
+            }));
         }
         let root = crate::workspace_read_api::project_bound_root(s, project).map_err(|(_, b)|b.0["error"].clone())?;
         (None, root.clone(), root)

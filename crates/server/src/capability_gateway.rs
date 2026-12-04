@@ -325,11 +325,14 @@ pub fn any_surface_enabled(s: &AppState, owner: &str) -> bool {
     let plugin_control_ok = plugins::registry(s)
         .map(|registry| registry.control_enabled())
         .unwrap_or(true);
+    let packages_enabled = packages_enabled_for_thread(&s.store, owner)
+        && plugins::registry(s).is_ok_and(|registry| registry.has_enabled_chat_mcp("pi"));
     (plugin_control_ok && capabilities::collab_enabled_for_thread(s, owner))
         || capabilities::browser_enabled(s)
         || capabilities::computer_enabled(s)
         || (plugin_control_ok
             && (mode != "conversation" || capabilities::platform_enabled_for_thread(s, owner)))
+        || packages_enabled
 }
 
 /// Both switches the legacy control endpoint answers to: the capability policy
@@ -956,6 +959,8 @@ pub(crate) fn is_src_platform_core_tool(name: &str) -> bool {
             | "muteki_get_src_policy"
             | "muteki_renew_src_authorization"
             | "muteki_src_workbench_snapshot"
+            | "muteki_src_workbench_focus"
+            | "muteki_src_report_draft_save"
             | "muteki_list_chat_plugins"
             | "muteki_list_platform_extensions"
             | "muteki_list_src_records"
@@ -998,6 +1003,7 @@ pub(crate) fn is_src_platform_core_tool(name: &str) -> bool {
             | "muteki_list_src_runs"
             | "muteki_ensure_src_run"
             | "muteki_start_src_run"
+            | "muteki_pentest_deep_dive"
             | "muteki_src_run_intervene"
             | "muteki_get_src_coordination_status"
             | "muteki_src_coordination_decide"
@@ -1005,6 +1011,16 @@ pub(crate) fn is_src_platform_core_tool(name: &str) -> bool {
             | "muteki_src_connector_batches"
             | "muteki_exchange_draft_save"
             | "muteki_exchange_draft_execute"
+            | "muteki_http_send"
+            | "muteki_identity_diff"
+            | "muteki_mutator_save"
+            | "muteki_identity_contexts"
+            | "muteki_proxy_bridge_start"
+            | "muteki_proxy_bridge_status"
+            | "muteki_oast_token_mint"
+            | "muteki_oast_poll"
+            | "muteki_src_graph_commit"
+            | "muteki_src_graph_query"
             | "muteki_exchange_record"
             | "muteki_asset_observe"
             | "muteki_finding_claim_create"
@@ -1122,10 +1138,16 @@ async fn catalog_for_surface(s: &Arc<AppState>, grant: &Grant, surface: Option<&
             tool["_meta"] = json!({"anthropic/alwaysLoad": true});
         }
     }
+    tools.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
     tools
 }
 
-const ALWAYS_LOAD: [&str; 17] = [
+const ALWAYS_LOAD: [&str; 18] = [
     "chat_browser_status",
     "chat_browser_open",
     "chat_computer_status",
@@ -1137,6 +1159,7 @@ const ALWAYS_LOAD: [&str; 17] = [
     "muteki_outline",
     "muteki_report_result",
     "muteki_src_todo_save",
+    "muteki_src_workbench_focus",
     "muteki_src_project_memory_get",
     "muteki_src_project_memory_save",
     PLATFORM_DISCOVER_TOOL,
@@ -1148,6 +1171,10 @@ const ALWAYS_LOAD: [&str; 17] = [
 /// One input-schema shape every engine accepts: an object root with
 /// properties and `required` only as a non-empty list (Droid skips a tool
 /// whose `required` is empty or null).
+pub fn canonical_tool_input_schema(schema: &Value) -> Value {
+    normalize_input_schema(schema)
+}
+
 fn normalize_input_schema(schema: &Value) -> Value {
     fn strip(value: &mut Value) {
         match value {
@@ -1177,6 +1204,7 @@ fn normalize_input_schema(schema: &Value) -> Value {
         }
     }
     strip(&mut schema);
+    schema.sort_all_objects();
     schema
 }
 
@@ -1679,6 +1707,13 @@ async fn dispatch_bound(s:&Arc<AppState>,grant:&Grant,token:&str,name:&str,argum
         Err(error) => {
             return failed_invocation(invocation, error.code, &error.message);
         }
+    }
+    if !packages_enabled_for_thread(&s.store, &grant.owner) {
+        return failed_invocation(
+            invocation,
+            "src.packages.delegation_required",
+            "当前 SRC 会话角色不允许直接调用第三方聊天插件 MCP 工具；请委派 delegation_profile=\"scoped_execution\" 子线程执行。",
+        );
     }
     let Ok(registry) = plugins::registry(s) else {
         return failed_invocation(invocation,

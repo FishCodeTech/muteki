@@ -608,7 +608,10 @@ pub async fn start_droid_rpc(
     let stderr_task = tokio::spawn(async move {
         let mut captured = Vec::new();
         tokio::select! {
-            result = stderr.read_to_end(&mut captured) => result.map(|_| captured),
+            result = async { (&mut stderr).take(1024 * 1024).read_to_end(&mut captured).await } => {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                result.map(|_| captured)
+            }
             _ = startup_finished => {
                 tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await.map(|_| Vec::new())
             }
@@ -723,8 +726,8 @@ pub async fn start_droid_rpc(
         .or(model);
 
     let (cmd_tx, cmd_rx): (Sender<SessionCommand>, Receiver<SessionCommand>) =
-        smol::channel::unbounded();
-    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = smol::channel::unbounded();
+        smol::channel::bounded(512);
+    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = smol::channel::bounded(512);
     if let Some(pid)=pid {let _=evt_tx.try_send(AgentEvent::ProcessStarted{pid});}
 
     let _ = evt_tx.try_send(AgentEvent::SessionStarted {
@@ -747,6 +750,9 @@ pub async fn start_droid_rpc(
     let reader_sid_clone = reader_session_id.clone();
     let reader_model = model.clone();
     tokio::spawn(async move {
+        if let Some(snapshot) = opened.get("backgroundProcesses") {
+            let _ = reader_evt_tx.send(droid_events::background_snapshot(snapshot)).await;
+        }
         let mut assistant_buf = String::new();
         let mut projection=droid_events::Projection::default();
         projection.baseline=resume.as_ref().and_then(|value|value.get("usage_baseline")).filter(|value|value.is_object()).cloned().or_else(||opened.get("inclusiveTokenUsage").or_else(||opened.pointer("/settings/tokenUsage")).or_else(||opened.get("tokenUsage")).filter(|value|value.is_object()).cloned().or_else(||if resume.is_none(){Some(json!({"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheCreationTokens":0,"thinkingTokens":0}))}else{None}));
@@ -871,7 +877,7 @@ pub async fn start_droid_rpc(
                         .insert(req_id.clone(), requested.clone());
                     let questions = requested
                         .iter()
-                        .map(|q| UserInputQuestion { contract: agent::native_question_contract(q),
+                        .map(|q| UserInputQuestion { contract: agent::native_question_contract(q), 
                             id: q["index"].to_string(),
                             header: q["topic"].as_str().unwrap_or("").to_owned(),
                             question: q["question"].as_str().unwrap_or("").to_owned(),
@@ -922,6 +928,10 @@ pub async fn start_droid_rpc(
                 }
                 "agent_turn_completed" | "run_success" | "RunSuccess" | "turn_completed" => {
                     reader_turn.lock().unwrap().clear();
+                    projection.clear_turn_state();
+                    reader_reverse_ids.lock().unwrap().clear();
+                    reader_offers.lock().unwrap().clear();
+                    reader_questions.lock().unwrap().clear();
                     let text = std::mem::take(&mut assistant_buf);
                     if !text.is_empty() {
                         let _ = reader_evt_tx
@@ -948,6 +958,9 @@ pub async fn start_droid_rpc(
                 }
                 "run_failure" | "RunFailure" => {
                     reader_turn.lock().unwrap().clear();assistant_buf.clear();
+                    reader_reverse_ids.lock().unwrap().clear();
+                    reader_offers.lock().unwrap().clear();
+                    reader_questions.lock().unwrap().clear();
                     let _=reader_evt_tx.send(projection.settle_incomplete(&turn_id)).await;
                     let sid=reader_sid_clone.lock().unwrap().clone();
                     let _=reader_evt_tx.send(AgentEvent::SessionStarted{provider_session_id:sid.clone(),resume:ResumeCursor(json!({"session_id":sid,"usage_baseline":projection.baseline})),model:reader_model.clone()}).await;
@@ -972,6 +985,9 @@ pub async fn start_droid_rpc(
                 }
                 "run_interrupted" | "RunInterrupted" => {
                     reader_turn.lock().unwrap().clear();assistant_buf.clear();
+                    reader_reverse_ids.lock().unwrap().clear();
+                    reader_offers.lock().unwrap().clear();
+                    reader_questions.lock().unwrap().clear();
                     let _=reader_evt_tx.send(projection.settle_incomplete(&turn_id)).await;
                     let sid=reader_sid_clone.lock().unwrap().clone();
                     let _=reader_evt_tx.send(AgentEvent::SessionStarted{provider_session_id:sid.clone(),resume:ResumeCursor(json!({"session_id":sid,"usage_baseline":projection.baseline})),model:reader_model.clone()}).await;
@@ -986,6 +1002,10 @@ pub async fn start_droid_rpc(
                 _ => {}
             }
         }
+        projection.clear_turn_state();
+        reader_reverse_ids.lock().unwrap().clear();
+        reader_offers.lock().unwrap().clear();
+        reader_questions.lock().unwrap().clear();
         for (_,waiter) in reader_pending.lock().unwrap().drain(){let _=waiter.sender.send(Err(DroidFailure::Unknown("Droid session closed before replying".into())));}
         let _ = reader_evt_tx
             .send(AgentEvent::SessionClosed {
@@ -1069,6 +1089,15 @@ pub async fn start_droid_rpc(
                     if wire_id.as_ref().is_none_or(Value::is_null){let _=evt_tx.send(AgentEvent::ControlDelivery{request_id,operation:"user_input".into(),status:"failed".into(),error:Some(json!({"code":"droid.question_stale","message":"Native question request is unavailable"}))}).await;continue;}
                     let result=write_rpc(stdin.clone(),json!({"id":wire_id,"result":{"cancelled":answers.is_empty(),"answers":collected}})).await;
                     match result{Ok(())=>{reverse_ids.lock().unwrap().remove(&request_id);questions.lock().unwrap().remove(&request_id);let _=evt_tx.send(AgentEvent::UserInputResolved{request_id,answers}).await;},Err(err)=>{let _=evt_tx.send(AgentEvent::ControlDelivery{request_id,operation:"user_input".into(),status:"unknown".into(),error:Some(json!({"code":"droid.reply_unknown","message":err.to_string()}))}).await;}}
+                }
+                SessionCommand::StopBackgroundTask { task_id: Some(process_id) } => {
+                    let result = droid_live_request(&stdin, &pending, "droid.kill_background_process", json!({"processId":process_id})).await;
+                    let message = match result {
+                        Ok(reply) if reply["killed"] == true => continue,
+                        Ok(_) => format!("Droid did not confirm stopping background process {process_id}"),
+                        Err(error) => format!("Could not stop Droid background process {process_id}: {error}"),
+                    };
+                    let _ = evt_tx.send(AgentEvent::Warning { message }).await;
                 }
                 SessionCommand::Compact => {
                     if !active_turn.lock().unwrap().is_empty(){let _=evt_tx.send(AgentEvent::Warning{message:"Droid compaction rejected while a native turn is active".into()}).await;continue;}
@@ -1368,8 +1397,8 @@ pub async fn start_omp_rpc_v2(
     let tool_routes = Arc::new(tool_routes_map);
 
     let (cmd_tx, cmd_rx): (Sender<SessionCommand>, Receiver<SessionCommand>) =
-        smol::channel::unbounded();
-    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = smol::channel::unbounded();
+        smol::channel::bounded(512);
+    let (evt_tx, evt_rx): (Sender<AgentEvent>, Receiver<AgentEvent>) = smol::channel::bounded(512);
     if let Some(pid)=pid {let _=evt_tx.try_send(AgentEvent::ProcessStarted{pid});}
     let catalog = omp_request(
         &stdin,
@@ -1776,6 +1805,18 @@ pub async fn start_omp_rpc_v2(
                                 .await;
                         }
                         reader_turn.lock().unwrap().clear();
+                        tools.clear();
+                        let stale_steers: Vec<String> = reader_steering
+                            .lock()
+                            .unwrap()
+                            .drain()
+                            .map(|(_, req_id)| req_id)
+                            .collect();
+                        for request_id in stale_steers {
+                            let _ = reader_evt_tx
+                                .send(AgentEvent::SteerRejected { request_id })
+                                .await;
+                        }
                         let _ = reader_evt_tx
                             .send(AgentEvent::TurnCompleted {
                                 turn_id,
@@ -1798,6 +1839,8 @@ pub async fn start_omp_rpc_v2(
                 _ => {}
             }
         }
+        tools.clear();
+        reader_steering.lock().unwrap().clear();
         let _ = reader_evt_tx
             .send(AgentEvent::SessionClosed {
                 reason: Some("omp.rpc_v2 process exited".into()),

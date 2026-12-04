@@ -1,29 +1,40 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams } from "@/lib/navigation";
 import { Button, TextField } from "@muteki/ui";
 import { ShareSnapshotView } from "@/components/conversation/ShareSnapshotView";
 import { shareDate, shareJson, type ShareView } from "@/lib/conversationShares";
 import { apiFetch, login } from "@/lib/useRun";
 
+function isValidShareLink(id: string, shareToken: string): boolean {
+  return /^[A-Za-z0-9_-]{24}$/.test(id) && /^[A-Za-z0-9_-]{43}$/.test(shareToken);
+}
+
 export default function SharedConversationPage() {
   const params = useParams<{ id: string }>();
   const id = String(params.id || "");
-  const [token, setToken] = useState("");
+  const [token, setToken] = useState(() => (typeof window !== "undefined" ? window.location.hash.slice(1) : ""));
   const requestSequence = useRef(0);
   const [view, setView] = useState<ShareView | null>(null);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(() => {
+    if (typeof window === "undefined") return "";
+    const initialToken = window.location.hash.slice(1);
+    return isValidShareLink(id, initialToken) ? "" : "分享链接不完整，请向创建者索取完整链接。";
+  });
+  const [busy, setBusy] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return isValidShareLink(id, window.location.hash.slice(1));
+  });
   const [needsLogin, setNeedsLogin] = useState(false);
   const [password, setPassword] = useState("");
   const load = useCallback(async (shareToken: string) => {
     const sequence = ++requestSequence.current;
-    if (!/^[A-Za-z0-9_-]{24}$/.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(shareToken)) { setView(null); setBusy(false); setNeedsLogin(false); setError("分享链接不完整，请向创建者索取完整链接。"); return; }
-    setBusy(true); setError("");
+    if (!isValidShareLink(id, shareToken)) { setView(null); setBusy(false); setNeedsLogin(false); setError("分享链接不完整，请向创建者索取完整链接。"); return; }
+    setBusy(true);
     try {
       const result = await shareJson<ShareView>(`/api/conversation-shares/${id}`, { headers: { "X-Muteki-Share-Token": shareToken }, referrerPolicy: "no-referrer" });
       if (sequence !== requestSequence.current) return;
-      setView(result); setNeedsLogin(false);
+      setView(result); setNeedsLogin(false); setError("");
     } catch (exc) {
       if (sequence !== requestSequence.current) return;
       setView(null); setNeedsLogin((exc as { status?: number }).status === 401);
@@ -31,7 +42,7 @@ export default function SharedConversationPage() {
     } finally { if (sequence === requestSequence.current) setBusy(false); }
   }, [id]);
   useEffect(() => {
-    const readFragment = () => { const value = window.location.hash.slice(1); setToken(value); setView(null); void load(value); };
+    const readFragment = () => { const value = window.location.hash.slice(1); setToken(value); void load(value); };
     readFragment();
     window.addEventListener("hashchange", readFragment);
     return () => { requestSequence.current += 1; window.removeEventListener("hashchange", readFragment); };
@@ -53,15 +64,21 @@ export default function SharedConversationPage() {
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
-  return <main className="cx-root cx-scroll h-full min-h-0 overflow-x-hidden overflow-y-auto bg-cx-bg px-4 py-8 text-cx-fg sm:px-8" data-testid="conversation-share-page" aria-labelledby="conversation-share-title" tabIndex={0}><div className={error ? "mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-6" : "mx-auto max-w-3xl space-y-6"}>
+  const statusLine = busy
+    ? "正在检查分享状态…"
+    : view
+      ? `访问：${view.access_mode === "link" ? "完整链接持有人" : "已登录的工作台用户"} · 到期：${shareDate(view.expires_at)}`
+      : error
+        ? "当前无法读取分享内容"
+        : "";
+  return <main className="cx-root cx-scroll h-full min-h-0 overflow-x-hidden overflow-y-auto bg-cx-bg px-4 py-8 text-cx-fg sm:px-8" data-testid="conversation-share-page" aria-labelledby="conversation-share-title" tabIndex={0}><div className="mx-auto max-w-3xl space-y-6">
     <header><p className="text-cx-xs font-semibold tracking-wide text-cx-fg-3">MUTEKI · 只读分享</p><h1 id="conversation-share-title" className="mt-2 text-cx-xl font-semibold">会话成果快照</h1><p className="mt-2 text-cx-sm text-cx-fg-3">此页面只包含创建者选定的固定内容，不提供原对话、文件或终端操作权限。</p></header>
-    {busy ? <p role="status">正在读取…</p> : null}
-    {error ? <div role="alert" className="flex w-full flex-col items-start gap-4">
-      <div className="w-full rounded-xl border border-cx-border p-5 text-cx-sm text-cx-fg-2">{error}</div>
-      <Button variant="secondary" onClick={() => void load(token)}>重新检查分享状态</Button>
-    </div> : null}
+    <div className="flex min-h-[36px] flex-wrap items-center gap-3">
+      <Button variant="secondary" loading={busy} disabled={busy} onClick={() => void load(token)}>重新检查分享状态</Button>
+      <p role="status" aria-live="polite" className="min-w-0 flex-1 text-cx-xs text-cx-fg-3">{statusLine || "\u00A0"}</p>
+    </div>
+    {error ? <div role="alert" className="w-full rounded-xl border border-cx-border p-5 text-cx-sm text-cx-fg-2">{error}</div> : null}
     {needsLogin ? <form className="space-y-3 rounded-xl border border-cx-border p-4" onSubmit={(event) => { event.preventDefault(); setBusy(true); void login(password).then(async (result) => { setPassword(""); if (!result.ok) throw new Error("登录失败，请检查密码"); await load(token); }).catch((exc) => setError(exc.message)).finally(() => setBusy(false)); }}><TextField label="工作台密码" autoComplete="current-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} /><Button type="submit" variant="primary" loading={busy} disabled={busy || !password}>登录并查看</Button></form> : null}
-    {!busy && !error ? <Button variant="secondary" onClick={() => void load(token)}>重新检查分享状态</Button> : null}
-    {view ? <><p className="text-cx-xs text-cx-fg-3">访问：{view.access_mode === "link" ? "完整链接持有人" : "已登录的工作台用户"} · 到期：{shareDate(view.expires_at)}</p><ShareSnapshotView snapshot={view.snapshot} onDownload={(attachmentId) => void download(attachmentId).catch((exc) => setError(exc.message))} /></> : null}
+    {view ? <ShareSnapshotView snapshot={view.snapshot} onDownload={(attachmentId) => void download(attachmentId).catch((exc) => setError(exc.message))} /> : null}
   </div></main>;
 }

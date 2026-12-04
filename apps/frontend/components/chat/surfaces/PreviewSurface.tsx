@@ -18,6 +18,7 @@ import {
 import type { SurfaceProps } from "@/components/chat/panel/types";
 import { chatPanel, usePreviewRequest, type ChatSurface } from "@/lib/chatPanelStore";
 import { isLocalPreviewUrl, normalizePreviewUrl } from "@/lib/previewUrlDetect";
+import { isSameAppOrigin } from "@/lib/appOrigin";
 import { classifyBrowserEmbedLoad, inspectIframeAccess } from "@/lib/browserEmbedLoad";
 import { browserPreviewActionCopy, readIframeLocation } from "@/lib/browserLocation";
 import {
@@ -172,7 +173,7 @@ function isWorkbenchFrame(target: string): boolean {
   if (typeof window === "undefined") return false;
   try {
     const url = new URL(target);
-    return url.origin === window.location.origin
+    return isSameAppOrigin(url)
       && (url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "localhost")
       && !url.username && !url.password;
   } catch {
@@ -185,7 +186,7 @@ function previewFrameSource(target: string): string {
 }
 
 export function PreviewSurface({ surface, threadId, active, onCiteToComposer, onAttachToComposer }: SurfaceProps<PreviewSurfaceModel>) {
-  const nativePreview = Boolean(desktopChatBridge());
+  const nativePreview = Boolean(desktopChatBridge()?.openPreview);
   const { lang } = useLang();
   const environmentHint = nativePreview
     ? lang === "en"
@@ -246,7 +247,7 @@ export function PreviewSurface({ surface, threadId, active, onCiteToComposer, on
   useEffect(() => {
     if (nativePreview || !iframeSrc.startsWith(`${WORKSPACE_BROWSER_PROXY_PREFIX}/`)) return;
     const abort = new AbortController();
-    void fetch(iframeSrc, { method: "POST", signal: abort.signal, cache: "no-store" })
+    void fetch(iframeSrc, { method: "POST", headers: { "X-Muteki-CSRF": "1" }, signal: abort.signal, cache: "no-store" })
       .then(async (response) => {
         if (response.status === 428) {
           window.clearTimeout(timeoutRef.current);
@@ -816,7 +817,7 @@ export function PreviewSurface({ surface, threadId, active, onCiteToComposer, on
             }}
             className="grid size-5 shrink-0 place-items-center rounded-md text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"
           >
-            <Icon name="x" size={11} />
+            <Icon name="x" size={12} />
           </button>
         </div>
       ) : null}
@@ -853,7 +854,7 @@ export function PreviewSurface({ surface, threadId, active, onCiteToComposer, on
                     const source = approvalOrigin.source;
                     const isCurrent = () => aliveRef.current && navGenerationRef.current === generation;
                     try {
-                      const response = await fetch(source, { method: "PUT", headers: { "X-Muteki-Preview-Confirm": "1" }, cache: "no-store" });
+                      const response = await fetch(source, { method: "PUT", headers: { "X-Muteki-Preview-Confirm": "1", "X-Muteki-CSRF": "1" }, cache: "no-store" });
                       if (!isCurrent()) return;
                       if (!response.ok) throw new Error(`无法授权预览（HTTP ${response.status}）`);
                       const data = await response.json() as { src: string; direct?: boolean };

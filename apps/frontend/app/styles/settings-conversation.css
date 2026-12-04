@@ -8,7 +8,7 @@
   --dsh-composer-side-clearance: 16px;
   width: 100%;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+  font-family: "Muteki PingFang", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
 }
 
@@ -169,10 +169,19 @@
 }
 
 
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
 html, body {
   height: 100vh;
   height: 100dvh;
   overscroll-behavior: none;
+}
+
+button, a, [role="button"] {
+  touch-action: manipulation;
 }
 
 .workspace-frame {
@@ -183,8 +192,41 @@ html, body {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.cx-chat-footer {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 640px) {
+  .ai-conv-main {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+  .cx-conv-header {
+    padding-inline: 8px;
+    gap: 6px;
+  }
+  .cx-timeline {
+    padding-inline: 12px;
+    padding-top: 16px;
+  }
+  .cx-chat-footer {
+    padding-inline: 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  button, [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  [data-testid="plan-approval-card"] button,
+  [data-approval-keyboard="true"] button {
+    min-height: 36px;
+  }
+}
+
 .ai-conv-shell {
-  --conv-fs-body: 15px;
+  --conv-fs-body: 14px;
   --cx-msg-fs: var(--conv-fs-body);
 }
 .ai-conv-shell .ai-message-body {

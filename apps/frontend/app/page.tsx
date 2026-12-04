@@ -1,11 +1,11 @@
 "use client";
 
-import Link from "next/link";
+import Link from "@/lib/navigation";
 import { useState } from "react";
 import { Button, InlineStatus } from "@muteki/ui";
 import { Icon, type IconName } from "@muteki/ui";
 import { recentStateLabel, useSharedWorkspaceOverview } from "@/components/WorkspaceNav";
-import type { WorkspaceKindEntry } from "@/lib/workspace-kinds";
+import { DEFAULT_WORKSPACE_KINDS, type WorkspaceKindEntry } from "@/lib/workspace-kinds";
 import { useSolveOnlyMode } from "@/lib/workspaceMode";
 
 function iconOf(workspace: WorkspaceKindEntry): IconName {
@@ -41,6 +41,7 @@ function HomeContent() {
   const overview = useSharedWorkspaceOverview();
   const solveOnly = useSolveOnlyMode();
   const visibleKinds = overview.kinds.filter((kind) => !solveOnly || kind.aggregateType === "run");
+  const placeholderKinds = DEFAULT_WORKSPACE_KINDS.filter((kind) => !solveOnly || kind.aggregateType === "run");
   const visibleRecent = overview.recent.filter((item) => !solveOnly || item.kindId === "single-security-task");
   const [refreshing, setRefreshing] = useState(false);
   const refresh = async () => {
@@ -62,10 +63,11 @@ function HomeContent() {
 
       {overview.error ? <div className="workspace-home-error" role="alert"><span>暂时无法刷新工作区。{overview.hasRefreshed ? "正在显示上次读取的内容。" : "请检查服务连接后重试。"}</span><Button size="sm" variant="ghost" loading={refreshing} onClick={() => void refresh()}>重试</Button></div> : null}
       <section className="workspace-home-grid" aria-label="工作区列表" aria-busy={overview.loading}>
-        {overview.loading && !overview.kinds.length ? Array.from({ length: solveOnly ? 1 : 3 }, (_, index) => (
-          <div className="workspace-home-card workspace-home-placeholder" key={index} aria-hidden="true">
-            <div className="t-skeleton ux-skeleton-line short" /><div className="t-skeleton ux-skeleton-line" />
-            <div className="t-skeleton ux-skeleton-line" /><div className="t-skeleton ux-skeleton-line short" />
+        {overview.loading && !overview.kinds.length ? placeholderKinds.map((workspace) => (
+          <div className="workspace-home-card workspace-home-placeholder" key={workspace.id} aria-hidden="true">
+            <div className="t-skeleton ux-skeleton-line short" />
+            <div className="t-skeleton ux-skeleton-line" />
+            <div className="workspace-home-action"><div className="t-skeleton ux-skeleton-line short" /></div>
           </div>
         )) : null}
         {visibleKinds.map(workspace => {
@@ -82,7 +84,7 @@ function HomeContent() {
                   {pending > 0 ? <span className="workspace-home-attention">{pending} 个待处理</span> : null}
                 </div>
               ) : null}
-              <strong className="workspace-home-action">{actionOf(workspace)}<Icon name="chevronRight" size={15} /></strong>
+              <strong className="workspace-home-action">{actionOf(workspace)}<Icon name="chevronRight" size={16} /></strong>
             </Link>
           );
         })}

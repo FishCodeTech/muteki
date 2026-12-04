@@ -87,10 +87,24 @@ function timestamp(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-async function json<T>(path: string): Promise<T> {
-  const response = await apiFetch(path, { signal: AbortSignal.timeout(8000) });
+async function json<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(8000);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const response = await apiFetch(path, { signal: combined });
   if (!response.ok) throw new Error(`${path} 返回 HTTP ${response.status}`);
   return (await response.json()) as T;
+}
+
+function isOverviewHomePath(): boolean {
+  if (typeof window === "undefined") return false;
+  const pathname = window.location.pathname;
+  return pathname === "/" || pathname === "";
+}
+
+function isActiveChatPath(): boolean {
+  if (typeof window === "undefined") return false;
+  const pathname = window.location.pathname;
+  return pathname === "/chat" || pathname.startsWith("/chat/");
 }
 
 function competitionApproval(snapshot: CompetitionSnapshotView | null): boolean {
@@ -116,7 +130,7 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
   });
   const loaded = useRef<OverviewSnapshot | null>(null);
   const lastStartedAt = useRef(Number.NEGATIVE_INFINITY);
-  const activeRefresh = useRef<{ requestedAgain: boolean } | null>(null);
+  const activeRefresh = useRef<{ requestedAgain: boolean; controller: AbortController } | null>(null);
 
   const updateOverview = useCallback((snapshot: OverviewSnapshot) => {
     const { kinds: nextKinds, runs, threads, competitions: competitionRows, snapshots, srcTasks } = snapshot;
@@ -243,9 +257,10 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
       activeRefresh.current.requestedAgain = true;
       return;
     }
-    const request = { requestedAgain: false };
+    const controller = new AbortController();
+    const request = { requestedAgain: false, controller };
     activeRefresh.current = request;
-    const ownsRefresh = () => enabledRef.current && activeRefresh.current === request;
+    const ownsRefresh = () => enabledRef.current && activeRefresh.current === request && !controller.signal.aborted;
     const isCurrent = () => ownsRefresh() && !request.requestedAgain;
     try {
       const failures: string[] = [];
@@ -260,16 +275,17 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
           }
           return value;
         } catch (error) {
+          if (controller.signal.aborted) return lastSources.current[key];
           failures.push(`${label}暂不可用：${error instanceof Error ? error.message : String(error)}`);
           return lastSources.current[key];
         }
       };
       const [nextKinds, runBody, threadBody, competitions, srcTasks] = await Promise.all([
         read("kinds", "工作区入口", fetchWorkspaceKindEntries()),
-        read("runs", "安全任务", json<{ runs?: RunSummary[] }>("/api/runs?archived=1")),
-        read("threads", "聊天", solveOnly ? Promise.resolve({ threads: [] as ConversationThread[] }) : json<{ threads?: ConversationThread[] }>("/api/threads?view=workspace-overview")),
-        read("competitions", "CTF 比赛", solveOnly ? Promise.resolve([] as CompetitionInfo[]) : json<CompetitionInfo[]>("/api/competitions")),
-        read("src", "SRC", solveOnly ? Promise.resolve([] as OverviewSrcTask[]) : json<OverviewSrcTask[]>("/api/src/tasks")),
+        read("runs", "安全任务", json<{ runs?: RunSummary[] }>("/api/runs?archived=1", controller.signal)),
+        read("threads", "聊天", solveOnly ? Promise.resolve({ threads: [] as ConversationThread[] }) : json<{ threads?: ConversationThread[] }>("/api/threads?view=workspace-overview", controller.signal)),
+        read("competitions", "CTF 比赛", solveOnly ? Promise.resolve([] as CompetitionInfo[]) : json<CompetitionInfo[]>("/api/competitions", controller.signal)),
+        read("src", "SRC", solveOnly ? Promise.resolve([] as OverviewSrcTask[]) : json<OverviewSrcTask[]>("/api/src/tasks", controller.signal)),
       ]);
       if (!isCurrent()) return;
       const runs = runBody.runs ?? [];
@@ -279,6 +295,7 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
         try {
           return await json<CompetitionSnapshotView>(
             `/api/competitions/${encodeURIComponent(competition.competition_id)}`,
+            controller.signal,
           );
         } catch {
           return null;
@@ -296,7 +313,7 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
     } finally {
       if (ownsRefresh()) {
         activeRefresh.current = null;
-        if (request.requestedAgain && isDesktopWorkspaceActive()) void refresh();
+        if (request.requestedAgain && isDesktopWorkspaceActive() && !document.hidden) void refresh();
         else setLoading(false);
       }
     }
@@ -304,6 +321,8 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
 
   useEffect(() => {
     if (!enabled) {
+      activeRefresh.current?.controller.abort();
+      activeRefresh.current = null;
       lastSources.current = { kinds: [], runs: {}, threads: {}, competitions: [], src: [] };
       loaded.current = null;
       setKinds([]);
@@ -313,19 +332,37 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
       setLoading(false);
       return;
     }
-    const onFocus = () => { if (isDesktopWorkspaceActive()) void refresh(); };
+    let threadsChangedTimer: number | null = null;
+    const onFocus = () => {
+      if (!isDesktopWorkspaceActive() || document.hidden) return;
+      const minGap = isOverviewHomePath() ? 1500 : 15_000;
+      if (loaded.current && performance.now() - lastStartedAt.current < minGap) return;
+      void refresh();
+    };
+    const onThreadsChanged = () => {
+      if (!isDesktopWorkspaceActive() || document.hidden) return;
+      if (isActiveChatPath()) return;
+      if (threadsChangedTimer != null) return;
+      const delay = isOverviewHomePath() ? 400 : 8000;
+      threadsChangedTimer = window.setTimeout(() => {
+        threadsChangedTimer = null;
+        if (isDesktopWorkspaceActive() && !document.hidden && !isActiveChatPath()) void refresh();
+      }, delay);
+    };
     onFocus();
     window.addEventListener("focus", onFocus);
     window.addEventListener("muteki:workspace-activated", onFocus);
-    window.addEventListener("muteki:threads-changed", onFocus);
+    window.addEventListener("muteki:threads-changed", onThreadsChanged);
     const unsubscribeSidebar = subscribeSidebarThreadStates(() => {
       if (enabledRef.current && loaded.current && isDesktopWorkspaceActive()) updateOverview(loaded.current);
     });
     return () => {
+      activeRefresh.current?.controller.abort();
       activeRefresh.current = null;
+      if (threadsChangedTimer != null) window.clearTimeout(threadsChangedTimer);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("muteki:workspace-activated", onFocus);
-      window.removeEventListener("muteki:threads-changed", onFocus);
+      window.removeEventListener("muteki:threads-changed", onThreadsChanged);
       unsubscribeSidebar();
     };
   }, [enabled, refresh, updateOverview]);
@@ -335,9 +372,9 @@ export function useWorkspaceOverview(pollMs = 10000, solveOnly = false, enabled 
     let timer: number;
     const schedule = () => {
       const elapsed = performance.now() - lastStartedAt.current;
-      const delay = isDesktopWorkspaceActive() ? Math.max(0, pollMs - elapsed) : pollMs;
+      const delay = isDesktopWorkspaceActive() && !document.hidden ? Math.max(0, pollMs - elapsed) : pollMs;
       timer = window.setTimeout(() => {
-        if (isDesktopWorkspaceActive() && performance.now() - lastStartedAt.current >= pollMs) void refresh();
+        if (isDesktopWorkspaceActive() && !document.hidden && performance.now() - lastStartedAt.current >= pollMs) void refresh();
         schedule();
       }, delay);
     };

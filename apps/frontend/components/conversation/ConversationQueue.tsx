@@ -217,7 +217,7 @@ export function ConversationQueue({
       aria-label={`后续消息队列，共 ${items.length} 条`}
     >
       <header className="flex h-9 items-center gap-2 pl-3 pr-1.5">
-        <Icon name="rows" size={13} className="shrink-0 text-cx-fg-4" />
+        <Icon name="rows" size={14} className="shrink-0 text-cx-fg-4" />
         <h2 className="shrink-0 text-cx-sm font-medium text-cx-fg-2">排队 {items.length} 条</h2>
         <p className={cn("min-w-0 flex-1 truncate text-cx-xs", paused ? "text-cx-warning" : "text-cx-fg-4")}>
           {paused ? pauseLabel(pauseReason) : "当前回答结束后按顺序自动发送"}
@@ -248,6 +248,8 @@ export function ConversationQueue({
             const editing = editingId === item.queue_id;
             const fixed = item.status === "dispatching";
             const scheduled = item.not_before != null;
+            const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+            const capabilityRefs = Array.isArray(item.capability_refs) ? item.capability_refs : [];
             const steerAllowed = Boolean(
               canSteer
               && runningTurnId
@@ -319,13 +321,13 @@ export function ConversationQueue({
                   )}
                   {scheduled ? (
                     <p className="mt-1 flex items-center gap-1 text-cx-xs text-cx-fg-3" data-testid={`queue-scheduled-${item.queue_id}`}>
-                      <Icon name="clock" size={11} className="shrink-0" />
+                      <Icon name="clock" size={12} className="shrink-0" />
                       {item.not_before! > nowSeconds
                         ? `${formatScheduledTime(item.not_before!)} 发送 · 还剩 ${formatCountdown(item.not_before! - nowSeconds)}`
                         : "已到预定时间，等待派发"}
                     </p>
                   ) : null}
-                  {(fixed || item.status === "failed" || item.attachments.length || item.capability_refs.length) ? (
+                  {(fixed || item.status === "failed" || attachments.length || capabilityRefs.length) ? (
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-cx-xs text-cx-fg-4">
                       {fixed ? <span className="text-cx-accent">正在发送…</span> : null}
                       {item.status === "failed" ? (
@@ -338,10 +340,10 @@ export function ConversationQueue({
                           按当前模型重新绑定
                         </Button>
                       ) : null}
-                      {item.attachments.length ? (
-                        <span className="inline-flex items-center gap-1"><Icon name="paperclip" size={11} />{item.attachments.length}</span>
+                      {attachments.length ? (
+                        <span className="inline-flex items-center gap-1"><Icon name="paperclip" size={12} />{attachments.length}</span>
                       ) : null}
-                      {item.capability_refs.map((raw, refIndex) => {
+                      {capabilityRefs.map((raw, refIndex) => {
                         const node = normalizeContextNode(raw);
                         if (!node) {
                           const name = String((raw as { name?: string }).name || `引用 ${refIndex + 1}`);
@@ -396,7 +398,7 @@ export function ConversationQueue({
                           立即发送
                         </Button>
                       ) : steerAllowed ? (
-                        <Button size="xs" variant="soft" icon="target" disabled={busy} onClick={() => onSteer(item.queue_id)} aria-label="引导到当前回合">
+                        <Button size="xs" variant="soft" icon="target" disabled={busy} onClick={() => onSteer(item.queue_id)} aria-label="引导到当前一轮">
                           立即发送
                         </Button>
                       ) : null}
@@ -445,10 +447,10 @@ export function ConversationQueue({
           <MenuItem
             icon="target"
             disabled={busy || rowMenuTarget.status === "dispatching" || !canSteer || !runningTurnId}
-            description={!runningTurnId ? "当前没有正在执行的回合" : !canSteer ? "当前 Agent 接入不支持引导" : undefined}
+            description={!runningTurnId ? "当前没有正在执行的轮次" : !canSteer ? "当前 Agent 接入不支持引导" : undefined}
             onSelect={() => onSteer(rowMenuTarget.queue_id)}
           >
-            引导到当前回合
+            引导到当前一轮
           </MenuItem>
           <MenuSeparator />
           <MenuItem

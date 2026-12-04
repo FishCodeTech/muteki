@@ -94,7 +94,7 @@ export function SettingsDisclosure({ title, meta, icon, anchor, defaultOpen = fa
         {meta ? <span className="flex shrink-0 items-center gap-2 text-cx-xs text-cx-fg-3">{meta}</span> : null}
         <Icon
           name="chevronDown"
-          size={15}
+          size={16}
           className={cn(
             "shrink-0 text-cx-fg-3 transition-transform ease-cx-out",
             reduce ? "duration-0" : "duration-[200ms]",
@@ -212,7 +212,7 @@ export function SettingsNav({ title, back, groups, entries = [], activeId, link:
     selectItem();
   };
   const backClass = "flex h-[30px] w-fit items-center gap-1.5 rounded-lg px-2 text-cx-sm text-cx-fg-3 no-underline outline-none transition-colors hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]";
-  const backContent = back ? <><Icon name="arrowLeft" size={15} />{back.label}</> : null;
+  const backContent = back ? <><Icon name="arrowLeft" size={16} />{back.label}</> : null;
 
   return <nav className="cx-settings-nav" aria-label={labels.nav}
     data-expanded={collapsible ? expanded : undefined}
@@ -235,7 +235,7 @@ export function SettingsNav({ title, back, groups, entries = [], activeId, link:
           else if (event.key === "Enter" && first) { onNavigate(first.href); selectItem(); }
           else if (event.key === "Escape" && query) { event.stopPropagation(); setQuery(""); }
         }}
-        trailing={query ? <button type="button" aria-label={labels.clear} onClick={() => setQuery("")} className="grid size-6 place-items-center rounded-md text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"><Icon name="x" size={13} /></button> : null} />
+        trailing={query ? <button type="button" aria-label={labels.clear} onClick={() => setQuery("")} className="grid size-6 place-items-center rounded-md text-cx-fg-4 hover:bg-cx-hover hover:text-cx-fg"><Icon name="x" size={14} /></button> : null} />
     </div>
     <div id={resultsId} className="cx-settings-nav-results flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-3 pb-5 pt-1">
       {visible.map(group => <div key={group.id} className="flex flex-col gap-0.5">
@@ -246,9 +246,9 @@ export function SettingsNav({ title, back, groups, entries = [], activeId, link:
             if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) selectItem();
           }}
             className={cn(ITEM, current ? "bg-cx-active" : "hover:bg-cx-hover")}>
-            <Icon name={item.icon} size={17} className={current ? "text-cx-fg" : "text-cx-fg-2"} />
+            <Icon name={item.icon} size={16} className={current ? "text-cx-fg" : "text-cx-fg-2"} />
             <span className="min-w-0 truncate">{item.label}</span>
-            {item.trailingIcon ? <Icon name={item.trailingIcon} size={13} className="ml-auto shrink-0 text-cx-fg-3" /> : null}
+            {item.trailingIcon ? <Icon name={item.trailingIcon} size={14} className="ml-auto shrink-0 text-cx-fg-3" /> : null}
           </Link>;
         })}
       </div>)}
@@ -258,7 +258,7 @@ export function SettingsNav({ title, back, groups, entries = [], activeId, link:
           const page = pages.get(entry.pageId)!;
           return <button key={`${entry.pageId}:${entry.anchor}`} type="button" onClick={() => openEntry(entry)}
             className={cn(ITEM, "h-auto min-h-[40px] items-start py-2 hover:bg-cx-hover")}>
-            <Icon name={page.icon} size={15} className="mt-0.5 text-cx-fg-3" />
+            <Icon name={page.icon} size={16} className="mt-0.5 text-cx-fg-3" />
             <span className="flex min-w-0 flex-col">
               <span className="truncate text-cx-sm">{entry.label}</span>
               <span className="truncate text-cx-xs text-cx-fg-3">{page.label} · {entry.section}</span>

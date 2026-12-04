@@ -50,6 +50,13 @@ pub(super) fn supports(kind: &str) -> bool {
         | "src.project.memory.get")
 }
 
+fn src_api_error(error: crate::runs::src_api::Error) -> Failure {
+    (
+        error.status,
+        Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
+    )
+}
+
 fn authorized_caller(
     state: &AppState,
     thread_id: &str,
@@ -61,10 +68,33 @@ fn authorized_caller(
             "task_binding_invalid",
             "Thread is not bound to exactly one SRC Task",
         )),
-        Err(error) => Err((
-            error.status,
-            Json(json!({"error":{"code":error.code,"message":error.message,"detail":error.detail}})),
-        )),
+        Err(error) => Err(src_api_error(error)),
+    }
+}
+
+fn resolve_src_or_ordinary_caller(
+    state: &AppState,
+    thread_id: &str,
+) -> Result<Option<crate::runs::src_api::AuthorizedSrcCaller>, Failure> {
+    match crate::runs::src_api::resolve_authorized_src_caller(state, thread_id) {
+        Ok(Some(caller)) => Ok(Some(caller)),
+        Ok(None) => {
+            let is_src = state
+                .store
+                .get(crate::chat::COLLECTION, thread_id)
+                .map_err(storage)?
+                .is_some_and(|doc| doc["thread"]["mode"] == "src");
+            if is_src {
+                Err(fail(
+                    StatusCode::FORBIDDEN,
+                    "task_binding_invalid",
+                    "Thread is not bound to exactly one SRC Task",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(error) => Err(src_api_error(error)),
     }
 }
 
@@ -248,7 +278,7 @@ fn execute(
     let task_list = kind == "src.task.list";
     let aggregate_type = envelope["aggregate_type"].as_str().unwrap_or("task");
     let aggregate_id = envelope["aggregate_id"].as_str().unwrap_or("");
-    let requested_task = envelope["params"]["task_id"].as_str().unwrap_or("");
+    let requested_task = envelope["params"]["task_id"].as_str().map(str::trim).unwrap_or("");
     let (scope_type, scope_id) = if task_list {
         ("task", String::new())
     } else { match aggregate_type {
@@ -260,32 +290,50 @@ fn execute(
     }};
     let principal = platform_auth::authorize(state, headers, gateway_candidate,
         &envelope, "query", &kind, scope_type, &scope_id)?;
-    let mut task_id = if task_list { String::new() } else if scope_type == "thread" {
+    let task_id = if task_list { String::new() } else if scope_type == "thread" {
         let bound = authorized_caller(state, &scope_id)?;
         let id = bound.task_id.clone();
         if !requested_task.is_empty() && requested_task != id {
-            return Err(fail(StatusCode::FORBIDDEN, "task_binding_invalid",
-                "requested Task does not belong to the Thread"));
+            if !crate::runs::src_api::same_src_project_task(&state.store, &bound.task, requested_task)
+                .map_err(src_api_error)?
+            {
+                return Err(fail(StatusCode::FORBIDDEN, "task_binding_invalid",
+                    "requested Task is outside the Thread's SRC Project scope"));
+            }
+            requested_task.to_owned()
+        } else {
+            id
         }
-        id
     } else {
         scope_id.clone()
     };
+    let mut src_task_list_ids: Option<Vec<String>> = None;
     if principal.starts_with("binding:") {
         let token = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer ")).unwrap_or("").trim();
         let owner = state.capability_gateway.owner_for_token(token)
             .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "capability.token_invalid",
                 "Gateway token is unknown or retired"))?;
-        let bound = authorized_caller(state, &owner)?;
-        if (!task_list && bound.task_id != task_id)
-            || (scope_type == "thread" && owner != scope_id)
-        {
-            return Err(fail(StatusCode::FORBIDDEN, "task_binding_invalid",
-                "Thread does not belong to this SRC Task"));
+        if let Some(bound) = resolve_src_or_ordinary_caller(state, &owner)? {
+            if scope_type == "thread"
+                && owner != scope_id
+                && !crate::control::src_isolation_allows(state, &owner, &scope_id)
+            {
+                return Err(fail(StatusCode::FORBIDDEN, "task_binding_invalid",
+                    "Thread is outside this SRC Project scope"));
+            }
+            if task_list {
+                src_task_list_ids = Some(
+                    crate::runs::src_api::same_src_project_task_ids(&state.store, &bound.task)
+                        .map_err(src_api_error)?,
+                );
+            } else if !crate::runs::src_api::same_src_project_task(&state.store, &bound.task, &task_id)
+                .map_err(src_api_error)?
+            {
+                return Err(fail(StatusCode::FORBIDDEN, "task_binding_invalid",
+                    "Task is outside this SRC Project scope"));
+            }
         }
-        if task_list { task_id = bound.task_id.clone(); }
-        let _ = bound;
     }
     if envelope.get("query_id").is_some_and(|value| !value.is_string() && !value.is_null()) {
         return Err(fail(StatusCode::BAD_REQUEST, "platform.request.invalid",
@@ -303,9 +351,17 @@ fn execute(
         }
     }
     let projection = match kind.as_str() {
-        "src.task.list" if agent => json!([crate::runs::src_api::query_projection(
-            state, &task_id, "src.task.get", &json!({}))
-            .map_err(|(status, body)| (status, Json(body)))?]),
+        "src.task.list" if src_task_list_ids.is_some() => {
+            let mut rows = Vec::new();
+            for tid in src_task_list_ids.unwrap_or_default() {
+                match crate::runs::src_api::query_projection(state, &tid, "src.task.get", &json!({})) {
+                    Ok(row) => rows.push(row),
+                    Err((StatusCode::NOT_FOUND, _)) => continue,
+                    Err((status, body)) => return Err((status, Json(body))),
+                }
+            }
+            json!(rows)
+        }
         "src.task.list" => json!(crate::runs::src_api::tasks(state).map_err(|error|
             fail(StatusCode::INTERNAL_SERVER_ERROR, "storage.unavailable", error))?),
         "src.record.list" => crate::runs::src_api::query_records_for_actor(
@@ -331,19 +387,43 @@ fn execute(
 pub(super) fn tool_query(
     state: &Arc<AppState>, token: &str, owner: &str, kind: &str, args: &Value,
 ) -> Result<Value, Value> {
-    let caller = authorized_caller(state, owner).map_err(tool_error)?;
-    let principal = caller.principal_id.as_str();
+    let (actor, aggregate_type, aggregate_id) = match resolve_src_or_ordinary_caller(state, owner).map_err(tool_error)? {
+        Some(caller) => {
+            let mut actor = json!({"kind":"agent","id":caller.principal_id,"thread_id":owner});
+            if caller.delegation.is_some() {
+                actor["subthread_id"] = json!(owner);
+            }
+            if kind == "src.task.list" {
+                (actor, "task", "")
+            } else {
+                (actor, "thread", owner)
+            }
+        }
+        None => {
+            let actor = json!({"kind":"agent","id":"local-user","thread_id":owner});
+            if kind == "src.task.list" {
+                (actor, "task", "")
+            } else {
+                let req_task_id = args["task_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| tool_error(fail(
+                        StatusCode::BAD_REQUEST,
+                        "platform.request.invalid",
+                        "SRC query from conversation thread requires params.task_id",
+                    )))?;
+                (actor, "task", req_task_id)
+            }
+        }
+    };
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION,
         axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| json!({"code":"capability.token_invalid","message":"Invalid bearer token"}))?);
-    let mut actor = json!({"kind":"agent","id":principal,"thread_id":owner});
-    if caller.delegation.is_some() {
-        actor["subthread_id"] = json!(owner);
-    }
     let envelope = json!({"query_type":kind,
-        "aggregate_type":if kind == "src.task.list" {"task"} else {"thread"},
-        "aggregate_id":if kind == "src.task.list" {""} else {owner},
+        "aggregate_type":aggregate_type,
+        "aggregate_id":aggregate_id,
         "actor":actor,
         "params":args});
     let result = execute(state, &headers, true, envelope).map_err(tool_error)?;
@@ -353,9 +433,30 @@ pub(super) fn tool_query(
 pub(super) async fn tool_command(
     state: &Arc<AppState>, token: &str, owner: &str, kind: &str, args: &Value,
 ) -> Result<Value, Value> {
-    let caller = authorized_caller(state, owner).map_err(tool_error)?;
-    let task_id = caller.task_id.as_str();
-    let principal = caller.principal_id.as_str();
+    let (principal, delegated, task_id) = match resolve_src_or_ordinary_caller(state, owner).map_err(tool_error)? {
+        Some(caller) => {
+            let tid = args["task_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(caller.task_id.as_str())
+                .to_owned();
+            (caller.principal_id, caller.delegation.is_some(), tid)
+        }
+        None => {
+            let tid = args["task_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| tool_error(fail(
+                    StatusCode::BAD_REQUEST,
+                    "platform.request.invalid",
+                    "SRC command from conversation thread requires arguments.task_id",
+                )))?
+                .to_owned();
+            ("local-user".to_owned(), false, tid)
+        }
+    };
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION,
         axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
@@ -371,7 +472,7 @@ pub(super) async fn tool_command(
     let idempotency_key = payload.as_object_mut()
         .and_then(|object| object.remove("idempotency_key"));
     let mut actor = json!({"kind":"agent","id":principal,"thread_id":owner});
-    if caller.delegation.is_some() {
+    if delegated {
         actor["subthread_id"] = json!(owner);
     }
     let mut envelope = json!({"command_id":command_id,"command_type":kind,

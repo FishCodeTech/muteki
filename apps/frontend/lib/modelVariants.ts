@@ -20,16 +20,16 @@ export function variantParameterKeys(models: ConversationCredentialModel[]): str
 }
 
 export function modelVariantSummary(model: ConversationCredentialModel): string {
-  return variantParameterKeys([model]).map(key => model.variant?.parameters[key]).filter(Boolean).join(" · ");
+  return variantParameterKeys([model]).map(key => model.variant?.parameters?.[key]).filter(Boolean).join(" · ");
 }
 
 export function modelVariantForParameter(
   models: ConversationCredentialModel[], current: ConversationCredentialModel, key: string, value: string,
 ): ConversationCredentialModel | undefined {
   if (!current.variant) return undefined;
-  const parameters = current.variant.parameters;
+  const parameters = current.variant.parameters || {};
   const candidates = models.filter(model => model.variant?.family_id === current.variant?.family_id
-    && model.variant?.parameters[key] === value);
+    && model.variant?.parameters?.[key] === value);
   const keys = variantParameterKeys([current, ...candidates]);
   const position = keys.indexOf(key);
   const fixed = keys.slice(0, position);
@@ -37,8 +37,8 @@ export function modelVariantForParameter(
   let best: ConversationCredentialModel | undefined;
   let bestScore: boolean[] = [];
   for (const model of candidates) {
-    if (!fixed.every(parameter => model.variant?.parameters[parameter] === parameters[parameter])) continue;
-    const score = kept.map(parameter => model.variant?.parameters[parameter] === parameters[parameter]);
+    if (!fixed.every(parameter => model.variant?.parameters?.[parameter] === parameters[parameter])) continue;
+    const score = kept.map(parameter => model.variant?.parameters?.[parameter] === parameters[parameter]);
     const first = score.findIndex((same, index) => same !== bestScore[index]);
     if (!best || (first >= 0 && score[first])) { best = model; bestScore = score; }
   }
@@ -57,7 +57,7 @@ export function hasUnreachableModelVariants(
     const source = pending[index];
     for (const target of family) {
       if (reached.has(target.id)) continue;
-      const changes = keys.filter(key => source.variant?.parameters[key] !== target.variant?.parameters[key]).length;
+      const changes = keys.filter(key => source.variant?.parameters?.[key] !== target.variant?.parameters?.[key]).length;
       if (changes > 1) continue;
       reached.add(target.id);
       pending.push(target);

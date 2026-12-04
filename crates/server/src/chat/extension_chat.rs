@@ -470,6 +470,7 @@ pub(super) async fn control(s: &Arc<AppState>, tid: &str, body: &Value, command_
                         "failed",
                         event["payload"]["error"]["message"].as_str(),
                     );
+                    document["thread"]["state"]["last_error"] = event["payload"]["error"].clone();
                     emit(
                         s,
                         tid,
@@ -481,6 +482,7 @@ pub(super) async fn control(s: &Arc<AppState>, tid: &str, body: &Value, command_
                         pause_queue(&mut document, "turn_failed");
                     }
                     save(s, tid, &mut document)?;
+                    crate::native_chat::spawn_turn_compaction(s.clone(), tid.to_owned(), turn_id.clone());
                 }
                 _ => record_event(s, tid, &turn_id, &session, &event)
                     .await
@@ -506,6 +508,7 @@ pub(super) async fn control(s: &Arc<AppState>, tid: &str, body: &Value, command_
             );
             let next = promote_queue(s, tid, &mut document);
             save(s, tid, &mut document)?;
+            crate::native_chat::spawn_turn_compaction(s.clone(), tid.to_owned(), turn_id.clone());
             let cwd_after = workspace_root(s, &document);
             drop(_guard);
             if crate::capabilities::thread_mode(&s.store, tid) == "src" {
@@ -566,6 +569,13 @@ pub(super) async fn control(s: &Arc<AppState>, tid: &str, body: &Value, command_
                             } else {
                                 let _guard2 = s.chat.active.lock().await;
                                 if let Ok(mut doc2) = load(s, tid) {
+                                    doc2["thread"]["state"]["last_error"] = json!({
+                                        "code": "provider.policy_refused",
+                                        "category": "provider_refusal",
+                                        "stop_reason": reason_str,
+                                        "retryable": false,
+                                        "message": "Provider refused request under safety/policy filter; switch model or provider",
+                                    });
                                     emit(
                                         s,
                                         tid,
@@ -790,7 +800,7 @@ async fn record_event(
         payload["call_id"] = json!(call_id);
         payload["tool"] = json!(name);
         if source == "tool.completed" {
-            let saved = crate::tool_resources::tool_payload(&mut payload).save(s)?;
+            let saved = crate::tool_resources::tool_payload(&mut payload).save(s, &current)?;
             if let Some(warning) = saved.warning(&json!(turn), &call_id) {
                 emit(s, tid, &mut current, "core.runtime.warning", warning);
             }
@@ -820,6 +830,8 @@ async fn record_event(
                 .as_str()
                 .or_else(|| payload["text"].as_str())
                 .unwrap_or("");
+            let summary: String = output.chars().take(2000).collect();
+            let complete = output.chars().count() <= 2000;
             let seq = stream_head(&current) + 1;
             let rows = current["tools"].as_array_mut().unwrap();
             if let Some(row) = rows
@@ -827,13 +839,13 @@ async fn record_event(
                 .find(|row| row["tool_id"] == call_id && row["turn_id"] == turn)
             {
                 row["status"] = json!(status);
-                row["output_complete"] = json!(source == "tool.completed");
-                if !output.is_empty() {
-                    row["output_summary"] = json!(output);
+                row["output_complete"] = json!(source == "tool.completed" && complete);
+                if !summary.is_empty() {
+                    row["output_summary"] = json!(summary);
                 }
             } else {
                 rows.push(json!({"tool_id":call_id,"turn_id":turn,"name":name,"status":status,
-                    "output_summary":output,"output_complete":source == "tool.completed","stream_seq":seq}));
+                    "output_summary":summary,"output_complete":source == "tool.completed" && complete,"stream_seq":seq}));
             }
         }
     }
@@ -1057,10 +1069,31 @@ pub(super) async fn provider(
                 release(s, tid, previous);
             }
         }
-        let (injection_plan, bearer_token) = injection(s, tid, plan, &agent_session_id).await?;
+        let (mut injection_plan, bearer_token) = injection(s, tid, plan, &agent_session_id).await?;
         let mut options = json!({"schema_version":1,"thread_mode":mode,"cwd":cwd});
         if !src_instructions.is_empty() {
             options["instructions"] = json!(src_instructions);
+        }
+        if mode == "src"
+            && let Some(src_task_id) = crate::runs::src_api::scoped_execution_task_id(s, tid)
+            && let Ok(proxy) = crate::runs::src_api::ensure_task_execution_proxy(Arc::clone(s), &src_task_id, false).await
+        {
+            let proxy_url = proxy["proxy_url"].as_str().unwrap_or("");
+            let ca_path = proxy["ca_path"].as_str().unwrap_or("");
+            options["src_execution_proxy"] = json!({
+                "task_id": src_task_id,
+                "proxy_url": proxy_url,
+                "ca_path": ca_path,
+            });
+            if let Some(env_obj) = injection_plan["env"].as_object_mut() {
+                env_obj.insert("MUTEKI_SRC_TASK_ID".to_owned(), json!(src_task_id));
+                if !proxy_url.is_empty() {
+                    env_obj.insert("MUTEKI_SRC_PROXY_URL".to_owned(), json!(proxy_url));
+                }
+                if !ca_path.is_empty() {
+                    env_obj.insert("MUTEKI_SRC_PROXY_CA".to_owned(), json!(ca_path));
+                }
+            }
         }
         let request = json!({"schema_version":1,"agent_session_id":agent_session_id,
             "thread_id":tid,"workspace_id":document["thread"]["workspace_id"],
@@ -1176,6 +1209,27 @@ pub(super) async fn provider(
             }
             save(s, tid, &mut current).map_err(|_| "Could not save extension handoff".to_owned())?;
         }
+    }
+    if mode == "src" {
+        let mut slot = document["extension_session"].clone();
+        drop(document);
+        if needs_handoff
+            && let Some(obj) = slot.as_object_mut()
+        {
+            obj.remove("src_context_sha256");
+        }
+        if let Some((block, _meta)) = crate::runs::src_api::src_turn_context_delta(s, tid, &mut slot)
+        {
+            text = format!("{block}\n\n{text}");
+            let _guard = s.chat.active.lock().await;
+            if let Ok(mut current) = load(s, tid) {
+                current["extension_session"]["src_context_sha256"] =
+                    slot["src_context_sha256"].clone();
+                let _ = save(s, tid, &mut current);
+            }
+        }
+    } else {
+        drop(document);
     }
     let input = json!({"schema_version":1,"kind":"message","text":text,
         "payload":{"schema_version":1,"attachments":attachments,"interaction_mode":plan.interaction_mode,

@@ -133,8 +133,8 @@
 }
 
 @keyframes muteki-text-shimmer {
-  from { background-position: 200% 0; }
-  to { background-position: -200% 0; }
+  0%, 100% { opacity: 0.48; }
+  50% { opacity: 1; }
 }
 
 @keyframes muteki-overlay-reduced-in {
@@ -209,17 +209,8 @@
 }
 
 .muteki-text-shimmer {
-  background-size: 200% 100%;
-  background-image: linear-gradient(
-    110deg,
-    var(--cx-fg-3, var(--ui-fg-muted)) 30%,
-    var(--cx-fg, var(--ui-fg-primary)) 50%,
-    var(--cx-fg-3, var(--ui-fg-muted)) 70%
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: muteki-text-shimmer 2.2s linear infinite;
+  color: var(--cx-fg-2, var(--ui-fg-secondary));
+  animation: muteki-text-shimmer 1.8s ease-in-out infinite;
 }
 
 [data-slot][hidden]:not([hidden="until-found"]) {
@@ -280,9 +271,7 @@
   }
   .muteki-text-shimmer {
     animation: none !important;
-    background: none;
-    -webkit-background-clip: border-box;
-    background-clip: border-box;
+    opacity: 1;
     color: var(--cx-fg-2, var(--ui-fg-secondary));
   }
 }
@@ -310,9 +299,7 @@ html[data-motion="reduce"] .muteki-tooltip-anim[data-ending-style] {
 
 html[data-motion="reduce"] .muteki-text-shimmer {
   animation: none !important;
-  background: none;
-  -webkit-background-clip: border-box;
-  background-clip: border-box;
+  opacity: 1;
   color: var(--cx-fg-2, var(--ui-fg-secondary));
 }
 
@@ -364,3 +351,104 @@ html[data-motion="reduce"] [data-slot="accordion-panel"][data-ending-style] {
   height: var(--accordion-panel-height, auto);
   opacity: 0;
 }
+
+.muteki-icon[data-motion] {
+  transition: transform 190ms var(--ui-ease-out);
+}
+.muteki-icon[data-motion="swing"] { transform-origin: 50% 15%; transition-timing-function: var(--ui-ease-spring); }
+.muteki-icon[data-motion="turn"] { transform-origin: 62% 38%; transition-timing-function: var(--ui-ease-spring); }
+.muteki-icon[data-motion="wiggle"] { transform-origin: 50% 82%; transition-timing-function: var(--ui-ease-spring); }
+.muteki-icon[data-motion="pin-press"] { transform-origin: 20% 80%; }
+.muteki-icon[data-motion="pop"],
+.muteki-icon[data-motion="twinkle"],
+.muteki-icon[data-motion="beat"],
+.muteki-icon[data-motion="part-bot"] {
+  transition: transform 210ms var(--ui-ease-spring);
+}
+.muteki-icon[data-motion="part-bot"] { transform-origin: 50% 82%; }
+.muteki-icon[data-motion^="part-"] > g > g > * {
+  transform-box: view-box;
+  transition: transform 210ms var(--ui-ease-spring);
+}
+.muteki-icon[data-motion="part-compass"] > g > g > :nth-child(2) { transform-origin: 12px 12px; }
+.muteki-icon[data-motion="part-sparkles"] > g > g > :nth-child(1) { transform-origin: 10.2px 10.2px; }
+.muteki-icon[data-motion="part-sparkles"] > g > g > :nth-child(2) { transform-origin: 17.8px 17px; transition-delay: 35ms; }
+.muteki-icon[data-motion="part-moon"] > g > g > :nth-child(1) { transform-origin: 12px 12px; }
+.muteki-icon[data-motion="part-trash"] > g > g > :nth-child(-n+2) { transform-origin: 6px 6.8px; }
+.muteki-icon[data-motion="part-shield"] > g > g > :nth-child(2) { transform-origin: 12px 11.4px; }
+
+@media (hover: hover) and (pointer: fine) {
+  @media (prefers-reduced-motion: no-preference) {
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="rotate"] { transform: rotate(45deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="spin"] { transform: rotate(90deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="spin-ccw"] { transform: rotate(-90deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="swing"] { transform: rotate(12deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="turn"] { transform: rotate(-18deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="nudge-right"] { transform: translateX(10%); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="nudge-left"] { transform: translateX(-10%); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="nudge-up"] { transform: translateY(-10%); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="nudge-down"] { transform: translateY(10%); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="nudge-ne"] { transform: translate(9%, -9%); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="pin-press"] { transform: translate(-8%, 8%) scale(0.96); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="pop"] { transform: scale(1.09); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="shrink"] { transform: scale(0.93); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="wiggle"] { transform: rotate(-8deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="twinkle"] { transform: rotate(12deg) scale(1.08); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="beat"] { transform: scale(1.08); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-compass"] > g > g > :nth-child(2) { transform: rotate(32deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-sparkles"] > g > g > :nth-child(1) { transform: rotate(14deg) scale(1.06); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-sparkles"] > g > g > :nth-child(2) { transform: rotate(-22deg) scale(1.16); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-moon"] > g > g > :nth-child(1) { transform: rotate(-14deg) scale(1.06); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-trash"] > g > g > :nth-child(-n+2) { transform: translateY(-0.8px) rotate(-14deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-lock"] > g > g > :nth-child(2) { transform: translateY(-1.1px); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-bot"] { transform: rotate(-6deg); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-bot"] > g > g > :nth-child(2),
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-bot"] > g > g > :nth-child(3) { transform: translateY(-0.7px); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-terminal"] > g > g > :nth-child(2) { transform: translateX(0.9px); }
+    html:not([data-motion="reduce"]) :is(button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="link"]):not(:disabled):not([aria-disabled="true"]):hover .muteki-icon[data-motion="part-shield"] > g > g > :nth-child(2) { transform: rotate(22deg) scale(1.12); }
+  }
+}
+
+.muteki-icon-swap { transform-box: fill-box; transform-origin: center; }
+@keyframes muteki-icon-swap-pop {
+  from { transform: scale(0.92); }
+  to { transform: scale(1); }
+}
+@keyframes muteki-icon-draw-in {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes muteki-icon-fade-in {
+  from { opacity: 0; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes muteki-icon-fade-simple {
+  from { opacity: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduce"]) .muteki-icon-swap {
+    animation: muteki-icon-swap-pop 220ms var(--ui-ease-spring) both;
+  }
+  html:not([data-motion="reduce"]) .muteki-icon-draw > * {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: muteki-icon-draw-in 240ms var(--ui-ease-out) both;
+  }
+  html:not([data-motion="reduce"]) .muteki-icon-draw > [data-dot="true"],
+  html:not([data-motion="reduce"]) .muteki-icon[data-filled] .muteki-icon-draw > * {
+    stroke-dasharray: none;
+    stroke-dashoffset: 0;
+    animation: muteki-icon-fade-in 200ms var(--ui-ease-out) both;
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .muteki-icon[data-motion],
+  .muteki-icon[data-motion^="part-"] > g > g > * { transition: none; }
+  .muteki-icon-draw > * { animation: muteki-icon-fade-simple var(--ui-dur-exit-normal) linear both; }
+}
+html[data-motion="reduce"] .muteki-icon[data-motion],
+html[data-motion="reduce"] .muteki-icon[data-motion^="part-"] > g > g > * { transition: none !important; }
+html[data-motion="reduce"] .muteki-icon-swap { animation: none !important; }
+html[data-motion="reduce"] .muteki-icon-draw > * { animation: muteki-icon-fade-simple var(--ui-dur-exit-normal) linear both !important; }

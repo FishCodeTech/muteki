@@ -1,5 +1,6 @@
 //! Connectivity and discovery use only the selected, stored HTTP configuration.
 mod draft_native_catalog;
+mod pi_rpc_catalog;
 use crate::{AppState, provider};
 use axum::{
     Json, Router,
@@ -267,17 +268,37 @@ fn extract_input_modalities(item: &Value) -> Option<Value> {
         .or_else(|| {
             item.pointer("/architecture/input_modalities")
                 .filter(|value| value.is_array())
-        })?;
-    let mut values = Vec::new();
-    for entry in raw.as_array()? {
-        let Some(kind) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if !values.iter().any(|existing| existing == kind) {
-            values.push(kind.to_owned());
+        })
+        .or_else(|| {
+            item.pointer("/modalities/input")
+                .filter(|value| value.is_array())
+        });
+    if let Some(raw) = raw {
+        let mut values = Vec::new();
+        for entry in raw.as_array()? {
+            let Some(kind) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !values.iter().any(|existing| existing == kind) {
+                values.push(kind.to_owned());
+            }
+        }
+        if !values.is_empty() {
+            return Some(json!(values));
         }
     }
-    (!values.is_empty()).then(|| json!(values))
+    let has_vision_cap = item
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "vision" | "image"))
+            })
+        })
+        || item.pointer("/capabilities/vision").and_then(Value::as_bool) == Some(true)
+        || item.get("vision").and_then(Value::as_bool) == Some(true);
+    has_vision_cap.then(|| json!(["text", "image"]))
 }
 
 async fn confirm_pi_endpoint_models(
@@ -363,9 +384,6 @@ async fn confirm_pi_endpoint_models(
                 "defaultModel":models.first().map(|model| model["id"].clone()).unwrap_or(Value::Null)}))
                 .map_err(pi_catalog_error)?,
         )?;
-        let script = scratch.path().join("pi-model-catalog.mjs");
-        std::fs::write(&script, include_str!("../../../docker/worker-common/pi_model_catalog.mjs"))
-            .map_err(pi_catalog_error)?;
         let descriptor = crate::agent_runtime::descriptors::find("pi")
             .ok_or_else(|| pi_catalog_error("Pi runtime descriptor is missing"))?;
         let configured = state.store.get(crate::runtime_api::INSTANCES, runtime)
@@ -374,25 +392,18 @@ async fn confirm_pi_endpoint_models(
             .filter(|path| !path.is_empty()).map(std::path::Path::new);
         let binary = crate::agent_runtime::binaries::resolve(descriptor, explicit)
             .await?;
-        let mut node = crate::host_process::node_command();
+        let mut envs = vec![
+            ("PI_CODING_AGENT_DIR".to_owned(), agent_dir.to_string_lossy().into_owned()),
+            ("PI_PROVIDER".to_owned(), "muteki".to_owned()),
+            ("HOME".to_owned(), scratch.path().to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".to_owned(), scratch.path().join(".config").to_string_lossy().into_owned()),
+        ];
         if let Ok(path_env) = crate::agent_runtime::binaries::launch_path(&binary.path) {
-            node.env("PATH", path_env);
+            envs.push(("PATH".to_owned(), path_env));
         }
-        let output = tokio::time::timeout(Duration::from_secs(35),
-            node
-                .arg(&script).arg(&binary.path)
-                .env("PI_CODING_AGENT_DIR", &agent_dir)
-                .env("PI_PROVIDER", "muteki")
-                .env("HOME", scratch.path())
-                .env("XDG_CONFIG_HOME", scratch.path().join(".config"))
-                .output())
-            .await.map_err(|_| pi_catalog_error("Pi RPC model discovery timed out"))?
-            .map_err(pi_catalog_error)?;
-        if !output.status.success() {
-            return Err(pi_catalog_error("Pi RPC model discovery failed"));
-        }
-        let payload: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| pi_catalog_error("Pi RPC returned invalid model JSON"))?;
+        let payload = pi_rpc_catalog::discover(&binary.path, &envs, 35)
+            .await
+            .map_err(|error| pi_catalog_error(error.message))?;
         payload["models"].as_array().ok_or_else(|| pi_catalog_error("Pi RPC model inventory is missing"))?
             .iter().filter(|item| item["provider"] == "muteki")
             .filter_map(|item| item["id"].as_str().map(|id| json!({
@@ -692,7 +703,9 @@ async fn test_draft(State(state): State<Arc<AppState>>, Json(body): Json<Value>)
     let descriptor = crate::agent_runtime::descriptors::find(engine)
         .ok_or_else(||error(StatusCode::UNPROCESSABLE_ENTITY,"Unknown draft engine"))?;
     if descriptor.identity.support_status != "supported" { return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"Selected engine is temporarily unavailable")); }
-    if model.is_empty() || text(&body,"secret").is_empty() && text(&body,"codex_auth_json").is_empty() {
+    let keyless_custom = crate::compat::supports_keyless_custom_endpoint(engine)
+        && crate::compat::has_valid_custom_base_url(&body);
+    if model.is_empty() || (!keyless_custom && text(&body,"secret").is_empty() && text(&body,"codex_auth_json").is_empty()) {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"Draft engine, model and credential material are required"));
     }
     if !text(&body,"codex_auth_json").is_empty() && engine != "codex" {
@@ -771,11 +784,12 @@ pub(crate) async fn refresh_stale(
         let mut results = Vec::new();
         let instances = crate::runtime_api::list(State(state.clone()), Query(Default::default()))
             .await.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read runtime instances"))?.0;
+        let state_dir = crate::native_chat::state_dir(&state);
         for account in state.store.list("credential_accounts").map_err(storage)? {
-            if account["present"] == false { continue; }
+            if !crate::compat::account_present(&account, Some(&state_dir)) { continue; }
             let Some(account_id) = account["account_id"].as_str().or_else(|| account["id"].as_str()) else { continue };
-            let engine = account["worker_engine"].as_str().filter(|v| !v.is_empty())
-                .or_else(|| account["engine"].as_str()).unwrap_or("");
+            let engine = crate::compat::account_engine(&account);
+            if engine.is_empty() { continue; }
             let id = format!("account:{account_id}");
             let custom = !text(&account, "base_url").is_empty()
                 || text(&account, "connection") == "custom_endpoint";
@@ -790,7 +804,7 @@ pub(crate) async fn refresh_stale(
             runtimes.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             runtimes.dedup_by(|a, b| a.1 == b.1);
             if runtimes.is_empty() {
-                runtimes.push((false, crate::runtime_api::default_runtime_key(engine)
+                runtimes.push((false, crate::runtime_api::default_runtime_key(&engine)
                     .unwrap_or_else(|| format!("cli.{engine}:default"))));
             }
             for (_, runtime) in runtimes {

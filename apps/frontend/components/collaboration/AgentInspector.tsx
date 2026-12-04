@@ -601,7 +601,7 @@ export function AgentInspector({
         <span className="collab-inspector-avatar" aria-hidden="true">
           {display.engineKey
             ? <EngineLogo engine={display.engineKey} size={20} />
-            : <Icon name={agent.role === "decision" || agent.role === "challenger" ? "sparkles" : agent.role === "source" ? "file" : "network"} size={18} />}
+            : <Icon name={agent.role === "decision" || agent.role === "challenger" ? "sparkles" : agent.role === "source" ? "file" : "network"} size={16} />}
         </span>
         <span>
           <strong>{unselected ? t("collab.runOverview") : display.title}</strong>
@@ -765,12 +765,12 @@ export function AgentInspector({
         {isWorker && <WorkerPromptButton key={agent.id} deck={deck} workerId={agent.id} name={display.title} asOf={asOf} />}
         {isWorker && onOpenTimeline && (
           <Button size="sm" variant="ghost" onClick={() => onOpenTimeline(agent.id)}>
-            <Icon name="rows" size={13} />{t("collab.action.timeline")}
+            <Icon name="rows" size={14} />{t("collab.action.timeline")}
           </Button>
         )}
         {isWorker && agent.online && onKillWorker && (
           <Button size="sm" variant="ghost" agentConfirm className="danger" onClick={() => onKillWorker(agent.id)}>
-            <Icon name="stop" size={13} />{t("collab.action.stop")}
+            <Icon name="stop" size={14} />{t("collab.action.stop")}
           </Button>
         )}
       </div>

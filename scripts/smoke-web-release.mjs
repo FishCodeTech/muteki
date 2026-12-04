@@ -2,7 +2,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -26,6 +26,10 @@ try {
   const unpack = spawnSync('tar', ['-xzf', archive, '-C', root], { encoding: 'utf8' });
   if (unpack.status !== 0) throw new Error(unpack.stderr || 'Archive extraction failed');
   const bundle = path.join(root, (await readdir(root)).find(name => name.startsWith('muteki-web-')));
+  for (const forbidden of ['bin/node', 'launcher.mjs', 'web-gateway.mjs', 'frontend/node_modules', 'frontend/.next', 'frontend/server.js']) {
+    const exists = await access(path.join(bundle, forbidden)).then(() => true, () => false);
+    if (exists) throw new Error(`Unexpected legacy artifact in extracted release: ${forbidden}`);
+  }
   const manifest = JSON.parse(await readFile(path.join(bundle, 'release.json'), 'utf8'));
   const apiPort = await port();
   let uiPort = await port();
@@ -33,7 +37,7 @@ try {
   const env = { ...process.env, MUTEKI_STATE_DIR: path.join(root, 'state'), MUTEKI_INSTALL_ROOT: path.join(root, 'install'),
     MUTEKI_API_PORT: String(apiPort), MUTEKI_UI_PORT: String(uiPort), MUTEKI_UI_HOST: '127.0.0.1', MUTEKI_WEB_PASSWORD: 'ci-package-smoke' };
   delete env.MUTEKI_RUNNER_SOCKET;
-  child = spawn(path.join(bundle, 'bin/node'), [path.join(bundle, 'launcher.mjs'), 'web'], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(path.join(bundle, 'bin/muteki-server'), ['web'], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', data => { output += data; });
   child.stderr.on('data', data => { output += data; });
   child.on('error', error => { launchError = error; output += error.message; });
@@ -85,11 +89,11 @@ try {
   if (!ready) throw new Error(`Packaged API readiness failed: ${lastProbe}`);
   const page = await fetch(`http://127.0.0.1:${uiPort}`, { signal: AbortSignal.timeout(10_000) });
   const html = await page.text();
-  const asset = html.match(/(?:src|href)="(\/_next\/static\/[^"?]+\.js(?:\?[^\"]*)?)"/)?.[1];
+  const asset = html.match(/(?:src|href)="(\/assets\/[^"?]+\.js(?:\?[^"]*)?)"/)?.[1];
   if (!page.ok || !html.toLowerCase().includes('muteki') || !asset) throw new Error('Packaged UI or its static asset reference is missing');
   const script = await fetch(`http://127.0.0.1:${uiPort}${asset.replaceAll('&amp;', '&')}`, { signal: AbortSignal.timeout(10_000) });
   if (!script.ok || !(await script.text()).length) throw new Error('Packaged UI JavaScript could not be served');
-  console.log(`WEB_RELEASE_OK ${manifest.platform}/${manifest.arch} ${manifest.version}: bundled launcher, API readiness, UI and JavaScript`);
+  console.log(`WEB_RELEASE_OK ${manifest.platform}/${manifest.arch} ${manifest.version}: muteki-server web, API readiness, UI and JavaScript`);
 } catch (error) {
   console.error(output);
   throw error;

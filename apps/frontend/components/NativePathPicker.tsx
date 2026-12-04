@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLang } from "@/lib/i18n";
 import { Button, Checkbox, Input, Label } from "@muteki/ui";
-import { desktopChatBridge, type DesktopSelectedPath } from "@/lib/desktopChatBridge";
+import { desktopChatBridge, isAndroidClient, type DesktopSelectedPath } from "@/lib/desktopChatBridge";
 import { nativeCapability, nativeDisplayMessage, useNativeDesktopState } from "@/lib/nativeDesktop";
 
 export interface NativePathPickerProps {
@@ -21,6 +21,7 @@ export function NativePathPicker({ id, label, value, onChange, kind, disabled = 
   const { desktop, state, error: stateError } = useNativeDesktopState();
   const capability = nativeCapability(state, "pathSelection");
   const pickerAvailable = capability.available && Boolean(desktopChatBridge()?.selectPath);
+  const hideClientPicker = isAndroidClient(state) && !pickerAvailable;
   const [selection, setSelection] = useState<DesktopSelectedPath | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -52,7 +53,7 @@ export function NativePathPicker({ id, label, value, onChange, kind, disabled = 
   return <div className="flex flex-col gap-2" aria-busy={picking || undefined}>
     <Label htmlFor={id} className="-mb-0.5">{label}{desktop ? t(" · 服务宿主路径", " · service host path") : ""}</Label>
     <Input id={id} value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} disabled={disabled || picking} data-testid={inputTestId} invalid={invalid} aria-describedby={describedBy} autoComplete="off" spellCheck={false} />
-    {desktop && <>
+    {desktop && !hideClientPicker && <>
       <Button ref={trigger} variant="secondary" size="sm" disabled={disabled || picking || !pickerAvailable} onClick={() => void select()} aria-describedby={`${id}-scope`} className="self-start">
         {picking ? t("正在选择…", "Selecting…") : t(`选择桌面本机${kind === "directory" ? "目录" : "文件"}`, `Choose a client ${kind === "directory" ? "directory" : "file"}`)}
       </Button>

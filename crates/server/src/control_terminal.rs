@@ -61,8 +61,7 @@ fn get(
     let owner = row["thread_id"]
         .as_str()
         .ok_or_else(|| error("Terminal has no owner"))?;
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, owner, &grant)?;
+    control::check_target(s, caller, owner, &control::Grant::standard())?;
     let session = s
         .terminals
         .get(owner, row["session_id"].as_str().unwrap_or(""))
@@ -71,8 +70,7 @@ fn get(
 }
 pub fn act(s: &Arc<AppState>, caller: &str, p: TerminalParams) -> Result<Value, Value> {
     let target = control::resolve_thread_id(caller, &p.thread_id);
-    let (grant, _) = control::effective(s, caller).map_err(|(_, b)| b.0["error"].clone())?;
-    control::check_target(s, caller, target, &grant)?;
+    control::check_target(s, caller, target, &control::Grant::standard())?;
     let result = match p.op {
         TerminalOp::Open => {
             let doc = chat::load(s, target).map_err(|(_, b)| b.0["error"].clone())?;

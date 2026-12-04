@@ -182,20 +182,31 @@ const CATCH_UP_CHARS = 240;
 const LAG_SECONDS = 0.35;
 const MIN_CHARS_PER_SECOND = 24;
 
-export function useSmoothText(text: string, streaming: boolean): string {
+export function useSmoothText(text: string, streaming: boolean, restoreKey?: object | true): string {
   const reduced = useReducedMotion();
-  const [length, setLength] = useState(() => (streaming && !reduced ? 0 : text.length));
+  const [length, setLength] = useState(() => text.length);
   const state = useRef({ length, slots: 0, budget: 0, text, streaming, frame: 0, last: 0 });
   state.current.text = text;
   state.current.streaming = streaming;
   const everStreamed = useEver(streaming);
+  const restored = useRef(restoreKey);
+  const restoring = restoreKey === true || restored.current !== restoreKey;
+  useLayoutEffect(() => {
+    if (!restoring) return;
+    restored.current = restoreKey;
+    const current = state.current;
+    cancelAnimationFrame(current.frame);
+    current.frame = 0;
+    current.length = current.text.length;
+    setLength(current.length);
+  }, [restoreKey, restoring, text]);
 
   const shownText = text.slice(0, Math.min(length, text.length));
   const extends_ = text.startsWith(shownText);
 
   useEffect(() => {
     const current = state.current;
-    if (reduced || !extends_ || (!everStreamed && !current.frame)) {
+    if (restoring || reduced || !extends_ || (!everStreamed && !current.frame)) {
       cancelAnimationFrame(current.frame);
       current.frame = 0;
       current.length = text.length;
@@ -254,15 +265,16 @@ export function useSmoothText(text: string, streaming: boolean): string {
       s.frame = requestAnimationFrame(step);
     };
     current.frame = requestAnimationFrame(step);
-  }, [text, streaming, reduced, extends_, everStreamed]);
+  }, [text, streaming, restoring, reduced, extends_, everStreamed]);
 
   useEffect(() => () => {
     cancelAnimationFrame(state.current.frame);
     state.current.frame = 0;
   }, []);
 
-  return extends_ ? shownText : text;
+  return !restoring && extends_ ? shownText : text;
 }
+
 export function WorkingGlyph({ paused = false, className }: { paused?: boolean; className?: string }) {
   return (
     <span aria-hidden className={cn("cx-working-glyph", className)} data-paused={paused || undefined}>

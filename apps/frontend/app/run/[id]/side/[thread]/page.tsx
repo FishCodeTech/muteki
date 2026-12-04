@@ -1,17 +1,17 @@
 "use client";
 
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useParams, useSearchParams } from "@/lib/navigation";
+import { useLayoutEffect } from "react";
 import { RunSideChatWindow } from "@/components/run-side/RunSideChat";
 
 export default function Page() {
   const params = useParams<{ id?: string | string[]; thread?: string | string[] }>();
+  const searchParams = useSearchParams();
   const first = (value?: string | string[]) => decodeURIComponent((Array.isArray(value) ? value[0] : value) || "");
   const runId = first(params?.id);
   const threadId = first(params?.thread);
-  const [detached, setDetached] = useState(false);
-  useEffect(() => { setDetached(new URLSearchParams(window.location.search).get("popout") === "1"); }, []);
-  useEffect(() => {
+  const detached = searchParams.get("popout") === "1";
+  useLayoutEffect(() => {
     if (!detached) return;
     const root = document.documentElement;
     root.dataset.runSidePopout = "true";

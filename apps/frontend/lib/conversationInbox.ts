@@ -61,12 +61,16 @@ export function applyConversationInboxPatch(
   patch: ConversationInboxPatch,
 ): ConversationInboxSnapshot | null {
   if (!snapshot || snapshot.broker_epoch !== patch.broker_epoch || snapshot.inbox_seq !== patch.base_seq) return null;
-  return sanitizeConversationInboxSnapshot({
+  const patchedThreads = patchInboxRows(snapshot.threads, patch.threads, patch.removed_thread_ids);
+  const patchedSummaries = patchInboxRows(snapshot.summaries, patch.summaries, patch.removed_thread_ids);
+  const sanitized = sanitizeConversationInboxSnapshot({
     inbox_seq: patch.inbox_seq,
     broker_epoch: patch.broker_epoch,
-    threads: patchInboxRows(snapshot.threads, patch.threads, patch.removed_thread_ids),
-    summaries: patchInboxRows(snapshot.summaries, patch.summaries, patch.removed_thread_ids),
+    threads: patchedThreads,
+    summaries: patchedSummaries,
   });
+  const threads = reconcileConversationThreads(snapshot.threads, sanitized.threads);
+  return threads === sanitized.threads ? sanitized : { ...sanitized, threads };
 }
 
 export type ConversationInboxStreamState = {
@@ -160,4 +164,43 @@ export function reconcileConversationThreads(
     return kept;
   });
   return changed ? result : previous;
+}
+
+function threadListChangeSignature(thread: ConversationThread): Record<string, unknown> {
+  return {
+    thread_id: thread.thread_id,
+    project_id: thread.project_id ?? null,
+    workspace_id: thread.workspace_id ?? null,
+    title: thread.title,
+    mode: thread.mode,
+    src_task_id: thread.src_task_id ?? null,
+    status: thread.state?.status ?? "",
+    running_turn_id: thread.state?.running_turn_id ?? null,
+    unread: Boolean(thread.state?.unread),
+    queued_turn: Boolean(thread.state?.queued_turn),
+    queue_count: thread.state?.queue_count ?? 0,
+    pending_approval: thread.state?.pending_approval ?? null,
+    pending_approvals: thread.state?.pending_approvals ?? null,
+    pending_user_input: thread.state?.pending_user_input ?? null,
+    control_lifecycle: thread.control_lifecycle ?? null,
+  };
+}
+
+export function hasThreadsListMeaningfulChange(
+  previous: readonly ConversationThread[] | undefined,
+  next: readonly ConversationThread[],
+): boolean {
+  if (!previous) return next.length > 0;
+  if (previous === next) return false;
+  if (previous.length !== next.length) return true;
+  const byId = new Map(previous.map((thread) => [thread.thread_id, thread]));
+  for (const thread of next) {
+    const prior = byId.get(thread.thread_id);
+    if (!prior) return true;
+    if (prior === thread) continue;
+    if (!sameJsonValue(threadListChangeSignature(prior), threadListChangeSignature(thread))) {
+      return true;
+    }
+  }
+  return false;
 }

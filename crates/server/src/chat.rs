@@ -1,5 +1,6 @@
 use crate::{AppState, chat_core};
 mod extension_chat;
+mod live;
 pub(crate) mod run_side;
 pub(crate) use run_side::purge_run_side_chats;
 use axum::{
@@ -37,6 +38,7 @@ pub struct Runtime {
     inbox_seq: watch::Sender<u64>,
     epoch: String,
     updates: broadcast::Sender<(String, String, Value)>,
+    live: live::Registry,
 }
 impl Runtime {
     /// Identifies this server process, so state a previous one left behind is
@@ -56,6 +58,7 @@ impl Default for Runtime {
             inbox_seq: watch::channel(0).0,
             epoch: id(),
             updates: broadcast::channel(256).0,
+            live: live::Registry::default(),
         }
     }
 }
@@ -105,6 +108,73 @@ pub(crate) fn fail_code(status: StatusCode, code: &str, message: &str) -> Failur
         ),
     )
 }
+fn command_request_for_storage(body: &Value) -> Value {
+    use sha2::{Digest, Sha256};
+    if body["command_type"] != "conversation.artifact.attach" || !body["payload"].is_object() {
+        return body.clone();
+    }
+    let mut stored = body.clone();
+    if let Some(payload) = stored.get_mut("payload").and_then(Value::as_object_mut) {
+        if let Some(b64) = payload.remove("content_base64").and_then(|v| v.as_str().map(str::to_owned)) {
+            payload.insert(
+                "content_base64_sha256".into(),
+                json!(format!("{:x}", Sha256::digest(b64.as_bytes()))),
+            );
+        }
+        if payload.get("content").and_then(Value::as_str).is_some_and(|s| s.len() > 256)
+            && let Some(text) = payload.remove("content").and_then(|v| v.as_str().map(str::to_owned))
+        {
+            payload.insert(
+                "content_sha256".into(),
+                json!(format!("{:x}", Sha256::digest(text.as_bytes()))),
+            );
+        }
+    }
+    stored
+}
+
+fn remove_owned_dir_if_exists(dir: &std::path::Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+pub(crate) fn cleanup_deleted_thread_files(
+    s: &AppState,
+    tid: &str,
+    computer_dir_id: Option<&str>,
+    cwd_root: Option<&std::path::Path>,
+) {
+    use sha2::{Digest, Sha256};
+    let state_root = crate::native_chat::state_dir(s);
+    let dir_name = crate::native_chat::conversation_dir_name(tid);
+    let conversations_root = state_root.join("conversations");
+    remove_owned_dir_if_exists(&conversations_root.join(&dir_name));
+    remove_owned_dir_if_exists(&state_root.join("browser-captures").join(&dir_name));
+    if let Some(cid) = computer_dir_id.filter(|v| !v.is_empty() && !v.contains(['/', '\\', '\0']) && *v != "." && *v != "..") {
+        remove_owned_dir_if_exists(&state_root.join("computer-use").join(cid));
+    }
+    let viz_hash = format!("{:x}", Sha256::digest(tid.as_bytes()));
+    remove_owned_dir_if_exists(&state_root.join("chat-plugins").join("visualizations").join(viz_hash));
+    if let Some(root) = cwd_root {
+        let conv_canon = std::fs::canonicalize(&conversations_root).unwrap_or(conversations_root);
+        if !root.starts_with(&conv_canon) && !root.starts_with(&state_root.join("conversations")) {
+            let root_str = root.to_string_lossy().into_owned();
+            let thread_id = tid.to_owned();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(error) = crate::checkpoints::purge_thread(&root_str, &thread_id).await {
+                        tracing::warn!(thread_id=%thread_id, %error, "Could not purge git checkpoints for deleted thread");
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn semantic_request(body: &Value) -> Value {
     let mut s = body.clone();
     if let Some(obj) = s.as_object_mut() {
@@ -256,13 +326,89 @@ pub(crate) fn save(
     Ok(())
 }
 
+pub(crate) fn event_needs_mirror(payload: &Value) -> bool {
+    let mut raw = &payload["event"];
+    for _ in 0..8 {
+        if raw["type"] == "origin" && raw["agent_id"].is_null() {
+            raw = &raw["event"];
+        } else {
+            break;
+        }
+    }
+    if (raw["type"] == "origin" && raw["agent_id"].as_str().is_some())
+        || raw["type"] == "native_agent_update"
+        || raw["parent_item_id"].as_str().is_some()
+        || raw["content"]["kind"] == "subagent"
+    {
+        return true;
+    }
+    fn check(v: &Value, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match v {
+            Value::Object(map) => {
+                if map.get("parent_item_id").is_some_and(|p| !p.is_null())
+                    || map.get("author").is_some_and(|a| !a.is_null())
+                    || map.get("agent_id").is_some_and(|a| !a.is_null())
+                    || map.get("type").and_then(Value::as_str) == Some("native_agent_update")
+                    || map
+                        .get("content")
+                        .and_then(|c| c.get("kind"))
+                        .and_then(Value::as_str)
+                        == Some("subagent")
+                {
+                    return true;
+                }
+                map.iter().any(|(k, child)| {
+                    !matches!(k.as_str(), "text" | "output" | "summary" | "input" | "diff")
+                        && check(child, depth + 1)
+                })
+            }
+            _ => false,
+        }
+    }
+    check(raw, 0)
+}
+
+fn compact_broadcast_event(mut event: Value) -> Value {
+    let etype = event["event_type"].as_str().unwrap_or("");
+    let keep_full = matches!(
+        etype,
+        "core.control.message_accepted"
+            | "core.turn.steered"
+            | "core.approval.requested"
+            | "core.user_input.requested"
+            | "core.control.updated"
+            | "core.turn.started"
+            | "core.session.background.updated"
+            | "core.turn.completed"
+            | "core.turn.failed"
+            | "core.turn.interrupted"
+    );
+    if keep_full {
+        return event;
+    }
+    let needs_mirror = etype == "core.agent.event" && event_needs_mirror(&event["payload"]);
+    let mut out = json!({
+        "seq": event["seq"].take(),
+        "stream_seq": event["stream_seq"].take(),
+        "event_type": event["event_type"].take(),
+    });
+    if needs_mirror {
+        out["needs_mirror"] = json!(true);
+    }
+    out
+}
+
 pub(crate) fn finish_save(state: &AppState, id: &str, v: &mut Value, events: Vec<Value>, watermark: u64) {
     v.as_object_mut().unwrap().remove("_pending_events");
     v["event_watermark"] = json!(watermark);
     let changed_without_events = events.is_empty();
     let updates=state.chat.updates.clone();let thread=id.to_owned();
     let activity=state.activity.clone();let turn=v["thread"]["state"]["running_turn_id"].as_str().unwrap_or("").to_owned();
-    state.store.after_commit(move||{activity.retain_turn(&thread,&turn);for event in events{let _=updates.send((thread.clone(),"event".into(),event));}});
+    let compact: Vec<Value> = events.into_iter().map(compact_broadcast_event).collect();
+    state.store.after_commit(move||{activity.retain_turn(&thread,&turn);for event in compact{let _=updates.send((thread.clone(),"event".into(),event));}});
     notify_snapshot_change(state, id, changed_without_events);
     if v["thread"]["state"]["lineage"]["origin"] == "app_owned"
         && let Err((_, Json(body))) = crate::chat_subagents::sync_node(state, id)
@@ -273,6 +419,16 @@ pub(crate) fn finish_save(state: &AppState, id: &str, v: &mut Value, events: Vec
 /// Publish a committed conversation without rewriting its atomic import.
 pub(crate) fn notify_imported(state: &AppState, id: &str) {
     notify_snapshot_change(state, id, true);
+}
+pub(crate) fn notify_thread_event(state: &AppState, id: &str, kind: &str, payload: Value) -> usize {
+    let updates = state.chat.updates.clone();
+    let listeners = updates.receiver_count();
+    let thread = id.to_owned();
+    let kind = kind.to_owned();
+    state.store.after_commit(move || {
+        let _ = updates.send((thread, kind, payload));
+    });
+    listeners
 }
 
 fn notify_snapshot_change(state: &AppState, id: &str, changed_without_events: bool) {
@@ -321,9 +477,17 @@ pub(crate) async fn purge_src_owned_threads(
             task.abort();
         }
         if let Some(doc) = s.store.get(COLLECTION, tid).map_err(db)? {
+            let computer_dir_id = s
+                .store
+                .get("chat_computer_dirs", tid)
+                .ok()
+                .flatten()
+                .and_then(|row| row["id"].as_str().map(str::to_owned));
+            let cwd_root = crate::native_chat::session_cwd_path(s, &doc, tid).ok();
             s.store.purge_conversation(tid).map_err(db)?;
             forget_deleted_child(s, tid)?;
             let _ = crate::files::remove_unused_attachments(s, &doc);
+            cleanup_deleted_thread_files(s, tid, computer_dir_id.as_deref(), cwd_root.as_deref());
             posts.extend(purge_side_chats(s, &mut active, tid)?);
             purged.push(tid.clone());
         }
@@ -405,11 +569,66 @@ fn emit_command(
         }
     }
 }
+fn resolve_src_task_id<'a>(
+    thread_id: &str,
+    thread: &'a Value,
+    owners: Option<&HashMap<String, String>>,
+    src_bindings: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    src_bindings
+        .get(thread_id)
+        .map(String::as_str)
+        .or_else(|| {
+            thread["src_delegation"]["task_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        })
+        .or_else(|| {
+            owners
+                .and_then(|map| map.get(thread_id))
+                .and_then(|root| src_bindings.get(root))
+                .map(String::as_str)
+        })
+        .or_else(|| {
+            thread["state"]["lineage"]["root_thread_id"]
+                .as_str()
+                .and_then(|root| src_bindings.get(root))
+                .map(String::as_str)
+        })
+}
 fn view(state: &AppState, v: &Value, timeline_limit: Option<usize>) -> Value {
     let mut result = match timeline_limit {
         Some(limit) => crate::conversation_view::timeline(v, limit),
         None => crate::conversation_view::snapshot(v),
     };
+    let src_candidate = v["thread"]["mode"] == "src"
+        || v["src_policy_gates"].is_object()
+        || v["thread"]["src_delegation"].is_object()
+        || v["native_session"]["src_task_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+    if src_candidate {
+        let task_id = v["thread"]["thread_id"]
+            .as_str()
+            .and_then(|tid| state.store.src_task_id_for_thread(tid).ok().flatten())
+            .or_else(|| {
+                v["thread"]["src_delegation"]["task_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                v["thread"]["state"]["lineage"]["root_thread_id"]
+                    .as_str()
+                    .and_then(|root| state.store.src_task_id_for_thread(root).ok().flatten())
+            });
+        if let Some(task_id) = task_id {
+            result["thread"]["src_task_id"] = json!(task_id);
+            if result["thread"]["mode"].as_str().is_none_or(str::is_empty) {
+                result["thread"]["mode"] = json!("src");
+            }
+        }
+    }
     if let Some((connection, rewind)) = crate::native_chat::connection(&state.chat.epoch, v) {
         result["runtime_connection"] = connection;
         result["rewind_capability"] = rewind;
@@ -449,13 +668,23 @@ fn view(state: &AppState, v: &Value, timeline_limit: Option<usize>) -> Value {
 fn stream_view(state: &AppState, value: &Value) -> Value {
     let mut snapshot = view(state, value, None);
     crate::conversation_view::page(&mut snapshot, 50, None, None, true);
+    crate::conversation_view::compact_stream_snapshot(&mut snapshot);
     snapshot
+}
+
+fn snapshot_digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/threads", get(list).post(create))
         .route("/api/threads/inbox/events", get(inbox))
+        .route("/api/threads/live/events", get(live::events))
+        .route("/api/threads/live/selection", post(live::select))
         .route("/api/threads/{id}", get(get_thread).delete(delete_thread))
         .route("/api/threads/{id}/messages", get(messages))
         .route("/api/threads/{id}/events", get(events))
@@ -472,6 +701,7 @@ pub(crate) async fn list(State(s): State<Arc<AppState>>, Query(query): Query<Has
     let inbox_view = query.get("view").is_some_and(|view| view == "inbox");
     let include_ctf = query.get("include_ctf").is_some_and(|v| v == "1" || v == "true");
     let side_of = query.get("side_of").map(String::as_str).filter(|id| !id.is_empty());
+    let src_bindings = s.store.src_task_bindings().map_err(db)?;
     let threads = s
         .store
         .conversation_summaries()
@@ -491,6 +721,15 @@ pub(crate) async fn list(State(s): State<Arc<AppState>>, Query(query): Query<Has
             } else {
                 listed_thread(&v)
             };
+            if !workspace_overview
+                && let Some(tid) = v["thread"]["thread_id"].as_str()
+                && let Some(task_id) = resolve_src_task_id(tid, &v["thread"], None, &src_bindings)
+            {
+                thread["src_task_id"] = json!(task_id);
+                if thread["mode"].as_str().is_none_or(str::is_empty) {
+                    thread["mode"] = json!("src");
+                }
+            }
             if thread["state"].is_object() {
                 if thread["state"].get("unread").is_none() {
                     thread["state"]["unread"] = json!(false);
@@ -587,10 +826,20 @@ fn purge_threads_where(
         }
         let Some(id) = summary["thread"]["thread_id"].as_str() else { continue };
         let doc = s.store.get(COLLECTION, id).map_err(db)?;
+        let computer_dir_id = s
+            .store
+            .get("chat_computer_dirs", id)
+            .ok()
+            .flatten()
+            .and_then(|row| row["id"].as_str().map(str::to_owned));
+        let cwd_root = doc
+            .as_ref()
+            .and_then(|d| crate::native_chat::session_cwd_path(s, d, id).ok());
         if s.store.purge_conversation(id).map_err(db)? {
             if let Some(doc) = &doc {
                 crate::files::remove_unused_attachments(s, doc).map_err(|error| fail_code(StatusCode::INTERNAL_SERVER_ERROR,"conversation.attachment.cleanup_failed", &error))?;
             }
+            cleanup_deleted_thread_files(s, id, computer_dir_id.as_deref(), cwd_root.as_deref());
             ids.push(id.to_owned());
         }
     }
@@ -632,6 +881,30 @@ fn inbox_thread(summary: &Value) -> Value {
         if let Some(nodes) = state.get_mut("subagents").and_then(Value::as_array_mut) {
             for node in nodes {
                 *node = crate::conversation_view::select(node, &["agent_id", "thread_id", "status", "origin"]);
+            }
+        }
+        if let Some(agents_obj) = state.get_mut("agents").and_then(Value::as_object_mut)
+            && let Some(nodes) = agents_obj.get_mut("agents").and_then(Value::as_array_mut)
+        {
+            for node in nodes {
+                *node = crate::conversation_view::select(
+                    node,
+                    &[
+                        "agent_id",
+                        "thread_id",
+                        "parent_id",
+                        "origin",
+                        "title",
+                        "nickname",
+                        "role",
+                        "model",
+                        "effort",
+                        "status",
+                        "updated_at",
+                        "started_at",
+                        "completed_at",
+                    ],
+                );
             }
         }
     }
@@ -1073,7 +1346,10 @@ pub(crate) async fn messages(
     ))
 }
 pub(crate) fn forget_deleted_child(s:&AppState,id:&str)->Result<(),Failure>{
-    for mut parent in s.store.list(COLLECTION).map_err(db)? {
+    for tid in s.store.conversation_thread_ids_referencing_child(id).map_err(db)? {
+        let Some(mut parent) = s.store.get(COLLECTION, &tid).map_err(db)? else {
+            continue;
+        };
         let mut changed=false;
         for field in ["subagents","agents"] {
             let rows=if field=="agents"{&mut parent["thread"]["state"]["agents"]["agents"]}else{&mut parent["thread"]["state"][field]};
@@ -1088,6 +1364,13 @@ async fn delete_thread(State(s): State<Arc<AppState>>, Path(id): Path<String>) -
     let mut active = s.chat.active.lock().await;
     let deleted = load(&s, &id)?;
     let running_turn = deleted["thread"]["state"]["running_turn_id"].as_str().map(str::to_owned);
+    let computer_dir_id = s
+        .store
+        .get("chat_computer_dirs", &id)
+        .ok()
+        .flatten()
+        .and_then(|row| row["id"].as_str().map(str::to_owned));
+    let cwd_root = crate::native_chat::session_cwd_path(&s, &deleted, &id).ok();
     if !s.store.purge_conversation(&id).map_err(db)? {
         return Err(fail(StatusCode::NOT_FOUND, "Thread not found"));
     }
@@ -1096,6 +1379,7 @@ async fn delete_thread(State(s): State<Arc<AppState>>, Path(id): Path<String>) -
     }
     forget_deleted_child(&s,&id)?;
     crate::files::remove_unused_attachments(&s, &deleted).map_err(|error| fail_code(StatusCode::INTERNAL_SERVER_ERROR,"conversation.attachment.cleanup_failed", &error))?;
+    cleanup_deleted_thread_files(&s, &id, computer_dir_id.as_deref(), cwd_root.as_deref());
     notify_deleted(&s, &id);
     let side_posts = purge_side_chats(&s, &mut active, &id)?;
     drop(active);
@@ -1105,6 +1389,8 @@ async fn delete_thread(State(s): State<Arc<AppState>>, Path(id): Path<String>) -
     if let Some(turn) = running_turn {
         s.computer.abort_turn(&id, &turn).await;
     }
+    crate::native_chat::remove_thread_state(&s, &id);
+    s.browser.remove_thread(&id);
     crate::native_chat::close(&s, &id, "thread_deleted").await;
     Ok(Json(json!({"deleted":true})))
 }
@@ -1195,12 +1481,17 @@ async fn events(
             cursor,
             VecDeque::<Value>::new(),
             browser,
+            Option::<tokio::time::Instant>::None,
+            Option::<u64>::None,
         ),
-        move |(mut initial, mut receiver, s, tid, mut cursor, mut pending, mut browser)| async move {
+        move |(mut initial, mut receiver, s, tid, mut cursor, mut pending, mut browser, mut last_snapshot, mut last_snapshot_hash)| async move {
             if let Some(value) = initial.take() {
+                let data = value.to_string();
+                last_snapshot_hash = Some(snapshot_digest(&data));
+                last_snapshot = Some(tokio::time::Instant::now());
                 return Some((
-                    Ok::<_, Infallible>(Event::default().event("snapshot").data(value.to_string())),
-                    (initial, receiver, s, tid, cursor, pending, browser),
+                    Ok::<_, Infallible>(Event::default().event("snapshot").data(data)),
+                    (initial, receiver, s, tid, cursor, pending, browser, last_snapshot, last_snapshot_hash),
                 ));
             }
             loop {
@@ -1210,14 +1501,14 @@ async fn events(
                             Ok(Event::default()
                                 .event("browser_request")
                                 .data(item.to_string())),
-                            (None, receiver, s, tid, cursor, pending, browser),
+                            (None, receiver, s, tid, cursor, pending, browser, last_snapshot, last_snapshot_hash),
                         ));
                     }
                 }
                 if pending.is_empty() {
                     pending = s
                         .store
-                        .chat_events(&tid, None, cursor, i64::MAX as u64, 256)
+                        .chat_events(&tid, None, cursor, i64::MAX as u64, 64)
                         .ok()?
                         .into();
                 }
@@ -1228,7 +1519,7 @@ async fn events(
                             .id(cursor.to_string())
                             .event("event")
                             .data(event.to_string())),
-                        (None, receiver, s, tid, cursor, pending, browser),
+                        (None, receiver, s, tid, cursor, pending, browser, last_snapshot, last_snapshot_hash),
                     ));
                 }
                 let received = loop {
@@ -1250,10 +1541,41 @@ async fn events(
                     Ok(None) => { browser = None; None }
                     Err(Ok((thread, kind, value))) if thread == tid && kind == "snapshot" => {
                         if timeline {
-                            (value == true).then(|| Event::default().event("changed").data("null"))
+                            let mut changed = value == true;
+                            while let Ok((other_tid, other_kind, other_val)) = receiver.try_recv() {
+                                if other_tid == tid && other_kind == "snapshot" && other_val == true {
+                                    changed = true;
+                                }
+                            }
+                            changed.then(|| Event::default().event("changed").data("null"))
                         } else {
+                            if let Some(prev) = last_snapshot {
+                                let elapsed = prev.elapsed();
+                                let min_gap = std::time::Duration::from_millis(200);
+                                if elapsed < min_gap {
+                                    tokio::time::sleep(min_gap - elapsed).await;
+                                }
+                            }
+                            while let Ok((other_tid, other_kind, other_val)) = receiver.try_recv() {
+                                if other_tid == tid && other_kind != "event" && other_kind != "snapshot" {
+                                    return Some((
+                                        Ok(Event::default().event(other_kind).data(other_val.to_string())),
+                                        (None, receiver, s, tid, cursor, pending, browser, last_snapshot, last_snapshot_hash),
+                                    ));
+                                }
+                            }
+                            last_snapshot = Some(tokio::time::Instant::now());
                             match s.store.get(COLLECTION, &tid) {
-                                Ok(Some(document)) => Some(Event::default().event("snapshot").data(stream_view(&s, &document).to_string())),
+                                Ok(Some(document)) => {
+                                    let data = stream_view(&s, &document).to_string();
+                                    let digest = snapshot_digest(&data);
+                                    if last_snapshot_hash == Some(digest) {
+                                        None
+                                    } else {
+                                        last_snapshot_hash = Some(digest);
+                                        Some(Event::default().event("snapshot").data(data))
+                                    }
+                                }
                                 Ok(None) => None,
                                 Err(error) => {
                                     tracing::error!(%error, thread_id = %tid, "Could not refresh conversation stream snapshot");
@@ -1272,7 +1594,7 @@ async fn events(
                     _ => None,
                 };
                 if let Some(update) = update {
-                    return Some((Ok(update), (None, receiver, s, tid, cursor, pending, browser)));
+                    return Some((Ok(update), (None, receiver, s, tid, cursor, pending, browser, last_snapshot, last_snapshot_hash)));
                 }
             }
         },
@@ -1315,9 +1637,10 @@ async fn command_inner(
     let cid = command_id(&body)?;
     let idem = body["idempotency_key"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let mut active = s.chat.active.lock().await;
+    let stored_body = command_request_for_storage(&body);
     let key = format!("thread:{tid}:{cid}");
     if let Some(old) = s.store.get("conversation_commands", &key).map_err(db)? {
-        if old["request"] != body {
+        if old["request"] != body && old["request"] != stored_body {
             return Err(fail_code(
                 StatusCode::CONFLICT,
                 "command.idempotency_conflict",
@@ -1330,7 +1653,9 @@ async fn command_inner(
     if let Some(ik) = idem_key.as_ref()
         && let Some(old) = s.store.get("conversation_commands", ik).map_err(db)?
     {
-        if semantic_request(&old["request"]) != semantic_request(&body) {
+        if semantic_request(&old["request"]) != semantic_request(&body)
+            && semantic_request(&old["request"]) != semantic_request(&stored_body)
+        {
             return Err(fail_code(
                 StatusCode::CONFLICT,
                 "command.idempotency_conflict",
@@ -1788,8 +2113,7 @@ async fn command_inner(
             v["thread"]["state"]["status"] = json!("archived");
             crate::quota_resume::clear(&mut v);
             if v["native_session"]["open"] == true {
-                v["native_session"]["open"] = json!(false);
-                v["native_session"]["close_reason"] = json!("thread_archived");
+                crate::native_chat::mark_session_closed(&mut v, "thread_archived");
             }
             posts.push(crate::native_chat::close(&s, &tid, "thread_archived"));
             if v["extension_session"]["open"] == true {
@@ -1832,9 +2156,27 @@ async fn command_inner(
             if let Some(task) = active.remove(&tid) {
                 task.abort();
             }
+            let computer_dir_id = s
+                .store
+                .get("chat_computer_dirs", &tid)
+                .ok()
+                .flatten()
+                .and_then(|row| row["id"].as_str().map(str::to_owned));
+            let cwd_root = crate::native_chat::session_cwd_path(&s, &v, &tid).ok();
             s.store.purge_conversation(&tid).map_err(db)?;
             forget_deleted_child(&s,&tid)?;
             crate::files::remove_unused_attachments(&s, &v).map_err(|error| fail_code(StatusCode::INTERNAL_SERVER_ERROR,"conversation.attachment.cleanup_failed", &error))?;
+            cleanup_deleted_thread_files(&s, &tid, computer_dir_id.as_deref(), cwd_root.as_deref());
+            crate::native_chat::remove_thread_state(&s, &tid);
+            s.browser.remove_thread(&tid);
+            if !cascade_turn.is_empty() {
+                let s_abort = s.clone();
+                let tid_abort = tid.clone();
+                let turn_abort = cascade_turn.clone();
+                posts.push(Box::pin(async move {
+                    s_abort.computer.abort_turn(&tid_abort, &turn_abort).await;
+                }));
+            }
             notify_deleted(&s, &tid);
             deleted = true;
             posts.push(crate::native_chat::close(&s, &tid, "thread_deleted"));
@@ -1930,7 +2272,7 @@ async fn command_inner(
         if !v["native_controls"].is_object(){v["native_controls"]=json!({});}
         v["native_controls"][&request]=json!({"request_id":request,"operation":operation,"command_id":body["command_id"],"key":key,"idem_key":idem_key,"epoch":s.chat.epoch(),"agent_session_id":v["native_session"]["agent_session_id"],"state":"processing","created_at":now()});
     }
-    let record = json!({"request":body,"response":response.0});
+    let record = json!({"request":stored_body,"response":response.0});
     if !deleted {
         let mut records = vec![("conversation_commands", key.as_str(), &record)];
         if let Some(control) = &control_update { records.push((crate::control::THREADS, tid.as_str(), control)); }
@@ -2237,6 +2579,15 @@ fn prepare_turn(
     let runtime = if run_side::owned_by_run(&v["thread"]) {
         run_side::admit_turn_runtime(s, v, &runtime)?
     } else {
+        let mut runtime = runtime;
+        match v["runtime"].get("cwd") {
+            Some(cwd) => runtime["cwd"] = cwd.clone(),
+            None => {
+                if let Some(fields) = runtime.as_object_mut() {
+                    fields.remove("cwd");
+                }
+            }
+        }
         runtime
     };
     let mut dispatch = resolve_runtime(s, &runtime)?;
@@ -2475,6 +2826,7 @@ pub(crate) fn enqueue(
     }
     let attachments = payload
         .get("attachments")
+        .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or_else(|| json!([]));
     let rows = attachments
@@ -2524,6 +2876,7 @@ pub(crate) fn enqueue(
     }
     let refs = payload
         .get("capability_refs")
+        .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or_else(|| json!([]));
     resolve_references(s, v, &dispatch, &refs).map_err(|(status, Json(mut body))| {
@@ -3305,6 +3658,113 @@ mod tests {
         assert_eq!(fork["turns"][0]["source_turn_id"], "original");
         assert_eq!(fork["turns"][0]["context_delivery"][0]["key"], "attachment");
     }
+
+    #[test]
+    fn event_needs_mirror_matches_all_native_child_shapes() {
+        assert!(event_needs_mirror(&json!({
+            "event": {
+                "type": "origin",
+                "turn_id": "turn-1",
+                "agent_id": null,
+                "event": {
+                    "type": "native_agent_update",
+                    "patch": { "agent_id": "child-1", "status": "completed" }
+                }
+            }
+        })));
+        assert!(event_needs_mirror(&json!({
+            "event": {
+                "type": "native_agent_update",
+                "patch": { "agent_id": "child-1", "status": "running" }
+            }
+        })));
+        assert!(event_needs_mirror(&json!({
+            "event": {
+                "type": "origin",
+                "turn_id": "turn-1",
+                "agent_id": "child-1",
+                "event": { "type": "delta", "item_id": "m1", "kind": "assistant_text", "text": "hi" }
+            }
+        })));
+        assert!(event_needs_mirror(&json!({
+            "event": {
+                "type": "item_completed",
+                "id": "sub-1",
+                "parent_item_id": null,
+                "content": { "kind": "subagent", "agent_type": "research", "status": "completed" }
+            }
+        })));
+        assert!(event_needs_mirror(&json!({
+            "event": {
+                "type": "item_started",
+                "id": "t1",
+                "parent_item_id": "sub-1",
+                "content": { "kind": "tool_call", "name": "read" }
+            }
+        })));
+        assert!(!event_needs_mirror(&json!({
+            "event": {
+                "type": "origin",
+                "turn_id": "turn-1",
+                "agent_id": null,
+                "event": {
+                    "type": "item_started",
+                    "id": "t-root",
+                    "parent_item_id": null,
+                    "content": {
+                        "kind": "tool_call",
+                        "name": "bash",
+                        "input": { "agent_id": "not-a-mirror-signal" }
+                    }
+                }
+            }
+        })));
+    }
+
+    #[test]
+    fn inbox_thread_strips_heavy_agent_fields_while_keeping_sidebar_metadata() {
+        let summary = json!({
+            "thread": {
+                "thread_id": "t1",
+                "state": {
+                    "subagent_report": { "last_report": { "text": "huge" } },
+                    "subagents": [
+                        { "agent_id": "s1", "thread_id": "c1", "status": "running", "origin": "app_owned", "request": "big prompt", "result": "big result" }
+                    ],
+                    "agents": {
+                        "revision": 3,
+                        "agents": [
+                            {
+                                "agent_id": "a1",
+                                "thread_id": "native-a1",
+                                "parent_id": null,
+                                "origin": "provider_native",
+                                "title": "Researcher",
+                                "role": "research",
+                                "model": "gemini-3",
+                                "status": "running",
+                                "updated_at": "2026-01-01T00:00:00Z",
+                                "request": "huge request payload",
+                                "result": "huge result payload",
+                                "activity": "huge streaming activity"
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let compact = inbox_thread(&summary);
+        assert!(compact["state"].get("subagent_report").is_none());
+        let agent = &compact["state"]["agents"]["agents"][0];
+        assert_eq!(agent["agent_id"], "a1");
+        assert_eq!(agent["thread_id"], "native-a1");
+        assert_eq!(agent["title"], "Researcher");
+        assert_eq!(agent["status"], "running");
+        assert_eq!(agent["model"], "gemini-3");
+        assert!(agent.get("request").is_none());
+        assert!(agent.get("result").is_none());
+        assert!(agent.get("activity").is_none());
+    }
 }
 
 fn inbox_snapshot(s: &AppState, project: &str, seq: u64, compact: bool) -> Result<Value, rusqlite::Error> {
@@ -3318,13 +3778,13 @@ pub fn inbox_snapshot_from_store(
     seq: u64,
     compact: bool,
 ) -> Result<Value, rusqlite::Error> {
+    let src_bindings = store.src_task_bindings()?;
     let rows = store
         .conversation_summaries()?
         .into_iter()
         .filter(|v| project.is_empty() || v["thread"]["project_id"] == project)
         .filter(|v| !is_side_chat(&v["thread"]) && !is_ctf_thread(&v["thread"]))
         .collect::<Vec<_>>();
-    let threads = rows.iter().map(if compact { inbox_thread } else { listed_thread }).collect::<Vec<_>>();
     let listed: HashMap<&str, &Value> = rows.iter().filter_map(|row| {
         row["thread"]["thread_id"].as_str().map(|id| (id, &row["thread"]))
     }).collect();
@@ -3353,6 +3813,18 @@ pub fn inbox_snapshot_from_store(
     for items in delegated.values_mut() {
         items.sort_by_key(|item| if item["pending_kind"] == "approval" { 0 } else { 1 });
     }
+    let threads = rows.iter().map(|row| {
+        let mut thread = if compact { inbox_thread(row) } else { listed_thread(row) };
+        if let Some(tid) = row["thread"]["thread_id"].as_str()
+            && let Some(task_id) = resolve_src_task_id(tid, &row["thread"], Some(&owners), &src_bindings)
+        {
+            thread["src_task_id"] = json!(task_id);
+            if thread["mode"].as_str().is_none_or(str::is_empty) {
+                thread["mode"] = json!("src");
+            }
+        }
+        thread
+    }).collect::<Vec<_>>();
     let summaries=rows.iter().map(|v| {
         let thread=&v["thread"]; let status=&thread["state"];
         let unread=status["unread"].as_bool().unwrap_or(false);
@@ -3366,13 +3838,15 @@ pub fn inbox_snapshot_from_store(
         let pending_thread_id = if own_pending == "none" { first.map(|item| item["thread_id"].clone()).unwrap_or(Value::Null) }
             else { json!(id) };
         let owner = owners.get(id).map(String::as_str).unwrap_or(id);
+        let src_task_id = resolve_src_task_id(id, thread, Some(&owners), &src_bindings);
+        let mode = if src_task_id.is_some() { json!("src") } else { thread["mode"].clone() };
         let revision=v["event_seq"].as_u64().unwrap_or(0);
         let preview=v["preview"].as_str().unwrap_or("");
         let work_pending = status["queue_count"].as_u64().unwrap_or(0) > 0
             && status["queue_paused"] != true && status["queue_failed_item_id"].is_null();
         let fingerprint=json!([id,revision,status["status"],running,work_pending,unread,pending,
-            pending_id,thread["title"],pending_thread_id,owner,subagent_attention]).to_string();
-        json!({"thread_id":thread["thread_id"],"revision":revision,"status":status["status"],"running":running,
+            pending_id,thread["title"],pending_thread_id,owner,subagent_attention,src_task_id]).to_string();
+        json!({"thread_id":thread["thread_id"],"mode":mode,"src_task_id":src_task_id,"revision":revision,"status":status["status"],"running":running,
             "unread":unread,"pending_kind":pending,"pending_id":pending_id,"pending_thread_id":pending_thread_id,
             "attention_owner_id":owner,"subagent_attention":subagent_attention,"title":thread["title"],
             "preview":preview,"updated_at":thread["updated_at"],"fingerprint":fingerprint})

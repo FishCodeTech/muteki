@@ -6,7 +6,7 @@ import { DeckState, EventType, GuardApprovalDecisionAction, MutekiEvent, Product
 import { deleteRunProjection, loadRunProjection, saveRunProjection } from "./runProjectionCache";
 import { seedGid } from "./run-events/helpers";
 import { normalizeGuardStateSnapshot } from "./run-events/reducers/guard";
-import { API, apiFetch, authTicket, currentAuthScope, currentServiceOrigin } from "./serviceAuth";
+import { apiFetch, apiRequestUrl, authTicket, currentAuthScope, currentServiceOrigin } from "./serviceAuth";
 import { isDesktopWorkspaceActive } from "./desktopEnvironment";
 import { readCacheIdentity } from "./readCache";
 export { API, apiFetch, authTicket, login, logout, checkAuth, onAuthRequired, currentAuthGeneration, currentAuthScope, currentAuthPersistenceWarning, resetAuthForServiceChange } from "./serviceAuth";
@@ -78,7 +78,7 @@ export interface Folder {
   section: FolderSection;
 }
 
-const RECENT_DECK_LIMIT = 8;
+const RECENT_DECK_LIMIT = 3;
 const recentDecks = new Map<string, { seq: number; deck: DeckState }>();
 
 function recentDeckKey(runId: string): string {
@@ -160,11 +160,21 @@ export function useRun(runId: string) {
     };
     const schedulePersist = (delay = 5000) => {
       if (cacheTimer !== null) return;
+      if (typeof document !== "undefined" && document.hidden && delay > 0) return;
       cacheTimer = window.setTimeout(() => {
         cacheTimer = null;
+        if (typeof document !== "undefined" && document.hidden && delay > 0) return;
         persist();
       }, delay);
     };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden && lastSeqRef.current > persistedSeq) {
+        schedulePersist(1000);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     const handler = (e: MessageEvent) => {
       try {
         const ev = JSON.parse(e.data) as MutekiEvent;
@@ -272,7 +282,7 @@ export function useRun(runId: string) {
       const params = new URLSearchParams({ replay: "batch" });
       if (lastSeqRef.current > 0) params.set("after", String(lastSeqRef.current));
       if (ticket) params.set("ticket", ticket);
-      const es = new EventSource(`${API}/api/runs/${runId}/events?${params}`);
+      const es = new EventSource(apiRequestUrl(`/api/runs/${runId}/events?${params}`));
       esRef.current = es;
       replayDeck = null;
       replaySeq = lastSeqRef.current;
@@ -318,6 +328,9 @@ export function useRun(runId: string) {
     return () => {
       cancelled = true;
       connectionVersion += 1;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (cacheTimer !== null) window.clearTimeout(cacheTimer);
       if (renderFrame !== null) window.cancelAnimationFrame(renderFrame);
@@ -1652,11 +1665,12 @@ export async function getWorkerModelOptions(): Promise<WorkerModelOptions> {
 }
 
 export type WorkerImageStatus = {
-  image: string;
-  daemon: { ok: boolean; detail: string };
-  pulled: { ok: boolean; detail: string };
-  version: { status: "match" | "mismatch" | "unknown"; expected: string | null; actual: string | null; detail: string };
-  overall: "green" | "yellow" | "red";
+  image?: string;
+  runner?: { ok: boolean; detail?: string };
+  daemon?: { ok: boolean; detail?: string };
+  pulled?: { ok: boolean; detail?: string };
+  version?: { status?: "match" | "mismatch" | "unknown"; expected?: string | null; actual?: string | null; detail?: string };
+  overall?: "green" | "yellow" | "red";
   image_id?: string;
   architecture?: string;
   created?: string;

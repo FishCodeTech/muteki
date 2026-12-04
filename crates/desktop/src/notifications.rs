@@ -50,6 +50,60 @@ pub fn should_suppress_foreground(
         && visible_threads.iter().any(|t| t == thread_id)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundDelivery {
+    None,
+    SystemNotification,
+    AppCue,
+}
+
+pub fn resolve_sound_delivery(want_sound: bool, system: &Value) -> SoundDelivery {
+    if !want_sound {
+        return SoundDelivery::None;
+    }
+    let granted = system["systemPermission"].as_str() == Some("granted");
+    let sound_enabled = system["systemNotificationSettings"]["soundSettingRaw"].as_i64() == Some(2);
+    if granted && sound_enabled {
+        SoundDelivery::SystemNotification
+    } else {
+        SoundDelivery::AppCue
+    }
+}
+
+pub struct WindowVisibility<'a> {
+    pub window_id: &'a str,
+    pub visible: bool,
+    pub focused: bool,
+    pub scope: Scope,
+    pub route: &'a str,
+    pub visible_threads: &'a [String],
+}
+
+pub fn active_visible_threads_for_scope(
+    target: &Scope,
+    focus_initialized: bool,
+    key_window_id: Option<&str>,
+    windows: &[WindowVisibility<'_>],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for window in windows {
+        let window_focused = if focus_initialized {
+            key_window_id == Some(window.window_id)
+        } else {
+            window.focused
+        };
+        if !window.visible || !window_focused || !target.matches_active(&window.scope) {
+            continue;
+        }
+        for tid in crate::policy::collect_visible_threads(window.route, window.visible_threads) {
+            if !out.contains(&tid) {
+                out.push(tid);
+            }
+        }
+    }
+    out
+}
+
 /// Per-scope sound and delivery deduplication store.
 #[derive(Default, Debug, Clone)]
 pub struct ScopedDedupeStore {
@@ -65,10 +119,14 @@ impl ScopedDedupeStore {
     }
 
     pub fn record_sound(&mut self, scope: &Scope, dedupe_key: &str) {
-        self.sounds_by_scope
-            .entry(scope.key())
-            .or_default()
-            .insert(dedupe_key.to_owned());
+        if self.sounds_by_scope.len() > 256 && !self.sounds_by_scope.contains_key(&scope.key()) {
+            self.sounds_by_scope.clear();
+        }
+        let set = self.sounds_by_scope.entry(scope.key()).or_default();
+        if set.len() >= 1024 {
+            set.clear();
+        }
+        set.insert(dedupe_key.to_owned());
     }
 
     pub fn get_delivered(&self, scope: &Scope, dedupe_key: &str) -> Option<Value> {
@@ -79,10 +137,14 @@ impl ScopedDedupeStore {
     }
 
     pub fn record_delivered(&mut self, scope: &Scope, dedupe_key: &str, receipt: Value) {
-        self.delivered_by_scope
-            .entry(scope.key())
-            .or_default()
-            .insert(dedupe_key.to_owned(), receipt);
+        if self.delivered_by_scope.len() > 256 && !self.delivered_by_scope.contains_key(&scope.key()) {
+            self.delivered_by_scope.clear();
+        }
+        let map = self.delivered_by_scope.entry(scope.key()).or_default();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(dedupe_key.to_owned(), receipt);
     }
 
     #[cfg(test)]
@@ -196,5 +258,77 @@ mod tests {
         assert!(!should_suppress_foreground(false, true, true, &visible, "background-3"));
         assert!(!should_suppress_foreground(true, true, true, &visible, "chat-1"));
         assert!(!should_suppress_foreground(false, true, false, &visible, "chat-1"));
+    }
+
+    #[test]
+    fn sound_delivery_prefers_system_only_when_granted_and_sound_enabled() {
+        let granted_sound_on = json!({
+            "systemPermission": "granted",
+            "systemNotificationSettings": { "soundSettingRaw": 2 }
+        });
+        let granted_sound_off = json!({
+            "systemPermission": "granted",
+            "systemNotificationSettings": { "soundSettingRaw": 1 }
+        });
+        let provisional_sound_on = json!({
+            "systemPermission": "provisional",
+            "systemNotificationSettings": { "soundSettingRaw": 2 }
+        });
+        let unknown_status = json!({ "systemPermission": "unknown" });
+
+        assert_eq!(resolve_sound_delivery(false, &granted_sound_on), SoundDelivery::None);
+        assert_eq!(resolve_sound_delivery(true, &granted_sound_on), SoundDelivery::SystemNotification);
+        assert_eq!(resolve_sound_delivery(true, &granted_sound_off), SoundDelivery::AppCue);
+        assert_eq!(resolve_sound_delivery(true, &provisional_sound_on), SoundDelivery::AppCue);
+        assert_eq!(resolve_sound_delivery(true, &unknown_status), SoundDelivery::AppCue);
+    }
+
+    #[test]
+    fn active_visible_threads_respects_focus_and_scope() {
+        let s1 = sample_scope("svc-1", "id-1", 1);
+        let s2 = sample_scope("svc-2", "id-1", 1);
+        let main_threads = vec!["t-explicit".to_owned()];
+        let other_threads = vec!["t-other".to_owned()];
+        let windows = vec![
+            WindowVisibility {
+                window_id: "main",
+                visible: true,
+                focused: true,
+                scope: s1.clone(),
+                route: "/chat/t-main",
+                visible_threads: &main_threads,
+            },
+            WindowVisibility {
+                window_id: "window-2",
+                visible: true,
+                focused: false,
+                scope: s1.clone(),
+                route: "/chat/t-secondary",
+                visible_threads: &[],
+            },
+            WindowVisibility {
+                window_id: "window-3",
+                visible: true,
+                focused: true,
+                scope: s2.clone(),
+                route: "/chat/t-other-scope",
+                visible_threads: &other_threads,
+            },
+        ];
+
+        assert_eq!(
+            active_visible_threads_for_scope(&s1, true, Some("main"), &windows),
+            vec!["t-main".to_owned(), "t-explicit".to_owned()]
+        );
+        assert!(active_visible_threads_for_scope(&s1, true, None, &windows).is_empty());
+        assert_eq!(
+            active_visible_threads_for_scope(&s1, true, Some("window-2"), &windows),
+            vec!["t-secondary".to_owned()]
+        );
+        assert!(active_visible_threads_for_scope(&s1, true, Some("window-3"), &windows).is_empty());
+        assert_eq!(
+            active_visible_threads_for_scope(&s2, false, None, &windows),
+            vec!["t-other-scope".to_owned(), "t-other".to_owned()]
+        );
     }
 }

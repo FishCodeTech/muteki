@@ -62,21 +62,21 @@ fn io_error(_: std::io::Error) -> Error {
     )
 }
 pub(crate) fn bound_root(s: &AppState, thread: &str) -> Result<PathBuf, Error> {
-    let read = |collection: &str, key: &str| {
-        s.store.get(collection, key).map_err(|_| {
-            fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not read workspace metadata",
-            )
-        })
-    };
-    let thread = read("conversation_threads", thread)?
+    let thread = workspace_document(s, "conversation_threads", thread)?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Thread not found"))?;
+    bound_root_for_thread(s, &thread)
+}
+fn workspace_document(s: &AppState, collection: &str, key: &str) -> Result<Option<Value>, Error> {
+    s.store.get(collection, key).map_err(|_| {
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not read workspace metadata")
+    })
+}
+pub(crate) fn bound_root_for_thread(s: &AppState, thread: &Value) -> Result<PathBuf, Error> {
     let wid = thread["thread"]["workspace_id"]
         .as_str()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "This conversation has no workspace"))?;
-    let workspace = read("workspaces", wid)?
+    let workspace = workspace_document(s, "workspaces", wid)?
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Workspace not found"))?;
     let raw = workspace["root_path"]
         .as_str()
@@ -238,7 +238,7 @@ fn extension(path: &FsPath) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
-fn media_type(path: &FsPath) -> &'static str {
+pub(crate) fn media_type(path: &FsPath) -> &'static str {
     match extension(path).as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -525,6 +525,8 @@ struct DiffQuery {
     baseline: String,
     #[serde(default)]
     base: String,
+    #[serde(default)]
+    summary: bool,
 }
 
 const MAX_DIFF_OUTPUT: usize = 8_000_000;
@@ -693,6 +695,33 @@ fn patch_files(patch: &str, staging: &str) -> Vec<Value> {
             "binary":binary,"additions":additions,"deletions":deletions})
         })
         .collect()
+}
+
+fn numstat_files(output: &str, staging: &str) -> Vec<Value> {
+    let mut parts = output.split('\0');
+    let mut files = Vec::new();
+    while let Some(entry) = parts.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut fields = entry.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(name)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let binary = added == "-" && deleted == "-";
+        let (path, old_path, status) = if name.is_empty() {
+            let old = parts.next().unwrap_or_default().to_owned();
+            let new = parts.next().unwrap_or_default().to_owned();
+            (new, Some(old), "R")
+        } else {
+            (name.to_owned(), None, "M")
+        };
+        files.push(json!({"path":path,"old_path":old_path,"status":status,"staging":staging,
+            "binary":binary,"additions":added.parse::<usize>().unwrap_or(0),
+            "deletions":deleted.parse::<usize>().unwrap_or(0)}));
+    }
+    files
 }
 
 fn diff_fail(code: &str, message: &str) -> Error {
@@ -943,6 +972,15 @@ async fn diff(
                     let raw = read_limited(&target, MAX_PREVIEW)?;
                     let binary = raw[..raw.len().min(8192)].contains(&0);
                     truncated |= !binary && raw.len() > MAX_PREVIEW;
+                    if q.summary {
+                        let a = if binary || raw.len() > MAX_PREVIEW {
+                            0
+                        } else {
+                            String::from_utf8_lossy(&raw).split_inclusive('\n').count()
+                        };
+                        files.push(json!({"path":name,"old_path":null,"status":"A","staging":section,"binary":binary,"additions":a,"deletions":0}));
+                        continue;
+                    }
                     let body = if binary {
                         format!("Binary files /dev/null and b/{name} differ")
                     } else if raw.len() > MAX_PREVIEW {
@@ -996,16 +1034,22 @@ async fn diff(
                     "--src-prefix=a/",
                     "--dst-prefix=b/",
                 ];
+                if q.summary {
+                    args.extend(["--numstat", "-z"]);
+                }
                 if section == "staged" {
                     args.push("--cached");
                 }
                 args.extend(["--", path.as_deref().unwrap_or(".")]);
-                patch = git_read(&root, &args)
+                let output = git_read(&root, &args)
                     .await?
-                    .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Could not read Git diff"))?
-                    .trim()
-                    .to_owned();
-                files = patch_files(&patch, section);
+                    .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Could not read Git diff"))?;
+                if q.summary {
+                    files = numstat_files(&output, section);
+                } else {
+                    patch = output.trim().to_owned();
+                    files = patch_files(&patch, section);
+                }
             }
         }
         let a: usize = files
@@ -1170,24 +1214,28 @@ pub(crate) fn status_occupancy(
     result: &mut Value,
 ) -> Result<(), Error> {
     let workspaces = s.store.list("workspaces").map_err(metadata_error)?;
+    let rows = s
+        .store
+        .conversation_occupancy_rows()
+        .map_err(metadata_error)?;
+    status_occupancy_from_rows(s, root, exclude, result, &workspaces, &rows)
+}
+
+pub(crate) fn status_occupancy_from_rows(
+    s: &AppState,
+    root: &FsPath,
+    exclude: &str,
+    result: &mut Value,
+    workspaces: &[Value],
+    rows: &[(String, String, String, String, String)],
+) -> Result<(), Error> {
     let mut occupants = Vec::new();
     let mut branch_switch_blockers = Vec::new();
-    for doc in s
-        .store
-        .list("conversation_threads")
-        .map_err(metadata_error)?
-    {
-        let thread = &doc["thread"];
-        let Some(id) = thread["thread_id"].as_str() else {
-            continue;
-        };
-        if thread["state"]["status"] == "archived" {
+    for (id, wid, status, epoch, title) in rows {
+        if id.is_empty() || status == "archived" || wid.is_empty() {
             continue;
         }
-        let Some(wid) = thread["workspace_id"].as_str() else {
-            continue;
-        };
-        let Some(workspace) = workspaces.iter().find(|w| w["workspace_id"] == wid) else {
+        let Some(workspace) = workspaces.iter().find(|w| w["workspace_id"] == wid.as_str()) else {
             continue;
         };
         let Some(raw) = workspace["root_path"].as_str() else {
@@ -1195,14 +1243,12 @@ pub(crate) fn status_occupancy(
         };
         if canonical_workspace_root(raw).is_ok_and(|p| p == root) {
             if id != exclude {
-                occupants.push(id.to_owned());
+                occupants.push(id.clone());
             }
-            if doc["runtime_epoch"].as_str() == Some(s.chat.epoch())
-                && thread["state"]["status"] == "running"
-            {
+            if epoch == s.chat.epoch() && status == "running" {
                 branch_switch_blockers.push(json!({
                     "thread_id": id,
-                    "title": thread["title"].as_str().unwrap_or(id),
+                    "title": if title.is_empty() { id.as_str() } else { title.as_str() },
                 }));
             }
         }

@@ -556,20 +556,13 @@ fn extract(path: &Path, staging: &Path, release: &Release) -> Result<PathBuf, St
     {
         return Err("应用包 release.json 与发布版本或平台不匹配".to_owned());
     }
-    for path in [
-        "bin/muteki-server",
-        "bin/node",
-        "frontend/server.js",
-        "launcher.mjs",
-    ] {
+    for path in ["bin/muteki-server", "frontend/index.html"] {
         if !candidate.join(path).is_file() {
             return Err(format!("应用包缺少 {path}"));
         }
     }
-    for path in ["frontend/public", "frontend/.next/static"] {
-        if !candidate.join(path).is_dir() {
-            return Err(format!("应用包缺少 {path}"));
-        }
+    if !candidate.join("frontend/assets").is_dir() {
+        return Err("应用包缺少 frontend/assets".to_owned());
     }
     Ok(candidate)
 }
@@ -604,11 +597,10 @@ fn install_launcher(root: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&bin).map_err(|error| error.to_string())?;
     let destination = bin.join("muteki");
     let temporary = bin.join(format!(".muteki.{}", uuid::Uuid::new_v4().simple()));
-    let node = shell_quote(&root.join("current/bin/node").to_string_lossy());
-    let launcher = shell_quote(&root.join("current/launcher.mjs").to_string_lossy());
+    let server = shell_quote(&root.join("current/bin/muteki-server").to_string_lossy());
     std::fs::write(
         &temporary,
-        format!("#!/bin/sh\nexec {node} {launcher} \"$@\"\n"),
+        format!("#!/bin/sh\nif [ \"$#\" -eq 0 ]; then\n  exec {server} web\nfi\nexec {server} \"$@\"\n"),
     )
     .map_err(|error| error.to_string())?;
     #[cfg(unix)]

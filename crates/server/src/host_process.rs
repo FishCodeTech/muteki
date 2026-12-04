@@ -52,14 +52,6 @@ pub fn node_path() -> PathBuf {
             return path;
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(contents) = exe.parent().and_then(Path::parent)
-    {
-        let bundled = contents.join("Resources/node/bin/node");
-        if crate::shell_env::is_executable_file(&bundled) {
-            return bundled;
-        }
-    }
     crate::shell_env::resolve_program(OsStr::new("node"))
 }
 
@@ -143,4 +135,12 @@ pub fn spawn_background_refresh(
             tracing::warn!(error = %body.0, "Post-shell-discovery runtime probe failed");
         }
     });
+}
+
+pub(crate) fn rotate_log_if_over(path: &Path, max_bytes: u64) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) >= max_bytes {
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = std::fs::rename(path, rotated);
+    }
 }

@@ -10,7 +10,8 @@ struct ReportView {
     surface: String,
     web: Retained<AnyObject>,
     _delegate: Retained<ReportDelegate>,
-    payload: Value,
+    pending_payload: Option<Value>,
+    expected_revision: Value,
     ready: bool,
     presented: bool,
     shown: bool,
@@ -41,12 +42,22 @@ fn refresh_visibility(report: &ReportView) {
     }
 }
 
+fn teardown_report_view(report: ReportView) {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let _: () = msg_send![&report.web, stopLoading];
+        let config: Retained<AnyObject> = msg_send![&report.web, configuration];
+        let controller: Retained<AnyObject> = msg_send![&config, userContentController];
+        let _: () = msg_send![&controller, removeScriptMessageHandlerForName: &*ns("mutekiReport")];
+        let _: () = msg_send![&controller, removeAllUserScripts];
+        let _: () = msg_send![&report.web, setUIDelegate: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&report.web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![&report.web, removeFromSuperview];
+    });
+}
+
 pub(super) fn dispose(window: &str) {
     if let Some(report) = REPORTS.with(|reports| reports.borrow_mut().remove(window)) {
-        unsafe {
-            let _: () = msg_send![&report.web, stopLoading];
-            let _: () = msg_send![&report.web, removeFromSuperview];
-        }
+        teardown_report_view(report);
     }
 }
 
@@ -72,10 +83,7 @@ fn failed(window: &str, web: &AnyObject) {
         None
     });
     if let Some(report) = dead {
-        unsafe {
-            let _: () = msg_send![&report.web, stopLoading];
-            let _: () = msg_send![&report.web, removeFromSuperview];
-        }
+        teardown_report_view(report);
     }
 }
 
@@ -157,11 +165,11 @@ define_class!(
                 match event["type"].as_str() {
                     Some("ready") => {
                         report.ready = true;
-                        if report.payload.is_object() {
-                            evaluate(&report.web, "__mutekiReceiveReport", &report.payload);
+                        if let Some(payload) = report.pending_payload.take() {
+                            evaluate(&report.web, "__mutekiReceiveReport", &payload);
                         }
                     }
-                    Some("rendered") if !report.surface.is_empty() && report.payload["revision"] == event["revision"] => {
+                    Some("rendered") if !report.surface.is_empty() && !report.expected_revision.is_null() && report.expected_revision == event["revision"] => {
                         report.presented = true;
                         refresh_visibility(report);
                         send_preview(window, report, event);
@@ -228,6 +236,7 @@ fn create_view(
         let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
         let store: Retained<AnyObject> = msg_send![class(c"WKWebsiteDataStore"), nonPersistentDataStore];
         let _: () = msg_send![&config, setWebsiteDataStore: &*store];
+        crate::scheme::configure_webview(mtm, &config, None);
         let delegate_alloc = mtm.alloc::<ReportDelegate>().set_ivars(ReportOwner { window: window.to_owned(), url: url.clone() });
         let delegate: Retained<ReportDelegate> = msg_send![super(delegate_alloc), init];
         let controller: Retained<AnyObject> = msg_send![&config, userContentController];
@@ -239,12 +248,15 @@ fn create_view(
         let _: () = msg_send![&web, setNavigationDelegate: &*delegate];
         let _: () = msg_send![&web, setHidden: Bool::YES];
         let _: () = msg_send![host, addSubview: &*web, positioned: 1isize, relativeTo: parent];
+        let expected_revision = payload["revision"].clone();
+        let pending_payload = payload.is_object().then_some(payload);
         REPORTS.with(|reports| reports.borrow_mut().insert(window.to_owned(), ReportView {
             document: document.to_owned(),
             surface: surface.to_owned(),
             web: web.clone(),
             _delegate: delegate,
-            payload,
+            pending_payload,
+            expected_revision,
             ready: false,
             presented: false,
             shown,
@@ -299,9 +311,12 @@ fn present(window: &str, document: &str, surface: &str, args: &Value) -> Outcome
             unsafe { let _: () = msg_send![&report.web, setFrame: frame]; }
             refresh_visibility(report);
             if let Some(payload) = payload {
-                report.payload = payload.clone();
+                report.expected_revision = payload["revision"].clone();
                 if report.ready {
+                    report.pending_payload = None;
                     evaluate(&report.web, "__mutekiReceiveReport", payload);
+                } else {
+                    report.pending_payload = Some(payload.clone());
                 }
             }
             return ReuseOutcome::Reused;
@@ -314,9 +329,12 @@ fn present(window: &str, document: &str, surface: &str, args: &Value) -> Outcome
         report.presented = false;
         unsafe { let _: () = msg_send![&report.web, setFrame: frame]; }
         refresh_visibility(report);
-        report.payload = payload.clone();
+        report.expected_revision = payload["revision"].clone();
         if report.ready {
+            report.pending_payload = None;
             evaluate(&report.web, "__mutekiReceiveReport", payload);
+        } else {
+            report.pending_payload = Some(payload.clone());
         }
         ReuseOutcome::Reused
     });
@@ -347,7 +365,8 @@ pub(super) fn command(window: &str, document: &str, method: &str, args: &Value) 
         match method {
             "reportPreview.close" => {
                 report.surface.clear();
-                report.payload = Value::Null;
+                report.pending_payload = None;
+                report.expected_revision = Value::Null;
                 report.presented = false;
                 report.shown = false;
                 refresh_visibility(report);

@@ -2006,6 +2006,9 @@ fn event_bus(competition_id: &str) -> broadcast::Sender<Value> {
     static BUSES: OnceLock<Mutex<HashMap<String, broadcast::Sender<Value>>>> = OnceLock::new();
     let buses = BUSES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut buses = buses.lock().unwrap();
+    if buses.len() > 64 {
+        buses.retain(|key, tx| key == competition_id || tx.receiver_count() > 0);
+    }
     buses
         .entry(competition_id.to_owned())
         .or_insert_with(|| broadcast::channel(1024).0)

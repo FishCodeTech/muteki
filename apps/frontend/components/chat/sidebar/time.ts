@@ -46,9 +46,9 @@ export function formatCompactRelative(value: string | undefined, nowMs: number):
   const month = 30 * DAY;
   const year = 365 * DAY;
   if (delta < minute) return "刚刚";
-  if (delta < hour) return `${Math.floor(delta / minute)}m`;
-  if (delta < DAY) return `${Math.floor(delta / hour)}h`;
-  if (delta < month) return `${Math.floor(delta / DAY)}d`;
-  if (delta < year) return `${Math.floor(delta / month)}mo`;
-  return `${Math.floor(delta / year)}y`;
+  if (delta < hour) return `${Math.floor(delta / minute)}分钟`;
+  if (delta < DAY) return `${Math.floor(delta / hour)}小时`;
+  if (delta < month) return `${Math.floor(delta / DAY)}天`;
+  if (delta < year) return `${Math.floor(delta / month)}个月`;
+  return `${Math.floor(delta / year)}年`;
 }

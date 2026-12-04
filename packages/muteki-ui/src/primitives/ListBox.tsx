@@ -123,7 +123,7 @@ export function OptionList<V extends string>({
                 option.disabled && "opacity-40",
               )}
             >
-              {option.leading ?? (option.icon ? <Icon name={option.icon} size={15} className="text-cx-fg-3" /> : null)}
+              {option.leading ?? (option.icon ? <Icon name={option.icon} size={16} className="text-cx-fg-3" /> : null)}
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate">{option.label}</span>
                 {option.description ? (
@@ -286,7 +286,7 @@ export function Select<V extends string = string>({
           option.disabled && "opacity-40 pointer-events-none",
         )}
       >
-        {option.leading ?? (option.icon ? <Icon name={option.icon} size={15} className="shrink-0 text-cx-fg-3" /> : null)}
+        {option.leading ?? (option.icon ? <Icon name={option.icon} size={16} className="shrink-0 text-cx-fg-3" /> : null)}
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate">{option.label}</span>
           {option.description ? (
@@ -325,7 +325,7 @@ export function Select<V extends string = string>({
       <SelectValue className={cn("min-w-0 flex-1 truncate", !current && "text-cx-fg-4")}>
         {() => current?.label ?? placeholder}
       </SelectValue>
-      <Icon name="chevronsUpDown" size={13} className="shrink-0 text-cx-fg-4" />
+      <Icon name="chevronsUpDown" size={14} className="shrink-0 text-cx-fg-4" />
     </button>
   );
 

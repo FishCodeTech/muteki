@@ -634,6 +634,17 @@ pub(crate) async fn read(
     }
     let value = payload(&window, enabled, &state_dir).await;
     if let Ok(mut entries) = cache().lock() {
+        entries.retain(|_, (at, _)| at.elapsed() < RESULT_CACHE);
+        while entries.len() >= 64 {
+            let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
         entries.insert(key, (Instant::now(), value.clone()));
     }
     Ok(Json(value))

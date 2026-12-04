@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { applySelection, readSavedSelection, readSavedTheme } from "../lib/palette-engine";
 import { readAppearanceOverride } from "@/lib/desktopEnvironment";
+import { desktopChatBridge, isAndroidClient } from "@/lib/desktopChatBridge";
 import { readMotionPreference, useMotionPreference } from "@/lib/motionPreference";
 import { applyFontPreferences, subscribeChatPreferences } from "@/lib/chatPreferences";
 import { subscribeThemePreference, watchSystemTheme, persistLocalThemePreference, readThemePreference, THEME_PREFERENCE_KEY } from "@/lib/themePreference";
@@ -18,6 +19,10 @@ export default function SchemeBoot() {
     const apply = () => {
       if (hasLoadedUiPreferences()) persistLocalThemePreference(readThemePreference());
       applySelection(readSavedSelection(), readSavedTheme());
+      if (isAndroidClient()) {
+        const resolvedTheme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+        void desktopChatBridge()?.setTheme?.(resolvedTheme).catch(() => {});
+      }
       const override = readAppearanceOverride();
       if (override) document.documentElement.dataset.desktopAppearanceApplied = JSON.stringify(override);
     };

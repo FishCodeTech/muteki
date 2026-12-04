@@ -383,9 +383,30 @@ pub fn resolve_worker_image() -> String {
 pub async fn inspect_worker_image_status() -> Value {
     if let Some(socket) = crate::runner::configured_socket() {
         return match crate::runner::request(&socket, "/v1/worker-image").await {
-            Ok(value) => value,
+            Ok(mut value) => {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.entry("runner".to_owned()).or_insert_with(|| json!({"ok": true}));
+                }
+                value
+            }
             Err(error) => {
-                json!({"daemon":{"ok":false,"detail":error},"pulled":{"ok":false},"overall":"red"})
+                let preferred = resolve_worker_image();
+                let expected_version = std::env::var("MUTEKI_WORKER_IMAGE_VERSION")
+                    .ok()
+                    .filter(|version| !version.trim().is_empty());
+                json!({
+                    "image": preferred,
+                    "runner": {"ok": false, "detail": error},
+                    "daemon": {"ok": false, "detail": error},
+                    "pulled": {"ok": false, "detail": "Runner 不可用"},
+                    "version": {
+                        "status": "unknown",
+                        "expected": expected_version,
+                        "actual": null,
+                        "detail": "Runner 不可用，无法读取镜像版本",
+                    },
+                    "overall": "red",
+                })
             }
         };
     }

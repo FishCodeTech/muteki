@@ -129,7 +129,9 @@ export interface PromptBarProps {
   busy?: boolean;
   submitDisabled?: boolean;
   submitLabel?: string;
+  submitHint?: string;
   submitDescriptionId?: string;
+  planMode?: boolean;
   placeholder?: string;
   composerLabel?: string;
   models?: ModelOption[];
@@ -276,7 +278,9 @@ export function PromptBar({
   busy = false,
   submitDisabled = false,
   submitLabel,
+  submitHint,
   submitDescriptionId,
+  planMode = false,
   placeholder = "输入提示词，Enter 发送，Shift+Enter 换行",
   composerLabel = "输入消息",
   models = [],
@@ -905,6 +909,7 @@ export function PromptBar({
           className="cx-composer-card relative flex flex-col rounded-3xl bg-cx-elevated"
           data-drag-over={dragOver || customDragOver || appDragOver ? "true" : undefined}
           data-compact={compact ? "true" : undefined}
+          data-plan-mode={planMode ? "true" : undefined}
           onDoubleClick={(event) => {
             if (!compact || !onRequestExpand) return;
             if ((event.target as Element | null)?.closest("button, a, [role='button'], [role='menuitem']")) return;
@@ -978,7 +983,7 @@ export function PromptBar({
                   role="status"
                   data-testid="composer-history-status"
                 >
-                  <Icon name="history" size={13} className="text-cx-fg-4" />
+                  <Icon name="history" size={14} className="text-cx-fg-4" />
                   <span className="truncate">{historyStatus}</span>
                 </div>
               ) : null}
@@ -1191,6 +1196,7 @@ export function PromptBar({
                   hasDraft={hasDraft}
                   sendKey={sendKey}
                   submitLabel={submitLabel}
+                  submitHint={submitHint}
                   submitDescriptionId={submitDescriptionId}
                   canSend={canSend}
                   onSubmit={onSubmit}

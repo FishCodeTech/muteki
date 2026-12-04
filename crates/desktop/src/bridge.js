@@ -1,8 +1,15 @@
 (() => {
   "use strict";
-  if (location.protocol !== "http:" || window.top !== window || window.mutekiDesktop) return;
+  if ((location.protocol !== "muteki-app:" && location.protocol !== "http:") || window.top !== window || window.mutekiDesktop) return;
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nsh;
   if (!handler) return;
+  const isAppScheme = location.protocol === "muteki-app:";
+  const urlOrigin = (u) => {
+    if (u.origin && u.origin !== "null") return u.origin;
+    if (!u.protocol || !u.host) return "";
+    return `${u.protocol}//${u.host}`;
+  };
+  const currentOrigin = urlOrigin(new URL(location.href));
   const KEY = "__MUTEKI_BRIDGE_KEY__";
   const RAW_WINDOW_ID = "__MUTEKI_WINDOW_ID__";
   const WINDOW_ID = RAW_WINDOW_ID.startsWith("__MUTEKI_") ? "main" : RAW_WINDOW_ID;
@@ -103,6 +110,27 @@
     await call("close.ack", { token, persisted: false, status, error, reason }).catch(() => {});
   };
 
+  const toBase64 = (buffer) => {
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  };
+  const fromBase64 = (text) => {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes.buffer;
+  };
+  const utf8Encoder = new TextEncoder();
+  const utf8Decoder = new TextDecoder();
+  const sseStreams = new Map();
+  const wsStreams = new Map();
+  const visualizations = new Map();
+  const MAX_VISUALIZATIONS = 32;
+  const terminals = new Map();
+  let lastStateConnVer = 1;
+
   const receive = (message) => {
     if (!message || typeof message !== "object") return;
     if (message.windowId && message.windowId !== WINDOW_ID) return;
@@ -124,17 +152,31 @@
       if (message.ok) entry.resolve(message.v === undefined ? null : message.v);
       else entry.reject({ ...(message.e || {}), __mutekiDesktopError: true, message: (message.e && message.e.message) || "桌面操作失败。" });
     } else if (message.t === "event") {
+      if (message.n === "channel-sse" && message.v && message.v.id) {
+        const es = sseStreams.get(message.v.id);
+        if (es) es._onBridgeEvent(message.v);
+        return;
+      }
+      if (message.n === "channel-ws" && message.v && message.v.id) {
+        const ws = wsStreams.get(message.v.id);
+        if (ws) ws._onBridgeEvent(message.v);
+        return;
+      }
       if (message.n === "state" && message.v && typeof message.v === "object") {
         if (typeof message.v.scopeVersion === "number" && message.v.scopeVersion > 0) {
           scopeVersion = message.v.scopeVersion;
         }
-        if (typeof message.v.connectionVersion === "number" && message.v.connectionVersion > 0) {
-          connectionVersion = message.v.connectionVersion;
+        const nextConnVer = typeof message.v.connectionVersion === "number" && message.v.connectionVersion > 0
+          ? message.v.connectionVersion
+          : connectionVersion;
+        connectionVersion = nextConnVer;
+        const nextKey = typeof message.v.transportKey === "string" ? message.v.transportKey : "";
+        const transportChanged = (nextKey && transport?.key !== nextKey) || nextConnVer !== lastStateConnVer;
+        lastStateConnVer = nextConnVer;
+        if (transportChanged) {
+          refreshTransport().then(async () => { token = await call("auth.token").catch(() => null); emit("state", message.v); }).catch(error => console.error("desktop.connection_refresh_failed", error));
+          return;
         }
-      }
-      if (message.n === "state" && message.v?.transportOrigin && transport?.origin !== message.v.transportOrigin) {
-        refreshTransport().then(async () => { token = await call("auth.token"); emit("state", message.v); }).catch(error => console.error("desktop.connection_refresh_failed", error));
-        return;
       }
       if (message.n === "persistence-released") {
         if (persistenceLock?.token === message.v?.token && document.documentElement) { document.documentElement.inert = persistenceLock.inert; persistenceLock = null; }
@@ -174,6 +216,22 @@
   void documentReady.catch(() => {});
 
   addEventListener("pagehide", (event) => {
+    for (const es of Array.from(sseStreams.values())) {
+      try { es.close(); } catch {}
+    }
+    sseStreams.clear();
+    for (const ws of Array.from(wsStreams.values())) {
+      try { ws.close(1001, "pagehide"); } catch {}
+    }
+    wsStreams.clear();
+    for (const sock of Array.from(terminals.values())) {
+      try { sock.close(); } catch {}
+    }
+    terminals.clear();
+    for (const url of visualizations.values()) {
+      try { URL.revokeObjectURL(url); } catch {}
+    }
+    visualizations.clear();
     for (const [id, entry] of pending.entries()) {
       pending.delete(id);
       entry.reject(desktopError("desktop.document_unloaded", "页面已卸载或刷新。", true));
@@ -188,102 +246,436 @@
   const nativeFetch = window.fetch.bind(window);
   let token = null;
   let transport = null;
-  let transportReady = call("connection.transport").then(value => { transport = value; return value; });
-  const refreshTransport = () => { transportReady = call("connection.transport").then(value => { transport = value; return value; }); return transportReady; };
+  let transportReady = call("connection.transport").then(value => { transport = value; return value; }).catch(() => null);
+  const refreshTransport = () => { transportReady = call("connection.transport").then(value => { transport = value; return value; }).catch(() => null); return transportReady; };
   const connectedTransport = () => historyConnection ? historyConnection.ready.then(() => transportReady) : transportReady;
-  const requestToken = () => call("auth.token").then(value => { token = typeof value === "string" && value ? value : null; });
+  const requestToken = () => call("auth.token").then(value => { token = typeof value === "string" && value ? value : null; }).catch(() => { token = null; });
   let tokenReady = requestToken();
-  const transportUrl = (value, socket = false) => {
-    if (!transport) throw desktopError("desktop.connection_unavailable", "工作台传输尚未就绪。", true);
-    const original = new URL(String(value), location.href);
-    const requestOrigin = new URL(original.href);
-    if (requestOrigin.protocol === "ws:") requestOrigin.protocol = "http:";
-    if (requestOrigin.protocol === "wss:") requestOrigin.protocol = "https:";
-    if (!original.pathname.startsWith("/api/") || (requestOrigin.origin !== location.origin && requestOrigin.origin !== transport.origin)) return original.href;
-    const target = new URL(original.pathname + original.search, transport.origin);
-    if (socket) { target.protocol = target.protocol === "https:" ? "wss:" : "ws:"; }
-    target.searchParams.set("__muteki_desktop_proxy", transport.key);
-    return target.href;
+
+  const discardRequestBody = (bodyId) => {
+    if (bodyId === null || bodyId === undefined) return;
+    const bodyHandler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mutekiBody;
+    if (!bodyHandler) return;
+    try {
+      void bodyHandler.postMessage({ id: bodyId, kind: "discard" }).catch(() => {});
+    } catch {}
   };
+
+  const stageRequestBody = async (buf, signal) => {
+    const bodyHandler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mutekiBody;
+    if (!bodyHandler) throw desktopError("desktop.bridge_unavailable", "桌面请求体通道不可用。");
+    const bytes = new Uint8Array(buf);
+    const CHUNK = 4 * 1024 * 1024;
+    let bodyId = null;
+    try {
+      for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
+        if (signal && signal.aborted) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + CHUNK));
+        bodyId = await bodyHandler.postMessage(
+          bodyId === null
+            ? { kind: "base64", data: toBase64(slice) }
+            : { id: bodyId, kind: "base64", data: toBase64(slice) }
+        );
+      }
+      if (signal && signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      return bodyId;
+    } catch (error) {
+      discardRequestBody(bodyId);
+      throw error;
+    }
+  };
+
   window.fetch = async function mutekiFetch(input, init) {
     let url;
     try { url = new URL(input instanceof Request ? input.url : String(input), location.href); } catch { return nativeFetch(input, init); }
-    if (!url.pathname.startsWith("/api/") || (url.origin !== location.origin && url.origin !== transport?.origin)) return nativeFetch(input, init);
+    if (!url.pathname.startsWith("/api/") || urlOrigin(url) !== currentOrigin) return nativeFetch(input, init);
     let request;
     try { request = new Request(input, init); } catch { return nativeFetch(input, init); }
     if (historyConnection) await historyConnection.ready;
     await Promise.all([tokenReady, transportReady]);
     const selected = transport, requestVersion = connectionVersion;
     const headers = new Headers(request.headers);
-    headers.set("x-muteki-desktop-proxy", selected.key);
     headers.delete("Cookie");
-    if (token) headers.set("Authorization", `Bearer ${token}`);
+    headers.delete("Authorization");
     const method = request.method.toUpperCase();
-    request = new Request(new URL(url.pathname + url.search, selected.origin), {
-      method, headers, credentials: "omit", signal: request.signal,
-      body: method === "GET" || method === "HEAD" || request.body === null ? undefined : await request.blob(),
-      mode: request.mode, cache: request.cache, redirect: request.redirect,
-      referrer: request.referrer, referrerPolicy: request.referrerPolicy,
-      integrity: request.integrity, keepalive: request.keepalive,
+    const buf = method === "GET" || method === "HEAD" || request.body === null
+      ? null
+      : await new Response(request.body).arrayBuffer();
+
+    if (isAppScheme) {
+      if (request.signal && request.signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      let bodyId = null;
+      if (buf && buf.byteLength > 0) {
+        bodyId = await stageRequestBody(buf, request.signal);
+        headers.set("x-muteki-body-id", String(bodyId));
+      }
+      let response;
+      try {
+        const nextReq = new Request(url.pathname + url.search, {
+          method, headers, credentials: "omit", signal: request.signal,
+          mode: request.mode, cache: request.cache, redirect: request.redirect,
+          referrer: request.referrer, referrerPolicy: request.referrerPolicy,
+          integrity: request.integrity, keepalive: request.keepalive,
+        });
+        response = await nativeFetch(nextReq);
+      } catch (error) {
+        discardRequestBody(bodyId);
+        throw error;
+      }
+      if (historyConnection) await historyConnection.ready;
+      if (requestVersion !== connectionVersion || selected?.key !== transport?.key) {
+        throw desktopError("desktop.connection_changed", "工作台已切换，请在当前工作台重试。", true);
+      }
+      if ((url.pathname === "/api/auth/login" || url.pathname === "/api/auth/logout") && method === "POST") {
+        tokenReady = requestToken();
+      }
+      return response;
+    }
+
+    if (request.signal && request.signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    const headerEntries = [];
+    for (const [k, v] of headers.entries()) headerEntries.push([k, v]);
+    const bodyBase64 = buf && buf.byteLength > 0 ? toBase64(buf) : "";
+    const res = await call("channel.rpc", {
+      method,
+      path: url.pathname + url.search,
+      headers: headerEntries,
+      bodyBase64,
     });
-    const response = await nativeFetch(request);
+    if (request.signal && request.signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     if (historyConnection) await historyConnection.ready;
-    if (requestVersion !== connectionVersion || selected.origin !== transport?.origin || selected.key !== transport?.key) throw desktopError("desktop.connection_changed", "工作台已切换，请在当前工作台重试。", true);
-    if (url.pathname === "/api/auth/login" && method === "POST" && response.ok) {
-      const data = await response.clone().json().catch(() => null);
-      if (data && typeof data.token === "string") {
-        const next = data.token || null;
-        await call("auth.set", { token: next, serviceId: data.service_id, identityId: data.identity_id }); token = next;
-        const { token: _secret, ...visible } = data;
-        const headers = new Headers(response.headers); headers.delete("content-length");
-        return new Response(JSON.stringify(visible), { status: response.status, statusText: response.statusText, headers });
+    if (requestVersion !== connectionVersion || selected?.key !== transport?.key) {
+      throw desktopError("desktop.connection_changed", "工作台已切换，请在当前工作台重试。", true);
+    }
+    if ((url.pathname === "/api/auth/login" || url.pathname === "/api/auth/logout") && method === "POST") {
+      tokenReady = requestToken();
+    }
+    const resHeaders = new Headers();
+    if (Array.isArray(res && res.headers)) {
+      for (const pair of res.headers) {
+        if (Array.isArray(pair) && pair.length >= 2) {
+          try { resHeaders.append(String(pair[0]), String(pair[1])); } catch {}
+        }
       }
     }
-    if (url.pathname === "/api/auth/logout" && method === "POST" && (response.ok || response.status === 401)) { token = null; await call("auth.set", { token: null }); }
-    return response;
+    const status = Number(res && res.status) || 200;
+    const raw = (status === 204 || status === 205 || status === 304 || !res || !res.bodyBase64)
+      ? null
+      : fromBase64(res.bodyBase64);
+    return new Response(raw, { status, headers: resHeaders });
   };
+
   const NativeEventSource = window.EventSource, NativeWebSocket = window.WebSocket;
-  const deferredConnection = (Original, socket) => {
-    class Connection extends EventTarget {
-      constructor(url, options) {
-        super(); this._url = String(url); this._native = null; this._closed = false; this._binaryType = "blob"; this._withCredentials = Boolean(options?.withCredentials);
-        this.onopen = this.onmessage = this.onerror = this.onclose = null; this._relayed = new Set(["open", "message", "error", ...(socket ? ["close"] : [])]);
-        connectedTransport().then(() => {
-          if (this._closed) return;
-          const destination = transportUrl(url, socket);
-          const proxied = new URL(destination, location.href).searchParams.has("__muteki_desktop_proxy");
-          if (!socket && proxied) this._withCredentials = false;
-          const native = this._native = new Original(destination, socket || !proxied ? options : { ...options, withCredentials: false });
-          if (socket) native.binaryType = this._binaryType;
-          for (const name of ["open", "message", "error", ...(socket ? ["close"] : [])]) native.addEventListener(name, event => {
-            const copied = name === "message" ? new MessageEvent(name, { data: event.data, origin: event.origin, lastEventId: event.lastEventId })
-              : name === "close" ? new CloseEvent(name, { code: event.code, reason: event.reason, wasClean: event.wasClean }) : new Event(name);
-            this.dispatchEvent(copied); if (typeof this[`on${name}`] === "function") this[`on${name}`].call(this, copied);
-          });
-        }).catch(error => { this._closed = true; const event = new Event("error"); this.dispatchEvent(event); this.onerror?.call(this, event); console.error("desktop.transport_failed", error); });
+  const isSameApiWs = (value) => {
+    try {
+      const parsed = new URL(String(value), location.href);
+      if (!parsed.pathname.startsWith("/api/")) return false;
+      const norm = new URL(parsed.href);
+      if (norm.protocol === "ws:") norm.protocol = isAppScheme ? "muteki-app:" : "http:";
+      if (norm.protocol === "wss:") norm.protocol = isAppScheme ? "muteki-app:" : "https:";
+      return urlOrigin(norm) === currentOrigin;
+    } catch {
+      return false;
+    }
+  };
+  const isSameApiSse = (value) => {
+    try {
+      const parsed = new URL(String(value), location.href);
+      return parsed.pathname.startsWith("/api/") && urlOrigin(parsed) === currentOrigin;
+    } catch {
+      return false;
+    }
+  };
+
+  class ChannelEventSource extends EventTarget {
+    constructor(url, options) {
+      super();
+      if (isAppScheme || !isSameApiSse(url)) {
+        return new NativeEventSource(url, options);
       }
-      get url() { return this._native?.url || this._url; }
-      get readyState() { return this._native?.readyState ?? (this._closed ? (socket ? 3 : 2) : 0); }
-      get bufferedAmount() { return this._native?.bufferedAmount || 0; }
-      get protocol() { return this._native?.protocol || ""; }
-      get extensions() { return this._native?.extensions || ""; }
-      get withCredentials() { return this._native?.withCredentials ?? this._withCredentials; }
-      get binaryType() { return this._native?.binaryType || this._binaryType; }
-      set binaryType(value) { this._binaryType = value; if (this._native) this._native.binaryType = value; }
-      send(data) { if (!this._native) throw new DOMException("WebSocket is still connecting", "InvalidStateError"); return this._native.send(data); }
-      close(...args) { this._closed = true; return this._native?.close(...args); }
-      addEventListener(name, listener, options) {
-        super.addEventListener(name, listener, options);
-        if (!socket && !this._relayed.has(name)) { this._relayed.add(name); connectedTransport().then(() => {
-          this._native?.addEventListener(name, event => this.dispatchEvent(new MessageEvent(name, { data: event.data, origin: event.origin, lastEventId: event.lastEventId })));
-        }); }
+      this._url = String(url);
+      this._withCredentials = Boolean(options?.withCredentials);
+      this._readyState = 0;
+      this._id = createDocumentId();
+      this._closed = false;
+      this._lineBuf = "";
+      this._eventType = "";
+      this._dataLines = [];
+      this._lastEventId = "";
+      this.onopen = this.onmessage = this.onerror = null;
+      sseStreams.set(this._id, this);
+      const parsed = new URL(this._url, location.href);
+      connectedTransport().then(() => {
+        if (this._closed) return null;
+        return call("channel.sse.open", {
+          id: this._id,
+          path: parsed.pathname + parsed.search,
+          headers: [["accept", "text/event-stream"]],
+        });
+      }).then((opened) => {
+        if (!opened) return;
+        if (this._closed) {
+          if (opened.id) void call("channel.sse.close", { id: opened.id }).catch(() => {});
+          return;
+        }
+        if (opened.id && opened.id !== this._id) {
+          sseStreams.delete(this._id);
+          this._id = opened.id;
+          sseStreams.set(this._id, this);
+        }
+      }).catch(() => {
+        sseStreams.delete(this._id);
+        if (this._closed) return;
+        this._readyState = 2;
+        const ev = new Event("error");
+        this.dispatchEvent(ev);
+        this.onerror?.call(this, ev);
+      });
+    }
+    get url() { return this._url; }
+    get readyState() { return this._readyState; }
+    get withCredentials() { return this._withCredentials; }
+    _flushEvent() {
+      if (this._dataLines.length === 0) {
+        this._eventType = "";
+        return;
+      }
+      const data = this._dataLines.join("\n");
+      const type = this._eventType || "message";
+      this._dataLines = [];
+      this._eventType = "";
+      const ev = new MessageEvent(type, {
+        data,
+        origin: currentOrigin,
+        lastEventId: this._lastEventId,
+      });
+      this.dispatchEvent(ev);
+      if (type === "message" && typeof this.onmessage === "function") {
+        this.onmessage.call(this, ev);
       }
     }
-    for (const name of socket ? ["CONNECTING", "OPEN", "CLOSING", "CLOSED"] : ["CONNECTING", "OPEN", "CLOSED"]) { Object.defineProperty(Connection, name, { value: Original[name] }); Object.defineProperty(Connection.prototype, name, { value: Original[name] }); }
-    return Connection;
-  };
-  window.EventSource = deferredConnection(NativeEventSource, false);
-  window.WebSocket = deferredConnection(NativeWebSocket, true);
+    _feedText(text) {
+      this._lineBuf += text;
+      const parts = this._lineBuf.split(/\r\n|\n|\r/);
+      this._lineBuf = parts.pop() ?? "";
+      for (const line of parts) {
+        if (line === "") {
+          this._flushEvent();
+        } else if (line.startsWith(":")) {
+        } else {
+          const idx = line.indexOf(":");
+          const field = idx === -1 ? line : line.slice(0, idx);
+          let val = idx === -1 ? "" : line.slice(idx + 1);
+          if (val.startsWith(" ")) val = val.slice(1);
+          if (field === "event") this._eventType = val;
+          else if (field === "data") this._dataLines.push(val);
+          else if (field === "id" && !val.includes("\0")) this._lastEventId = val;
+        }
+      }
+    }
+    _onBridgeEvent(event) {
+      if (this._closed) return;
+      if (event.type === "open") {
+        this._readyState = 1;
+        const ev = new Event("open");
+        this.dispatchEvent(ev);
+        this.onopen?.call(this, ev);
+      } else if (event.type === "chunk" && typeof event.dataBase64 === "string") {
+        const text = utf8Decoder.decode(new Uint8Array(fromBase64(event.dataBase64)), { stream: true });
+        this._feedText(text);
+      } else if (event.type === "error" || event.type === "close") {
+        this._readyState = 2;
+        sseStreams.delete(this._id);
+        const ev = new Event("error");
+        this.dispatchEvent(ev);
+        this.onerror?.call(this, ev);
+      }
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      this._readyState = 2;
+      if (this._id) {
+        sseStreams.delete(this._id);
+        void call("channel.sse.close", { id: this._id }).catch(() => {});
+      }
+    }
+  }
+  for (const name of ["CONNECTING", "OPEN", "CLOSED"]) {
+    Object.defineProperty(ChannelEventSource, name, { value: NativeEventSource[name] });
+    Object.defineProperty(ChannelEventSource.prototype, name, { value: NativeEventSource[name] });
+  }
+  if (!isAppScheme) {
+    window.EventSource = ChannelEventSource;
+  }
+
+  class ChannelWebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      if (!isSameApiWs(url)) {
+        return protocols === undefined ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
+      }
+      this._url = String(url);
+      this._readyState = 0;
+      this._binaryType = "blob";
+      this._id = createDocumentId();
+      this._closed = false;
+      this.onopen = this.onmessage = this.onerror = this.onclose = null;
+      wsStreams.set(this._id, this);
+      const parsed = new URL(this._url, location.href);
+      const headerEntries = [];
+      if (typeof protocols === "string" && protocols) headerEntries.push(["sec-websocket-protocol", protocols]);
+      else if (Array.isArray(protocols) && protocols.length) headerEntries.push(["sec-websocket-protocol", protocols.join(", ")]);
+      connectedTransport().then(() => {
+        if (this._closed) return null;
+        return call("channel.ws.open", {
+          id: this._id,
+          path: parsed.pathname + parsed.search,
+          headers: headerEntries,
+        });
+      }).then((opened) => {
+        if (!opened) return;
+        if (this._closed) {
+          if (opened.id) void call("channel.ws.close", { id: opened.id }).catch(() => {});
+          return;
+        }
+        if (opened.id && opened.id !== this._id) {
+          wsStreams.delete(this._id);
+          this._id = opened.id;
+          wsStreams.set(this._id, this);
+        }
+      }).catch((err) => {
+        wsStreams.delete(this._id);
+        if (this._closed) return;
+        this._readyState = 3;
+        const errEv = new Event("error");
+        this.dispatchEvent(errEv);
+        this.onerror?.call(this, errEv);
+        const closeEv = new CloseEvent("close", { code: 1006, reason: String(err && err.message || ""), wasClean: false });
+        this.dispatchEvent(closeEv);
+        this.onclose?.call(this, closeEv);
+      });
+    }
+    get url() { return this._url; }
+    get readyState() { return this._readyState; }
+    get bufferedAmount() { return 0; }
+    get protocol() { return ""; }
+    get extensions() { return ""; }
+    get binaryType() { return this._binaryType; }
+    set binaryType(value) { this._binaryType = value; }
+    _onBridgeEvent(event) {
+      if (this._closed && event.type !== "close") return;
+      if (event.type === "open") {
+        this._readyState = 1;
+        const ev = new Event("open");
+        this.dispatchEvent(ev);
+        this.onopen?.call(this, ev);
+      } else if (event.type === "message") {
+        let payload = event.data ?? "";
+        if (event.kind === "binary" && typeof event.dataBase64 === "string") {
+          const buf = fromBase64(event.dataBase64);
+          payload = this._binaryType === "arraybuffer" ? buf : new Blob([buf]);
+        }
+        const ev = new MessageEvent("message", { data: payload, origin: currentOrigin });
+        this.dispatchEvent(ev);
+        this.onmessage?.call(this, ev);
+      } else if (event.type === "error") {
+        const ev = new Event("error");
+        this.dispatchEvent(ev);
+        this.onerror?.call(this, ev);
+      } else if (event.type === "close") {
+        this._readyState = 3;
+        wsStreams.delete(this._id);
+        const ev = new CloseEvent("close", {
+          code: typeof event.code === "number" ? event.code : 1000,
+          reason: typeof event.reason === "string" ? event.reason : "",
+          wasClean: true,
+        });
+        this.dispatchEvent(ev);
+        this.onclose?.call(this, ev);
+      }
+    }
+    send(data) {
+      if (this._readyState !== 1 || !this._id) {
+        throw new DOMException("WebSocket is not open", "InvalidStateError");
+      }
+      if (typeof data === "string") {
+        void call("channel.ws.send", { id: this._id, kind: "text", data }).catch(() => {});
+      } else if (data instanceof ArrayBuffer) {
+        void call("channel.ws.send", { id: this._id, kind: "binary", dataBase64: toBase64(data) }).catch(() => {});
+      } else if (ArrayBuffer.isView(data)) {
+        const slice = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        void call("channel.ws.send", { id: this._id, kind: "binary", dataBase64: toBase64(slice) }).catch(() => {});
+      } else if (data instanceof Blob) {
+        void data.arrayBuffer().then((buf) => {
+          if (this._readyState === 1 && this._id) {
+            return call("channel.ws.send", { id: this._id, kind: "binary", dataBase64: toBase64(buf) });
+          }
+        }).catch(() => {});
+      } else {
+        void call("channel.ws.send", { id: this._id, kind: "text", data: String(data) }).catch(() => {});
+      }
+    }
+    close(code, reason) {
+      if (this._closed) return;
+      this._closed = true;
+      this._readyState = 3;
+      if (this._id) {
+        wsStreams.delete(this._id);
+        void call("channel.ws.close", { id: this._id, code: code ?? 1000, reason: reason ?? "" }).catch(() => {});
+      }
+    }
+  }
+  for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
+    Object.defineProperty(ChannelWebSocket, name, { value: NativeWebSocket[name] });
+    Object.defineProperty(ChannelWebSocket.prototype, name, { value: NativeWebSocket[name] });
+  }
+  window.WebSocket = ChannelWebSocket;
+
+  if (isAppScheme) {
+    const polyfillClipboard = {
+      writeText: (text) => call("clipboard.writeText", { text: String(text ?? "") }).then(() => undefined),
+      readText: () => call("clipboard.readText", {}).then((val) => typeof val === "string" ? val : ""),
+      write: async (items) => {
+        for (const item of items || []) {
+          const types = Array.isArray(item && item.types) ? item.types : [];
+          const imgType = types.find((t) => t === "image/png" || t.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const buf = await blob.arrayBuffer();
+            await call("clipboard.writeImage", { dataBase64: toBase64(buf), mime: imgType });
+            continue;
+          }
+          if (types.includes("text/plain")) {
+            const blob = await item.getType("text/plain");
+            const text = await blob.text();
+            await call("clipboard.writeText", { text });
+          }
+        }
+      },
+    };
+    try {
+      Object.defineProperty(navigator, "clipboard", { value: polyfillClipboard, configurable: true });
+    } catch {
+      if (navigator.clipboard) {
+        try {
+          navigator.clipboard.writeText = polyfillClipboard.writeText;
+          navigator.clipboard.readText = polyfillClipboard.readText;
+          navigator.clipboard.write = polyfillClipboard.write;
+        } catch {}
+      }
+    }
+  }
 
   const nativeOpen = window.open.bind(window);
   window.open = function mutekiOpen(url, target, features) {
@@ -384,19 +776,17 @@
 
   const CDN = "https://cdnjs.cloudflare.com https://esm.sh https://cdn.jsdelivr.net https://unpkg.com";
   const VISUALIZATION_CSP = `default-src 'none'; script-src 'unsafe-inline' ${CDN}; style-src 'unsafe-inline' ${CDN} https://fonts.googleapis.com https://fonts.bunny.net; font-src https://fonts.gstatic.com https://fonts.bunny.net; img-src data: blob: ${CDN}; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
-  const visualizations = new Map();
   const withPolicy = (html) => {
     const meta = `<meta http-equiv="Content-Security-Policy" content="${VISUALIZATION_CSP}">`;
     const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
     return doctype ? doctype[0] + meta + html.slice(doctype[0].length) : meta + html;
   };
 
-  const terminals = new Map();
   const terminalOpen = async (input) => {
     const threadId = input && input.threadId, path = input && input.path;
     await call("terminal.authorize", { threadId, path });
     const id = crypto.randomUUID();
-    const socket = new WebSocket(`ws://${location.host}${path}`);
+    const socket = new WebSocket(path);
     socket.binaryType = "arraybuffer";
     const decoder = new TextDecoder();
     terminals.set(id, socket);
@@ -410,19 +800,6 @@
     const socket = terminals.get(id);
     if (!socket) throw desktopError("desktop.terminal_closed", "终端连接已关闭。");
     return socket;
-  };
-
-  const toBase64 = (buffer) => {
-    const bytes = new Uint8Array(buffer);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return btoa(binary);
-  };
-  const fromBase64 = (text) => {
-    const binary = atob(text);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes.buffer;
   };
 
   /*__MUTEKI_BROWSER_PAGE__*/
@@ -493,7 +870,17 @@
     if (kind !== "console" && kind !== "network") {
       throw desktopError("desktop.browser_logs_invalid", "日志类型须为 console 或 network。");
     }
-    const logs = await run(id, kind === "network" ? pageNetwork : pageConsole, null);
+    const logs = await run(
+      id,
+      kind === "network" ? pageNetwork : pageConsole,
+      kind === "network"
+        ? {
+            include_bodies: input.include_bodies === true,
+            url_contains: input.url_contains || null,
+            method: input.method || null,
+          }
+        : null,
+    );
     if (!logs) throw desktopError("desktop.browser_logs_unavailable", "此预览没有记录日志，请重新打开网页。");
     if (logs.error) throw desktopError("desktop.browser_logs_capture_limit", logs.error.message);
     let rows = logs.rows;
@@ -505,6 +892,10 @@
       if (input.method) {
         const wantMethod = String(input.method).toUpperCase();
         rows = rows.filter((row) => row.method === wantMethod);
+      }
+      if (input.url_contains) {
+        const needle = String(input.url_contains).toLowerCase();
+        rows = rows.filter((row) => String(row.url || "").toLowerCase().includes(needle));
       }
       if (input.status !== undefined && input.status !== null) {
         const wantStatus = Number(input.status);
@@ -722,10 +1113,13 @@
     getState: () => call("state"),
     setWindowChrome: (input) => call("window.chrome", input),
     windowAction: (action) => call("window.action", { action }),
-    connect: async (origin) => { const state = await call("connection.connect", { origin }); await refreshTransport(); token = await call("auth.token"); return state; },
-    connectLocal: async () => { const state = await call("connection.local"); await refreshTransport(); token = await call("auth.token"); return state; },
+    connect: async (origin) => { const state = await call("connection.connect", { origin }); await refreshTransport(); token = await call("auth.token").catch(() => null); return state; },
+    connectLocal: async () => { const state = await call("connection.local"); await refreshTransport(); token = await call("auth.token").catch(() => null); return state; },
     configure: () => call("connection.configure"),
     resume: () => call("connection.resume"),
+    saveProfile: (profile) => call("connection.saveProfile", profile),
+    deleteProfile: (id) => call("connection.deleteProfile", { id }),
+    getChannelStats: () => call("channel.stats"),
     onState: subscribe("state"),
     onCommand: subscribe("command"),
     onBeforeClose: subscribe("before-close"),
@@ -777,8 +1171,18 @@
     openDeepLink: (input) => call("deepLink.open", typeof input === "string" ? { url: input } : (input || {})),
     createVisualization: async (input) => {
       const html = input && input.html, threadId = input && input.threadId;
-      if (typeof html !== "string" || !html || typeof threadId !== "string" || threadId !== activeThread()) throw desktopError("desktop.visualization_invalid", "交互图请求无效或所属会话已改变。");
+      const visible = collectVisibleThreads();
+      if (typeof html !== "string" || !html || typeof threadId !== "string" || (!visible.includes(threadId) && threadId !== activeThread())) throw desktopError("desktop.visualization_invalid", "交互图请求无效或所属会话已改变。");
       if (new Blob([html]).size > 16 * 1024 * 1024) throw desktopError("desktop.visualization_too_large", "交互图超出桌面展示范围，请打开完整原文件。");
+      while (visualizations.size >= MAX_VISUALIZATIONS) {
+        const oldestKey = visualizations.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestUrl = visualizations.get(oldestKey);
+        visualizations.delete(oldestKey);
+        if (oldestUrl) {
+          try { URL.revokeObjectURL(oldestUrl); } catch {}
+        }
+      }
       const id = crypto.randomUUID();
       const url = URL.createObjectURL(new Blob([withPolicy(html)], { type: "text/html;charset=utf-8" }));
       visualizations.set(id, url);
