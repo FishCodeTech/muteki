@@ -1,7 +1,3 @@
-//! Public catalog pricing and explicit local price configuration.
-//!
-//! Refresh/cache semantics adapted from ccb-ctf muteki/core/provider_usage.py.
-//! Its upstream pricing attribution is retained here:
 //! MIT License, Copyright (c) 2026 T3 Tools Inc.
 //! Permission is hereby granted, free of charge, to any person obtaining a copy
 //! of this software and associated documentation files (the "Software"), to deal

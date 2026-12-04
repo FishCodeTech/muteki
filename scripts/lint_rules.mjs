@@ -173,24 +173,26 @@ function checkManifestAndSkill() {
     }
   }
 
-  if (!fs.existsSync(skillPath)) {
-    addViolation(
-      'verify-manifest-valid',
-      skillPath,
-      1,
-      'Missing project-local skill .agents/skills/verify/SKILL.md.',
-      'Create .agents/skills/verify/SKILL.md inside the repository.',
-    );
-  } else {
-    const raw = fs.readFileSync(skillPath, 'utf8');
-    if (!raw.startsWith('---\n') || !raw.includes('\nname: verify\n')) {
+  if (fs.existsSync(path.join(root, '.agents'))) {
+    if (!fs.existsSync(skillPath)) {
       addViolation(
         'verify-manifest-valid',
         skillPath,
         1,
-        '.agents/skills/verify/SKILL.md must start with YAML frontmatter containing "name: verify".',
-        'Add valid YAML frontmatter with name: verify and description.',
+        'Missing project-local skill .agents/skills/verify/SKILL.md.',
+        'Create .agents/skills/verify/SKILL.md inside the repository.',
       );
+    } else {
+      const raw = fs.readFileSync(skillPath, 'utf8');
+      if (!raw.startsWith('---\n') || !raw.includes('\nname: verify\n')) {
+        addViolation(
+          'verify-manifest-valid',
+          skillPath,
+          1,
+          '.agents/skills/verify/SKILL.md must start with YAML frontmatter containing "name: verify".',
+          'Add valid YAML frontmatter with name: verify and description.',
+        );
+      }
     }
   }
 

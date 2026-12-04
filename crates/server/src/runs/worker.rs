@@ -535,7 +535,6 @@ fn emit_start_event_once(
     }
 }
 
-// Source: ccb-ctf e7e58ad8, solver/cli_prompts.py::_CTF_WORKER_SYSTEM.
 #[path = "ctf/prompts.rs"]
 mod ctf_prompts;
 #[path = "pentest/prompts.rs"]
