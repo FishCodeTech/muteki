@@ -1,7 +1,38 @@
 //! Window-owned WKWebViews; every asynchronous operation captures its exact view.
 use super::*;
 use crate::policy::Outcome;
-struct Preview{host:Retained<AnyObject>,stage:Retained<AnyObject>,web:Retained<AnyObject>,_delegate:Retained<UiDelegate>,id:String,document:String,thread:String,surface:String,scope:String,profile:Option<String>,generation:u64,requested:String,frontend:String,status:String,error:Option<String>,hidden:bool,visual_width:f64,visual_height:f64,viewport_width:f64,viewport_height:f64,corner_radius:f64}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PreviewVisibility {
+    surface_hidden: bool,
+    route_hidden: bool,
+}
+
+impl PreviewVisibility {
+    fn is_hidden(self) -> bool {
+        self.surface_hidden || self.route_hidden
+    }
+
+    fn show_surface(&mut self) {
+        self.surface_hidden = false;
+        self.route_hidden = false;
+    }
+
+    fn hide_surface(&mut self) {
+        self.surface_hidden = true;
+    }
+
+    fn set_route_visible(&mut self, visible: bool) {
+        self.route_hidden = !visible;
+    }
+}
+
+fn apply_hidden(host: &AnyObject, hidden: bool) {
+    unsafe {
+        let _: () = msg_send![host, setHidden: Bool::new(hidden)];
+    }
+}
+
+struct Preview{host:Retained<AnyObject>,stage:Retained<AnyObject>,web:Retained<AnyObject>,_delegate:Retained<UiDelegate>,id:String,document:String,thread:String,surface:String,scope:String,profile:Option<String>,generation:u64,requested:String,frontend:String,status:String,error:Option<String>,visibility:PreviewVisibility,visual_width:f64,visual_height:f64,viewport_width:f64,viewport_height:f64,corner_radius:f64}
 thread_local!{static PREVIEWS:RefCell<HashMap<String,Preview>>=RefCell::new(HashMap::new());static TARGET:RefCell<String>=RefCell::new(String::from("main"));}
 pub(super) fn view()->Option<Retained<AnyObject>>{let window=TARGET.with(|target|target.borrow().clone());PREVIEWS.with(|previews|previews.borrow().get(&window).map(|preview|retain(&preview.web)))}
 fn with_target<T>(window:&str,work:impl FnOnce()->T)->T{struct Restore(String);impl Drop for Restore{fn drop(&mut self){TARGET.with(|target|*target.borrow_mut()=self.0.clone());}}let restore=Restore(TARGET.with(|target|std::mem::replace(&mut *target.borrow_mut(),window.into())));let result=work();drop(restore);result}
@@ -22,8 +53,18 @@ pub(crate) fn dispose(window: &str) {
         });
     }
 }
-pub(crate) fn hide_inactive(window:&str,document:&str,visible_threads:&[String]){PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();if let Some(preview)=previews.get_mut(window){if preview.document!=document{drop(previews);dispose(window);return}let hidden=!visible_threads.iter().any(|thread|thread==&preview.thread);preview.hidden=hidden;unsafe{let _:()=msg_send![&preview.host,setHidden:hidden];}}});}
-pub(crate) fn state(window:&str)->Outcome{PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).ok_or_else(||BridgeError::new("desktop.browser_preview_missing","右侧浏览器当前不可见。"))?;unsafe{let title:Option<Retained<NSString>>=msg_send![&preview.web,title];let loading:bool=msg_send![&preview.web,isLoading];let back:bool=msg_send![&preview.web,canGoBack];let forward:bool=msg_send![&preview.web,canGoForward];let zoom:f64=msg_send![&preview.web,pageZoom];let zoom=if zoom.is_finite()&&zoom>0.{zoom}else{1.};Ok(json!({"id":preview.id,"url":url_text(msg_send![&preview.web,URL]),"title":title.map(|title|title.to_string()).unwrap_or_default(),"loading":loading,"can_go_back":back,"can_go_forward":forward,"canGoBack":back,"canGoForward":forward,"hidden":preview.hidden,"requestedUrl":preview.requested,"width":preview.viewport_width/zoom,"height":preview.viewport_height/zoom,"viewportWidth":preview.viewport_width,"viewportHeight":preview.viewport_height,"visualWidth":preview.visual_width,"visualHeight":preview.visual_height,"pageZoom":zoom,"threadId":preview.thread,"generation":preview.generation,"status":preview.status,"error":preview.error,"message":preview.error.as_deref().unwrap_or("")}))}})}
+fn visibility_after_route_change(
+    mut visibility: PreviewVisibility,
+    preview_thread: &str,
+    visible_threads: &[String],
+) -> PreviewVisibility {
+    let route_visible = visible_threads.iter().any(|thread| thread == preview_thread);
+    visibility.set_route_visible(route_visible);
+    visibility
+}
+
+pub(crate) fn hide_inactive(window:&str,document:&str,visible_threads:&[String]){PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();if let Some(preview)=previews.get_mut(window){if preview.document!=document{drop(previews);dispose(window);return}preview.visibility=visibility_after_route_change(preview.visibility,&preview.thread,visible_threads);apply_hidden(&preview.host,preview.visibility.is_hidden());}});}
+pub(crate) fn state(window:&str)->Outcome{PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).ok_or_else(||BridgeError::new("desktop.browser_preview_missing","右侧浏览器当前不可见。"))?;unsafe{let title:Option<Retained<NSString>>=msg_send![&preview.web,title];let loading:bool=msg_send![&preview.web,isLoading];let back:bool=msg_send![&preview.web,canGoBack];let forward:bool=msg_send![&preview.web,canGoForward];let zoom:f64=msg_send![&preview.web,pageZoom];let zoom=if zoom.is_finite()&&zoom>0.{zoom}else{1.};Ok(json!({"id":preview.id,"url":url_text(msg_send![&preview.web,URL]),"title":title.map(|title|title.to_string()).unwrap_or_default(),"loading":loading,"can_go_back":back,"can_go_forward":forward,"canGoBack":back,"canGoForward":forward,"hidden":preview.visibility.is_hidden(),"requestedUrl":preview.requested,"width":preview.viewport_width/zoom,"height":preview.viewport_height/zoom,"viewportWidth":preview.viewport_width,"viewportHeight":preview.viewport_height,"visualWidth":preview.visual_width,"visualHeight":preview.visual_height,"pageZoom":zoom,"threadId":preview.thread,"generation":preview.generation,"status":preview.status,"error":preview.error,"message":preview.error.as_deref().unwrap_or("")}))}})}
 pub(super) fn changed(window:&str,web:&AnyObject,status:&str,error:Option<&AnyObject>){
     let owner=PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();let preview=previews.get_mut(window).filter(|preview|same(&preview.web,web))?;preview.status=status.into();if status=="loading"{preview.error=None;}else if status=="error"{preview.error=Some(error.map(script_error).unwrap_or_else(||"网页导航失败或被拒绝。".into()));}Some(preview.document.clone())});
     if let Some(document)=owner{if let Ok(value)=state(window){notify(Notice::WindowPreview(window.into(),document,value));}}
@@ -50,7 +91,22 @@ fn apply_geometry(host:&AnyObject,stage:&AnyObject,web:&AnyObject,frame:NSRect,v
         let _:()=msg_send![transaction,commit];
     }
 }
-fn create(window:&str,document:&str,thread:&str,surface:&str,scope:&str,url:&str,profile:Option<String>,frame:NSRect,viewport:NSSize,corner_radius:f64,generation:u64)->Result<String,BridgeError>{
+#[allow(clippy::too_many_arguments)]
+fn create(
+    window: &str,
+    document: &str,
+    thread: &str,
+    surface: &str,
+    scope: &str,
+    url: &str,
+    profile: Option<String>,
+    frame: NSRect,
+    viewport: NSSize,
+    corner_radius: f64,
+    generation: u64,
+    initial_holes: Vec<Hole>,
+    visibility: PreviewVisibility,
+) -> Result<String, BridgeError> {
     let parent=workbench_web_view(window).ok_or_else(||BridgeError::new("desktop.window_closed","所属窗口已关闭。"))?;let mtm=MainThreadMarker::new().ok_or_else(||BridgeError::new("desktop.preview_thread_invalid","预览须在主线程创建。"))?;
     let id=uuid::Uuid::new_v4().to_string();unsafe{
         let config:Retained<AnyObject>=msg_send![class(c"WKWebViewConfiguration"),new];
@@ -62,6 +118,7 @@ fn create(window:&str,document:&str,thread:&str,surface:&str,scope:&str,url:&str
         if let Some(name)=safari_identity(){let _:()=msg_send![&config,setApplicationNameForUserAgent:&*ns(name)];}
         let host_alloc:Allocated<AnyObject>=msg_send![host_class(),alloc];let host:Retained<AnyObject>=msg_send![host_alloc,initWithFrame:frame];
         let _:()=msg_send![&host,setAutoresizesSubviews:Bool::NO];
+        apply_hidden(&host, true);
         let stage_alloc:Allocated<AnyObject>=msg_send![scale_class(),alloc];let stage:Retained<AnyObject>=msg_send![stage_alloc,initWithFrame:NSRect::new(NSPoint::new(0.,0.),frame.size)];
         let _:()=msg_send![&stage,setAutoresizesSubviews:Bool::NO];
         let _:()=msg_send![&stage,setWantsLayer:Bool::YES];
@@ -70,7 +127,9 @@ fn create(window:&str,document:&str,thread:&str,surface:&str,scope:&str,url:&str
         let _:()=msg_send![&host,addSubview:&*stage];
         let _:()=msg_send![&parent,addSubview:&*host];
         apply_geometry(&host,&stage,&web,frame,viewport,corner_radius);
-        PREVIEWS.with(|previews|previews.borrow_mut().insert(window.into(),Preview{host,stage,web,_delegate:delegate,id:id.clone(),document:document.into(),thread:thread.into(),surface:surface.into(),scope:scope.into(),profile,generation,requested:url.into(),frontend:url.into(),status:"loading".into(),error:None,hidden:false,visual_width:frame.size.width,visual_height:frame.size.height,viewport_width:viewport.width,viewport_height:viewport.height,corner_radius}));
+        set_holes(&host, initial_holes, corner_radius);
+        apply_hidden(&host, visibility.is_hidden());
+        PREVIEWS.with(|previews|previews.borrow_mut().insert(window.into(),Preview{host,stage,web,_delegate:delegate,id:id.clone(),document:document.into(),thread:thread.into(),surface:surface.into(),scope:scope.into(),profile,generation,requested:url.into(),frontend:url.into(),status:"loading".into(),error:None,visibility,visual_width:frame.size.width,visual_height:frame.size.height,viewport_width:viewport.width,viewport_height:viewport.height,corner_radius}));
     }with_target(window,||load(url))?;Ok(id)
 }
 pub(crate) fn open(window:&str,document:&str,p:&Value,scope:&str)->Outcome{
@@ -85,16 +144,18 @@ pub(crate) fn open(window:&str,document:&str,p:&Value,scope:&str)->Outcome{
     let parent=workbench_web_view(window).ok_or_else(||BridgeError::new("desktop.window_closed","所属窗口已关闭。"))?;let bounds:NSRect=unsafe{msg_send![&parent,bounds]};let flipped:bool=unsafe{msg_send![&parent,isFlipped]};let frame=NSRect::new(NSPoint::new(coordinates[0],if flipped{coordinates[1]}else{bounds.size.height-coordinates[1]-coordinates[3]}),NSSize::new(coordinates[2],coordinates[3]));
     let existing=PREVIEWS.with(|previews|{let mut previews=previews.borrow_mut();let preview=previews.get_mut(window)?;if preview.document!=document||preview.thread!=thread||preview.surface!=surface||preview.scope!=scope||preview.profile.is_some()!=(p["persistent"]==true){return None}
         let current=policy::web_url(&url_text(unsafe{msg_send![&preview.web,URL]})).map(|current|current.to_string());let navigate=preview.frontend!=url&&current.as_deref()!=Some(url.as_str());if preview.frontend!=url{preview.frontend=url.clone();preview.requested=url.clone();}
-        preview.hidden=false;preview.visual_width=coordinates[2];preview.visual_height=coordinates[3];preview.viewport_width=viewport.width;preview.viewport_height=viewport.height;preview.corner_radius=corner_radius;
+        preview.visibility.show_surface();preview.visual_width=coordinates[2];preview.visual_height=coordinates[3];preview.viewport_width=viewport.width;preview.viewport_height=viewport.height;preview.corner_radius=corner_radius;
         apply_geometry(&preview.host,&preview.stage,&preview.web,frame,viewport,corner_radius);
-        unsafe{let _:()=msg_send![&preview.host,setHidden:false];}set_holes(&preview.host,holes(p,&coordinates),corner_radius);Some((preview.id.clone(),navigate))});
+        set_holes(&preview.host,holes(p,&coordinates),corner_radius);
+        apply_hidden(&preview.host,preview.visibility.is_hidden());
+        Some((preview.id.clone(),navigate))});
     if let Some((id,navigate))=existing{if navigate{with_target(window,||load(&url))?;navigation_started(window);}else if p["reload"]==true{with_target(window,||navigation("reload"))?;}return Ok(json!({"id":id}))}
-    let generation=PREVIEWS.with(|previews|previews.borrow().get(window).map_or(1,|preview|preview.generation+1));dispose(window);let profile=if p["persistent"]==true{Some(crate::bridge::preview_profile(&format!("{scope}:{window}"))?)}else{None};let id=create(window,document,thread,surface,scope,&url,profile,frame,viewport,corner_radius,generation)?;if let Some(host)=host_of(window){set_holes(&host,holes(p,&coordinates),corner_radius);}Ok(json!({"id":id}))
+    let generation=PREVIEWS.with(|previews|previews.borrow().get(window).map_or(1,|preview|preview.generation+1));dispose(window);let profile=if p["persistent"]==true{Some(crate::bridge::preview_profile(&format!("{scope}:{window}"))?)}else{None};let initial_holes=holes(p,&coordinates);let id=create(window,document,thread,surface,scope,&url,profile,frame,viewport,corner_radius,generation,initial_holes,PreviewVisibility::default())?;Ok(json!({"id":id}))
 }
-fn validate(window:&str,document:&str,method:&str,p:&Value)->Result<(),BridgeError>{PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).ok_or_else(||BridgeError::new("desktop.preview_changed","预览已改变。"))?;if preview.document!=document||p["id"].as_str().is_some_and(|id|id!=preview.id)||(preview.hidden&&method!="preview.state"&&!(method=="preview.navigate"&&preview.error.is_some())){return Err(BridgeError::new("desktop.preview_changed","预览已改变或隐藏。"));}Ok(())})}
+fn validate(window:&str,document:&str,method:&str,p:&Value)->Result<(),BridgeError>{PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).ok_or_else(||BridgeError::new("desktop.preview_changed","预览已改变。"))?;if preview.document!=document||p["id"].as_str().is_some_and(|id|id!=preview.id)||(preview.visibility.is_hidden()&&method!="preview.state"&&!(method=="preview.navigate"&&preview.error.is_some())){return Err(BridgeError::new("desktop.preview_changed","预览已改变或隐藏。"));}Ok(())})}
 fn navigation(action:&str)->Outcome{let web=preview_view()?;let started=unsafe{match action{"back"=>{let navigation:Option<Retained<AnyObject>>=msg_send![&web,goBack];navigation.is_some()},"forward"=>{let navigation:Option<Retained<AnyObject>>=msg_send![&web,goForward];navigation.is_some()},"reload"=>{let navigation:Option<Retained<AnyObject>>=msg_send![&web,reload];navigation.is_some()},"stop"=>{let _:()=msg_send![&web,stopLoading];false},_=>return Err(BridgeError::new("desktop.preview_action_invalid","预览操作无效。"))}};if started{let window=TARGET.with(|target|target.borrow().clone());navigation_started(&window);}Ok(Value::Null)}
 pub(crate) fn invoke(window:&str,document:&str,method:&str,p:Value,reply:impl FnOnce(Outcome)+'static){
-    if method=="preview.close"{let matched=PREVIEWS.with(|previews|previews.borrow().get(window).is_some_and(|preview|preview.document==document&&p["id"].as_str().is_none_or(|id|id==preview.id)&&p["surfaceId"].as_str().is_none_or(|surface|surface==preview.surface)));if matched{if p["hide"]==true{PREVIEWS.with(|previews|{if let Some(preview)=previews.borrow_mut().get_mut(window){preview.hidden=true;unsafe{let _:()=msg_send![&preview.host,setHidden:true];}}});}else{dispose(window)}}return reply(Ok(Value::Null))}
+    if method=="preview.close"{let matched=PREVIEWS.with(|previews|previews.borrow().get(window).is_some_and(|preview|preview.document==document&&p["id"].as_str().is_none_or(|id|id==preview.id)&&p["surfaceId"].as_str().is_none_or(|surface|surface==preview.surface)));if matched{if p["hide"]==true{PREVIEWS.with(|previews|{if let Some(preview)=previews.borrow_mut().get_mut(window){preview.visibility.hide_surface();apply_hidden(&preview.host,preview.visibility.is_hidden());}});}else{dispose(window)}}return reply(Ok(Value::Null))}
     if let Err(error)=validate(window,document,method,&p){return reply(Err(error))}
     let identity=PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=&previews[window];(preview.id.clone(),preview.generation)});let reply_window=window.to_owned();let reply_document=document.to_owned();
     let reply=move|result|{let current=PREVIEWS.with(|previews|previews.borrow().get(&reply_window).is_some_and(|preview|preview.id==identity.0&&preview.generation==identity.1&&preview.document==reply_document));reply(if current{result}else{Err(BridgeError::new("desktop.preview_changed","异步操作完成时预览已改变。"))});};
@@ -144,18 +205,17 @@ pub(crate) fn invoke(window:&str,document:&str,method:&str,p:Value,reply:impl Fn
     });
 }
 pub(crate) fn cleared(window:&str,document:&str,id:&str,generation:u64,profile:Option<&str>,cleared_website_data:bool,cleared_http_auth:bool)->Outcome{
-    let info=PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).filter(|preview|preview.document==document&&preview.id==id&&preview.generation==generation&&preview.profile.as_deref()==profile).ok_or_else(||BridgeError::new("desktop.preview_changed","预览已改变。"))?;let frame:NSRect=unsafe{msg_send![&preview.host,frame]};Ok::<_,BridgeError>((preview.thread.clone(),preview.surface.clone(),preview.scope.clone(),preview.requested.clone(),frame,NSSize::new(preview.viewport_width,preview.viewport_height),preview.corner_radius))})?;
-    dispose(window);let next_id=create(window,document,&info.0,&info.1,&info.2,&info.3,profile.map(str::to_owned),info.4,info.5,info.6,generation+1)?;Ok(json!({"id":next_id,"cleared":true,"clearedWebsiteData":cleared_website_data,"clearedHttpAuth":cleared_http_auth,"generation":generation+1}))
+    let info=PREVIEWS.with(|previews|{let previews=previews.borrow();let preview=previews.get(window).filter(|preview|preview.document==document&&preview.id==id&&preview.generation==generation&&preview.profile.as_deref()==profile).ok_or_else(||BridgeError::new("desktop.preview_changed","预览已改变。"))?;let frame:NSRect=unsafe{msg_send![&preview.host,frame]};let initial_holes=HOLES.with(|holes|holes.borrow().get(&key(&preview.host)).cloned().unwrap_or_default());Ok::<_,BridgeError>((preview.thread.clone(),preview.surface.clone(),preview.scope.clone(),preview.requested.clone(),frame,NSSize::new(preview.viewport_width,preview.viewport_height),preview.corner_radius,preview.visibility,initial_holes))})?;
+    dispose(window);let next_id=create(window,document,&info.0,&info.1,&info.2,&info.3,profile.map(str::to_owned),info.4,info.5,info.6,generation+1,info.8,info.7)?;Ok(json!({"id":next_id,"cleared":true,"clearedWebsiteData":cleared_website_data,"clearedHttpAuth":cleared_http_auth,"generation":generation+1}))
 }
 
-pub(super) fn focused_in(window:&str)->bool{PREVIEWS.with(|previews|previews.borrow().get(window).is_some_and(|preview|!preview.hidden&&unsafe{let window:Option<Retained<AnyObject>>=msg_send![&preview.web,window];let Some(window)=window else{return false};let responder:Option<Retained<AnyObject>>=msg_send![&window,firstResponder];let Some(responder)=responder else{return false};same(&responder,&preview.web)||{let responds:bool=msg_send![&responder,respondsToSelector:sel!(isDescendantOf:)];responds&&msg_send![&responder,isDescendantOf:&*preview.web]}}))}
+pub(super) fn focused_in(window:&str)->bool{PREVIEWS.with(|previews|previews.borrow().get(window).is_some_and(|preview|!preview.visibility.is_hidden()&&unsafe{let window:Option<Retained<AnyObject>>=msg_send![&preview.web,window];let Some(window)=window else{return false};let responder:Option<Retained<AnyObject>>=msg_send![&window,firstResponder];let Some(responder)=responder else{return false};same(&responder,&preview.web)||{let responds:bool=msg_send![&responder,respondsToSelector:sel!(isDescendantOf:)];responds&&msg_send![&responder,isDescendantOf:&*preview.web]}}))}
 /// Workbench overlays (menus, popovers, toasts) drawn over the preview, in
 /// its points from the top-left corner. The view is masked there so they show
 /// through, and passes their clicks down to the workbench page.
 type Hole=(NSRect,f64);
 thread_local!{static HOLES:RefCell<HashMap<usize,Vec<Hole>>>=RefCell::new(HashMap::new());static LAST_PRESS:Cell<f64>=const{Cell::new(-1.)};}
 fn key(host:&AnyObject)->usize{host as *const AnyObject as usize}
-fn host_of(window:&str)->Option<Retained<AnyObject>>{PREVIEWS.with(|previews|previews.borrow().get(window).map(|preview|retain(&preview.host)))}
 fn holes(p:&Value,coordinates:&[f64;4])->Vec<Hole>{
     p["holes"].as_array().into_iter().flatten().filter_map(|hole|{
         let value=|name:&str|hole[name].as_f64().filter(|value|value.is_finite());
@@ -163,6 +223,15 @@ fn holes(p:&Value,coordinates:&[f64;4])->Vec<Hole>{
         let (left,top)=(x.max(0.),y.max(0.));let (right,bottom)=((x+width).min(coordinates[2]),(y+height).min(coordinates[3]));
         (right-left>=1.&&bottom-top>=1.).then(||(NSRect::new(NSPoint::new(left,top),NSSize::new(right-left,bottom-top)),value("radius").unwrap_or(0.).max(0.)))
     }).collect()
+}
+fn holes_cover_bounds(bounds:NSRect,holes:&[Hole])->bool{
+    if bounds.size.width<1.0||bounds.size.height<1.0{return true;}
+    holes.iter().any(|(rect,_)|{
+        rect.origin.x<=0.5
+            &&rect.origin.y<=0.5
+            &&rect.origin.x+rect.size.width>=bounds.size.width-0.5
+            &&rect.origin.y+rect.size.height>=bounds.size.height-0.5
+    })
 }
 #[repr(C)]struct CGPath{_opaque:[u8;0]}
 unsafe impl objc2::encode::RefEncode for CGPath{const ENCODING_REF:objc2::encode::Encoding=objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGPath",&[]));}
@@ -178,12 +247,14 @@ fn set_holes(host:&AnyObject,holes:Vec<Hole>,corner_radius:f64){
             if holes.is_empty(){let _:()=msg_send![&layer,setMask:std::ptr::null::<AnyObject>()];}else{
                 let bounds:NSRect=msg_send![host,bounds];let flipped:bool=msg_send![host,isFlipped];
                 let path=CGPathCreateMutable();
-                let outer_radius=corner_radius.max(0.).min(bounds.size.width/2.-0.01).min(bounds.size.height/2.-0.01);
-                if outer_radius>0.{CGPathAddRoundedRect(path,std::ptr::null(),bounds,outer_radius,outer_radius)}else{CGPathAddRect(path,std::ptr::null(),bounds)}
-                for(rect,radius)in &holes{
-                    let y=if flipped{rect.origin.y}else{bounds.size.height-rect.origin.y-rect.size.height};let rect=NSRect::new(NSPoint::new(rect.origin.x,y),rect.size);
-                    let radius=radius.min(rect.size.width/2.-0.01).min(rect.size.height/2.-0.01);
-                    if radius>0.{CGPathAddRoundedRect(path,std::ptr::null(),rect,radius,radius)}else{CGPathAddRect(path,std::ptr::null(),rect)}
+                if !holes_cover_bounds(bounds,&holes){
+                    let outer_radius=corner_radius.max(0.).min(bounds.size.width/2.-0.01).min(bounds.size.height/2.-0.01);
+                    if outer_radius>0.{CGPathAddRoundedRect(path,std::ptr::null(),bounds,outer_radius,outer_radius)}else{CGPathAddRect(path,std::ptr::null(),bounds)}
+                    for(rect,radius)in &holes{
+                        let y=if flipped{rect.origin.y}else{bounds.size.height-rect.origin.y-rect.size.height};let rect=NSRect::new(NSPoint::new(rect.origin.x,y),rect.size);
+                        let radius=radius.min(rect.size.width/2.-0.01).min(rect.size.height/2.-0.01);
+                        if radius>0.{CGPathAddRoundedRect(path,std::ptr::null(),rect,radius,radius)}else{CGPathAddRect(path,std::ptr::null(),rect)}
+                    }
                 }
                 let shape:Retained<AnyObject>=msg_send![class(c"CAShapeLayer"),layer];let _:()=msg_send![&shape,setFrame:bounds];let _:()=msg_send![&shape,setFillRule:&*ns("even-odd")];let _:()=msg_send![&shape,setPath:path];CGPathRelease(path);
                 let _:()=msg_send![&layer,setMask:&*shape];
@@ -250,4 +321,65 @@ fn safari_identity()->Option<&'static str>{
         let version=unsafe{let bundle:Option<Retained<AnyObject>>=msg_send![class(c"NSBundle"),bundleWithPath:&*ns("/Applications/Safari.app")];bundle.and_then(|bundle|{let info:Option<Retained<AnyObject>>=msg_send![&bundle,infoDictionary];info.and_then(|info|{let value:Option<Retained<AnyObject>>=msg_send![&info,objectForKey:&*ns("CFBundleShortVersionString")];value.filter(|value|msg_send![&**value,isKindOfClass:class(c"NSString")]).map(|value|(*(Retained::as_ptr(&value) as *const NSString)).to_string())})})};
         match version{Some(version)=>Some(format!("Version/{version} Safari/605.1.15")),None=>{eprintln!("Muteki: Safari.app has no version; the preview keeps WebKit's default user agent");None}}
     }).as_deref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_hidden_preview_stays_hidden_when_route_keeps_thread_visible() {
+        let mut vis = PreviewVisibility::default();
+        assert!(!vis.is_hidden());
+        vis.hide_surface();
+        assert!(vis.is_hidden());
+
+        let visible = vec!["thread-1".to_string()];
+        vis = visibility_after_route_change(vis, "thread-1", &visible);
+        assert!(vis.is_hidden(), "ui.view must not unhide a surface-hidden preview");
+        assert!(vis.surface_hidden);
+        assert!(!vis.route_hidden);
+    }
+
+    #[test]
+    fn route_visibility_hides_and_restores_only_when_surface_is_active() {
+        let mut vis = PreviewVisibility::default();
+        vis = visibility_after_route_change(vis, "thread-1", &["thread-2".to_string()]);
+        assert!(vis.is_hidden());
+        assert!(vis.route_hidden);
+
+        vis = visibility_after_route_change(vis, "thread-1", &["thread-1".to_string()]);
+        assert!(!vis.is_hidden());
+
+        vis.hide_surface();
+        vis = visibility_after_route_change(vis, "thread-1", &[]);
+        assert!(vis.is_hidden());
+        vis = visibility_after_route_change(vis, "thread-1", &["thread-1".to_string()]);
+        assert!(vis.is_hidden());
+
+        vis.show_surface();
+        assert!(!vis.is_hidden());
+    }
+
+    #[test]
+    fn holes_cover_bounds_detects_full_and_partial_coverage() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+        assert!(holes_cover_bounds(
+            bounds,
+            &[(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0)), 12.0)]
+        ));
+        assert!(holes_cover_bounds(
+            bounds,
+            &[(NSRect::new(NSPoint::new(0.5, 0.5), NSSize::new(399.0, 299.0)), 0.0)]
+        ));
+        assert!(!holes_cover_bounds(
+            bounds,
+            &[(NSRect::new(NSPoint::new(10.0, 0.0), NSSize::new(390.0, 300.0)), 0.0)]
+        ));
+        assert!(!holes_cover_bounds(bounds, &[]));
+        assert!(holes_cover_bounds(
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.5, 300.0)),
+            &[]
+        ));
+    }
 }

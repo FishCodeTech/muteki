@@ -30,7 +30,6 @@ import {
   MenuItem,
   MenuSeparator,
   MenuSub,
-  Spinner,
   Tooltip,
   toast,
 } from "@muteki/ui";
@@ -493,8 +492,7 @@ export function ConversationHeader({
           <span className="ml-1 flex flex-none items-center gap-1" role="status" aria-live="polite" title="轮次执行状态；对话可继续接收新消息">
             {isArchived ? <Badge tone="warning">已归档</Badge> : null}
             {status.running || status.tone === "danger" || ["已中断", "已取消"].includes(status.label) ? (
-              <Badge tone={status.tone}>
-                {status.running ? <Spinner size={11} /> : null}
+              <Badge tone={status.tone} spinner={status.running}>
                 {status.running ? "执行中" : status.label}
               </Badge>
             ) : null}

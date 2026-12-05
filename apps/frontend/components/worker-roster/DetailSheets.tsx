@@ -6,7 +6,7 @@ import { EngineLogo } from "@/components/EngineLogo";
 import { Icon } from "@muteki/ui";
 import { ModelTestTerminal } from "@/components/ModelTestTerminal";
 import { NumberField } from "@/components/NumberField";
-import { Button, Callout, Input, Select, Sheet, Switch, type ListOption } from "@muteki/ui";
+import { ActionSwapLabel, Button, Callout, Input, Select, Sheet, Switch, type ListOption } from "@muteki/ui";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import {
@@ -137,7 +137,7 @@ function SeatBinding({
                     }
                   }}
                 >
-                  {copiedUpgrade ? "已复制" : "复制升级命令"}
+                  <ActionSwapLabel active={copiedUpgrade} idle="复制升级命令" activeLabel="已复制" />
                 </Button>
               </div>
             ) : null}

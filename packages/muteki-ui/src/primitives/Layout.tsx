@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, type Transition } from "motion/react";
 import { cn } from "../utils/cn";
 import { useReducedMotion } from "../utils/reducedMotion";
 import { setPaneResizing } from "../utils/paneResize";
@@ -84,16 +84,20 @@ export function Collapse({
   className,
   initial = false,
   enterDuration = 0.22,
+  enterEase = EASE_OUT,
   exitDuration = 0.14,
   stableGeometry = false,
+  onOpened,
 }: {
   open: boolean;
   children: ReactNode;
   className?: string;
   initial?: boolean;
   enterDuration?: number;
+  enterEase?: Transition["ease"];
   exitDuration?: number;
   stableGeometry?: boolean;
+  onOpened?: () => void;
 }) {
   const reduced = useReducedMotion();
   return (
@@ -103,8 +107,12 @@ export function Collapse({
           key="collapse"
           data-slot="collapse"
           initial={reduced ? { opacity: 0 } : stableGeometry ? { height: 0, opacity: 0 } : { height: 0, opacity: 0, y: -4, clipPath: "inset(0 0 100% 0)" }}
-          animate={reduced ? { opacity: 1 } : { height: "auto", opacity: 1, ...(!stableGeometry && { y: 0, clipPath: "inset(0 0 0% 0)" }), transition: { duration: enterDuration, ease: EASE_OUT } }}
+          variants={{
+            expanded: reduced ? { opacity: 1 } : { height: "auto", opacity: 1, ...(!stableGeometry && { y: 0, clipPath: "inset(0 0 0% 0)" }), transition: { duration: enterDuration, ease: enterEase } },
+          }}
+          animate="expanded"
           exit={reduced ? { opacity: 0 } : { height: 0, opacity: 0, ...(!stableGeometry && { y: -4, clipPath: "inset(0 0 100% 0)" }), transition: { duration: exitDuration, ease: EASE_OUT } }}
+          onAnimationComplete={onOpened && ((definition) => { if (definition === "expanded") onOpened(); })}
           style={{ transformOrigin: "top" }}
           className={cn("overflow-hidden", className)}
         >

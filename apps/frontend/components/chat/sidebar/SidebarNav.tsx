@@ -42,6 +42,7 @@ import { SnoozeDialog } from "./SnoozeDialog";
 import { createDragGhost, type DragGhost } from "./dragGhost";
 import { formatWakeTime, snoozePresets } from "@/lib/sidebarInbox";
 import { useShortcutBindings } from "@/lib/shortcutBindings";
+import { cancelPaneDrag, commitPaneDrag, setHoveredSidebarThread, updatePaneDrag } from "@/lib/paneDragChannel";
 import { displayThreadTitle } from "./title";
 
 const COLLAPSED_SECTIONS_KEY = "muteki.sidebar.collapsed-sections.v1";
@@ -74,11 +75,13 @@ type PointerDragState = {
   startX: number;
   startY: number;
   active: boolean;
-  reorder: (sourceId: string, targetId: string) => void;
+  captureTarget?: HTMLElement;
+  pointerId?: number;
+  reorder?: (sourceId: string, targetId: string) => void;
   crossDrop?: (targetSectionKey: string, targetItemId: string | null) => void;
 };
 
-type DragSource = Omit<PointerDragState, "startX" | "startY" | "active">;
+type DragSource = Omit<PointerDragState, "startX" | "startY" | "active" | "captureTarget" | "pointerId">;
 
 function useStableHandler<Args extends unknown[], Result>(handler: (...args: Args) => Result): (...args: Args) => Result {
   const ref = useRef(handler);
@@ -169,7 +172,13 @@ export const SidebarNav = memo(function SidebarNav({
   onGroupChange,
   className = "",
   loading = false,
+  paneWorkspace,
+  paneMap,
+  onOpenInSplit,
+  canOpenInSplit = true,
 }: SidebarNavProps) {
+  const paneWorkspaceRef = useRef(paneWorkspace);
+  paneWorkspaceRef.current = paneWorkspace;
   const instanceId = useId();
   const listId = `${instanceId}-list`;
   const projectsId = `${instanceId}-projects`;
@@ -203,10 +212,14 @@ export const SidebarNav = memo(function SidebarNav({
   const menuAnchorRef = useRef<HTMLElement | null>(null);
   const lastMenuRef = useRef<OpenMenu | null>(null);
   const didDragRef = useRef(false);
+  const cancelClickCleanupRef = useRef<(() => void) | null>(null);
+  const dragListenersCleanupRef = useRef<(() => void) | null>(null);
   const pointerDragRef = useRef<PointerDragState | null>(null);
   const dragGhostRef = useRef<DragGhost | null>(null);
   const dragFrameRef = useRef({ id: 0, x: 0, y: 0, moved: false, scrollSpeed: 0 });
   const renderDragFrame = useRef<() => boolean>(() => false);
+  const dragMoveStepRef = useRef<(event: PointerEvent) => void>(() => {});
+  const dragUpStepRef = useRef<(event: PointerEvent) => void>(() => {});
 
   useEffect(() => {
     setCollapsedIds(readCollapsed(storageNamespace));
@@ -310,8 +323,22 @@ export const SidebarNav = memo(function SidebarNav({
   );
 
 
-  const clearDragState = useCallback(() => {
+  const clearDragState = useCallback((waitForPointerUp = false) => {
+    dragListenersCleanupRef.current?.();
+    dragListenersCleanupRef.current = null;
+    if (paneWorkspaceRef.current) cancelPaneDrag(paneWorkspaceRef.current);
+    const activeDrag = pointerDragRef.current;
     pointerDragRef.current = null;
+    if (activeDrag?.captureTarget && activeDrag.pointerId !== undefined) {
+      try {
+        if (activeDrag.captureTarget.hasPointerCapture(activeDrag.pointerId)) {
+          activeDrag.captureTarget.releasePointerCapture(activeDrag.pointerId);
+        }
+      } catch {
+      }
+    }
+    cancelClickCleanupRef.current?.();
+    cancelClickCleanupRef.current = null;
     dragGhostRef.current?.cancel();
     dragGhostRef.current = null;
     const frame = dragFrameRef.current;
@@ -324,12 +351,42 @@ export const SidebarNav = memo(function SidebarNav({
     setDragOverItem(null);
     setDraggedSection(null);
     setDragOverSection(null);
+    if (waitForPointerUp && didDragRef.current) {
+      const finish = () => {
+        cancelClickCleanupRef.current = null;
+        window.removeEventListener("pointerup", finish, true);
+        window.removeEventListener("pointercancel", finish, true);
+        window.setTimeout(() => {
+          didDragRef.current = false;
+        }, 0);
+      };
+      window.addEventListener("pointerup", finish, true);
+      window.addEventListener("pointercancel", finish, true);
+      cancelClickCleanupRef.current = () => {
+        window.removeEventListener("pointerup", finish, true);
+        window.removeEventListener("pointercancel", finish, true);
+      };
+      return;
+    }
     window.setTimeout(() => {
       didDragRef.current = false;
     }, 0);
   }, []);
 
-  useEffect(() => clearDragState, [clearDragState]);
+  useEffect(() => () => clearDragState(), [clearDragState]);
+
+  useEffect(() => {
+    if (!draggedItem && !draggedSection) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearDragState(true);
+      setLiveMessage("已取消拖拽");
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [clearDragState, draggedItem, draggedSection]);
 
   const dropTargetAt = (x: number, y: number, kind: PointerDragState["kind"]) => (
     document.elementFromPoint(x, y)?.closest<HTMLElement>(
@@ -347,7 +404,7 @@ export const SidebarNav = memo(function SidebarNav({
       const same = targetSection === current.sectionKey;
       const canCross = !same && Boolean(current.crossDrop)
         && Boolean(targetSection && sectionsByKey.get(targetSection)?.onAcceptItem);
-      const valid = Boolean(targetSection) && (same ? Boolean(itemId) : canCross);
+      const valid = Boolean(targetSection) && (same ? Boolean(current.reorder && itemId) : canCross);
       setDragOverItem((prev) => {
         if (!valid || !targetSection) return prev === null ? prev : null;
         const nextId = itemId ?? "";
@@ -375,6 +432,22 @@ export const SidebarNav = memo(function SidebarNav({
     const frame = dragFrameRef.current;
     const { x, y, moved } = frame;
     frame.moved = false;
+    if (current.kind === "item" && paneWorkspaceRef.current) {
+      const hit = updatePaneDrag(paneWorkspaceRef.current, {
+        threadId: current.sourceId,
+        title: current.label,
+        x,
+        y,
+      });
+      if (hit) {
+        frame.scrollSpeed = 0;
+        setDragOverItem((prev) => (prev === null ? prev : null));
+        dragGhostRef.current?.setBadge(hit.label);
+        if (moved) dragGhostRef.current?.move(x, y);
+        return false;
+      }
+      dragGhostRef.current?.setBadge(null);
+    }
     if (moved) {
       const rect = list?.getBoundingClientRect();
       const start = rect ? rect.top + DRAG_SCROLL_EDGE : y;
@@ -388,85 +461,136 @@ export const SidebarNav = memo(function SidebarNav({
     return Boolean(list && frame.scrollSpeed);
   };
 
-  const dragHandlers = (resolve: (element: HTMLElement) => DragSource | null): RowDragHandlers => ({
-    onPointerDown: (event) => {
-      if (event.button !== 0 || event.pointerType !== "mouse") return;
-      const drag = resolve(event.currentTarget);
-      if (!drag) return;
-      event.currentTarget.setPointerCapture(event.pointerId);
-      pointerDragRef.current = { ...drag, startX: event.clientX, startY: event.clientY, active: false };
-    },
-    onPointerMove: (event) => {
-      const current = pointerDragRef.current;
-      if (!current) return;
-      if (!current.active) {
-        if (Math.hypot(event.clientX - current.startX, event.clientY - current.startY) < 5) return;
-        current.active = true;
-        didDragRef.current = true;
-        closeMenu();
-        const source = current.kind === "item"
-          ? event.currentTarget.closest<HTMLElement>("[data-sidebar-item]")
-          : event.currentTarget.closest<HTMLElement>("[data-sidebar-folder-group]")
-            ?? event.currentTarget.closest<HTMLElement>("[data-cx-folder-header]");
-        if (source) dragGhostRef.current = createDragGhost(source, current.startX, current.startY, reduced);
-        document.documentElement.dataset.cxSidebarDragging = "";
-        if (current.kind === "item") {
-          setDraggedItem({ sectionKey: current.sectionKey, itemId: current.sourceId });
-          setLiveMessage(`已拿起对话 ${current.label}，当前位置第 ${current.startIndex + 1} 项`);
-        } else {
-          setDraggedSection(current.sourceId);
-          setLiveMessage(`已拿起项目 ${current.label}`);
-        }
+  dragMoveStepRef.current = (event: PointerEvent) => {
+    const current = pointerDragRef.current;
+    if (!current || (current.pointerId !== undefined && event.pointerId !== current.pointerId)) return;
+    if (!current.active) {
+      if (Math.hypot(event.clientX - current.startX, event.clientY - current.startY) < 5) return;
+      current.active = true;
+      didDragRef.current = true;
+      if (paneWorkspaceRef.current) setHoveredSidebarThread(paneWorkspaceRef.current, null);
+      closeMenu();
+      const anchor = current.captureTarget;
+      const source = current.kind === "item"
+        ? anchor?.closest<HTMLElement>("[data-sidebar-item]")
+        : anchor?.closest<HTMLElement>("[data-sidebar-folder-group]")
+          ?? anchor?.closest<HTMLElement>("[data-cx-folder-header]");
+      if (source) dragGhostRef.current = createDragGhost(source, current.startX, current.startY, reduced);
+      document.documentElement.dataset.cxSidebarDragging = "";
+      if (current.kind === "item") {
+        setDraggedItem({ sectionKey: current.sectionKey, itemId: current.sourceId });
+        setLiveMessage(`已拿起对话 ${current.label}，当前位置第 ${current.startIndex + 1} 项`);
+      } else {
+        setDraggedSection(current.sourceId);
+        setLiveMessage(`已拿起项目 ${current.label}`);
       }
-      event.preventDefault();
-      const frame = dragFrameRef.current;
-      frame.x = event.clientX;
-      frame.y = event.clientY;
-      frame.moved = true;
-      if (!frame.id) frame.id = window.requestAnimationFrame(paintDragFrame);
-    },
-    onPointerUp: (event) => {
-      const current = pointerDragRef.current;
-      if (!current) return;
-      if (!current.active) {
-        pointerDragRef.current = null;
+    }
+    event.preventDefault();
+    const frame = dragFrameRef.current;
+    frame.x = event.clientX;
+    frame.y = event.clientY;
+    frame.moved = true;
+    if (!frame.id) frame.id = window.requestAnimationFrame(paintDragFrame);
+  };
+
+  dragUpStepRef.current = (event: PointerEvent) => {
+    const current = pointerDragRef.current;
+    if (!current || (current.pointerId !== undefined && event.pointerId !== current.pointerId)) return;
+    if (!current.active) {
+      clearDragState();
+      return;
+    }
+    event.preventDefault();
+    if (current.kind === "item" && paneWorkspaceRef.current) {
+      const committed = commitPaneDrag(paneWorkspaceRef.current, {
+        threadId: current.sourceId,
+        title: current.label,
+        x: event.clientX,
+        y: event.clientY,
+      });
+      if (committed?.applied) {
+        dragGhostRef.current?.move(event.clientX, event.clientY);
+        dragGhostRef.current?.dropInto(committed.landingRect);
+        dragGhostRef.current = null;
+        if (committed.announcement) setLiveMessage(committed.announcement);
+        clearDragState();
         return;
       }
-      event.preventDefault();
-      const target = dropTargetAt(event.clientX, event.clientY, current.kind);
-      let moved = false;
-      if (current.kind === "item") {
-        const targetSection = target?.dataset.sidebarSection;
-        const targetId = target?.dataset.sidebarItem || null;
-        if (targetSection === current.sectionKey && targetId && targetId !== current.sourceId) {
-          current.reorder(current.sourceId, targetId);
-          moved = true;
-          setLiveMessage(`对话 ${current.label} 已移动到第 ${Number(target?.dataset.sidebarIndex || "0") + 1} 项`);
-        } else if (targetSection && targetSection !== current.sectionKey && current.crossDrop
-          && sectionsByKey.get(targetSection)?.onAcceptItem) {
-          current.crossDrop(targetSection, targetId);
-          const blocked = itemsById.get(current.sourceId)?.moveBlockedReason;
-          moved = !blocked;
-          setLiveMessage(blocked
-            ? `对话 ${current.label} 未移动：${blocked}`
-            : `对话 ${current.label} 已移动到「${sectionsByKey.get(targetSection)?.title || "新分组"}」`);
-        }
-      } else {
-        const targetId = target?.dataset.sidebarSection;
-        if (targetId && targetId !== current.sourceId) {
-          current.reorder(current.sourceId, targetId);
-          moved = true;
-          setLiveMessage(`项目 ${current.label} 已移动到 ${target?.dataset.sidebarLabel || "目标位置"} 之前`);
-        }
+    }
+    const target = dropTargetAt(event.clientX, event.clientY, current.kind);
+    let moved = false;
+    if (current.kind === "item") {
+      const targetSection = target?.dataset.sidebarSection;
+      const targetId = target?.dataset.sidebarItem || null;
+      if (current.reorder && targetSection === current.sectionKey && targetId && targetId !== current.sourceId) {
+        current.reorder(current.sourceId, targetId);
+        moved = true;
+        setLiveMessage(`对话 ${current.label} 已移动到第 ${Number(target?.dataset.sidebarIndex || "0") + 1} 项`);
+      } else if (targetSection && targetSection !== current.sectionKey && current.crossDrop
+        && sectionsByKey.get(targetSection)?.onAcceptItem) {
+        current.crossDrop(targetSection, targetId);
+        const blocked = itemsById.get(current.sourceId)?.moveBlockedReason;
+        moved = !blocked;
+        setLiveMessage(blocked
+          ? `对话 ${current.label} 未移动：${blocked}`
+          : `对话 ${current.label} 已移动到「${sectionsByKey.get(targetSection)?.title || "新分组"}」`);
       }
-      dragGhostRef.current?.move(event.clientX, event.clientY);
-      if (moved) {
-        dragGhostRef.current?.drop();
-        dragGhostRef.current = null;
+    } else {
+      const targetId = target?.dataset.sidebarSection;
+      if (current.reorder && targetId && targetId !== current.sourceId) {
+        current.reorder(current.sourceId, targetId);
+        moved = true;
+        setLiveMessage(`项目 ${current.label} 已移动到 ${target?.dataset.sidebarLabel || "目标位置"} 之前`);
       }
-      clearDragState();
+    }
+    dragGhostRef.current?.move(event.clientX, event.clientY);
+    if (moved) {
+      dragGhostRef.current?.drop();
+      dragGhostRef.current = null;
+    }
+    clearDragState();
+  };
+
+  const dragHandlers = (resolve: (element: HTMLElement) => DragSource | null): RowDragHandlers => ({
+    onPointerDown: (event) => {
+      if (event.button !== 0 || event.pointerType === "touch") return;
+      const drag = resolve(event.currentTarget);
+      if (!drag) return;
+      dragListenersCleanupRef.current?.();
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+      }
+      pointerDragRef.current = {
+        ...drag,
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false,
+        captureTarget: event.currentTarget,
+        pointerId: event.pointerId,
+      };
+      const onWinMove = (move: PointerEvent) => dragMoveStepRef.current(move);
+      const onWinUp = (up: PointerEvent) => dragUpStepRef.current(up);
+      const onWinCancel = (cancel: PointerEvent) => {
+        if (pointerDragRef.current?.pointerId === undefined || cancel.pointerId === pointerDragRef.current.pointerId) {
+          clearDragState();
+        }
+      };
+      const onWinBlur = () => clearDragState();
+      window.addEventListener("pointermove", onWinMove, true);
+      window.addEventListener("pointerup", onWinUp, true);
+      window.addEventListener("pointercancel", onWinCancel, true);
+      window.addEventListener("blur", onWinBlur);
+      dragListenersCleanupRef.current = () => {
+        window.removeEventListener("pointermove", onWinMove, true);
+        window.removeEventListener("pointerup", onWinUp, true);
+        window.removeEventListener("pointercancel", onWinCancel, true);
+        window.removeEventListener("blur", onWinBlur);
+      };
     },
-    onPointerCancel: clearDragState,
+    onPointerMove: () => {},
+    onPointerUp: () => {},
+    onPointerCancel: () => {},
   });
 
 
@@ -543,8 +667,8 @@ export const SidebarNav = memo(function SidebarNav({
     const sourceId = row?.dataset.sidebarItem;
     const sectionKey = row?.dataset.sidebarSection;
     const reorder = sectionKey ? sectionsByKey.get(sectionKey)?.onReorderItems : undefined;
-    if (!row || !sourceId || !sectionKey || !reorder) return null;
-    const anyAccepts = [...sectionsByKey.values()].some((section) => section.onAcceptItem);
+    if (!row || !sourceId || !sectionKey || (!reorder && !paneWorkspaceRef.current)) return null;
+    const anyAccepts = Boolean(reorder) && [...sectionsByKey.values()].some((section) => section.onAcceptItem);
     return {
       kind: "item",
       sourceId,
@@ -601,6 +725,11 @@ export const SidebarNav = memo(function SidebarNav({
   }, [itemsById]);
 
   const onRowSelect = useStableHandler((id: string, event: React.MouseEvent<HTMLElement>) => {
+    if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && onOpenInSplit) {
+      clearSelection();
+      onOpenInSplit(id);
+      return;
+    }
     const toggle = event.metaKey || event.ctrlKey;
     if (toggle || event.shiftKey) {
       setHoverCard(null);
@@ -647,6 +776,10 @@ export const SidebarNav = memo(function SidebarNav({
 
 
   const onRowHover = useCallback((item: NavItem, element: HTMLElement | null) => {
+    if (paneWorkspaceRef.current) {
+      if (element && !pointerDragRef.current?.active) setHoveredSidebarThread(paneWorkspaceRef.current, item.id);
+      else if (!element) setHoveredSidebarThread(paneWorkspaceRef.current, null, item.id);
+    }
     window.clearTimeout(hoverTimerRef.current);
     if (!element) {
       if (!hoverCardRef.current) return;
@@ -666,7 +799,10 @@ export const SidebarNav = memo(function SidebarNav({
     }, HOVER_CARD_DELAY_MS);
   }, []);
 
-  useEffect(() => () => window.clearTimeout(hoverTimerRef.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(hoverTimerRef.current);
+    if (paneWorkspaceRef.current) setHoveredSidebarThread(paneWorkspaceRef.current, null);
+  }, []);
   const hoverSuppressed = Boolean(menu) || Boolean(renamingId) || Boolean(jumpHints) || Boolean(draggedItem) || Boolean(draggedSection) || Boolean(snoozeDialog);
   useEffect(() => {
     if (hoverSuppressed) {
@@ -773,6 +909,19 @@ export const SidebarNav = memo(function SidebarNav({
         const shownLabel = displayThreadTitle(item.label);
         return (
           <>
+            {onOpenInSplit ? (
+              <>
+                <MenuItem
+                  icon="columns"
+                  hint="⌥点击"
+                  disabled={!canOpenInSplit && !paneMap?.some((cell) => cell.threadId === item.id)}
+                  onSelect={run(() => onOpenInSplit(item.id))}
+                >
+                  在分屏中打开
+                </MenuItem>
+                <MenuSeparator />
+              </>
+            ) : null}
             {item.onRenameCommit ? (
               <MenuItem icon="pencil" hint="双击" onSelect={run(() => setRenamingId(item.id))}>重命名</MenuItem>
             ) : item.onRename ? <MenuItem icon="pencil" onSelect={run(item.onRename)}>重命名</MenuItem> : null}
@@ -1007,39 +1156,40 @@ export const SidebarNav = memo(function SidebarNav({
   const renderRows = (section: NavSection, sectionKey: string, items: NavItem[], indent: boolean, suppressEnter = false) => {
     const isActivity = section.kind === "activity";
     const reorderable = Boolean(section.onReorderItems) && !isActivity;
-    return (
-      <AnimatePresence initial={false}>
-        {items.map((item, index) => (
-          <ThreadRow
-            key={item.id}
-            item={item}
-            sectionKey={sectionKey}
-            index={index}
-            active={item.id === activeId}
-            variant={isActivity ? "activity" : "default"}
-            indent={indent}
-            clockLabel={rowClockLabel(item, nowMs)}
-            menuOpen={menu?.key === `item:${sectionKey}:${item.id}`}
-            selected={selectedIds.has(item.id)}
-            jumpHint={jumpHints?.get(item.id)}
-            renaming={renamingId === item.id}
-            dragging={draggedItem?.itemId === item.id && draggedItem.sectionKey === sectionKey}
-            dragOver={dragOverItem?.itemId === item.id && dragOverItem.sectionKey === sectionKey && draggedItem?.sectionKey === sectionKey && draggedItem.itemId !== item.id}
-            reduced={reduced}
-            suppressEnter={suppressEnter}
-            didDragRef={didDragRef}
-            drag={reorderable ? itemDrag : undefined}
-            onSelect={onRowSelect}
-            onStartRename={onRowStartRename}
-            onRenameDone={onRowRenameDone}
-            onHover={onRowHover}
-            onOpenMenu={onRowOpenMenu}
-            onContextMenu={onRowContextMenu}
-            onKeyDown={onRowKeyDownStable}
-          />
-        ))}
-      </AnimatePresence>
-    );
+    const draggable = reorderable || Boolean(paneWorkspace);
+    const hasPreview = section.kind === "folder" && section.previewLimit !== undefined;
+    const rows = items.map((item, index) => (
+      <ThreadRow
+        key={item.id}
+        item={item}
+        sectionKey={sectionKey}
+        index={index}
+        active={item.id === activeId}
+        paneShown={Boolean(paneMap?.some((cell) => cell.threadId === item.id && !cell.active))}
+        paneMap={paneMap}
+        variant={isActivity ? "activity" : "default"}
+        indent={indent}
+        clockLabel={rowClockLabel(item, nowMs)}
+        menuOpen={menu?.key === `item:${sectionKey}:${item.id}`}
+        selected={selectedIds.has(item.id)}
+        jumpHint={jumpHints?.get(item.id)}
+        renaming={renamingId === item.id}
+        dragging={draggedItem?.itemId === item.id && draggedItem.sectionKey === sectionKey}
+        dragOver={dragOverItem?.itemId === item.id && dragOverItem.sectionKey === sectionKey && draggedItem?.sectionKey === sectionKey && draggedItem.itemId !== item.id}
+        reduced={reduced}
+        suppressEnter={suppressEnter || hasPreview}
+        didDragRef={didDragRef}
+        drag={draggable ? itemDrag : undefined}
+        onSelect={onRowSelect}
+        onStartRename={onRowStartRename}
+        onRenameDone={onRowRenameDone}
+        onHover={onRowHover}
+        onOpenMenu={onRowOpenMenu}
+        onContextMenu={onRowContextMenu}
+        onKeyDown={onRowKeyDownStable}
+      />
+    ));
+    return hasPreview ? rows : <AnimatePresence initial={false}>{rows}</AnimatePresence>;
   };
 
   const previewItems = (section: NavSection, sectionKey: string) => {
@@ -1119,6 +1269,7 @@ export const SidebarNav = memo(function SidebarNav({
       draggedItem, dragOverItem, draggedSection === sectionKey, dragOverSection === sectionKey,
       preview.overflow, preview.expanded, preview.limit, suppressEnter,
       projectIcon, projectOpenIcon, newThreadInProjectLabel,
+      paneMap, Boolean(onOpenInSplit), Boolean(paneWorkspace),
       preview.items.some((item) => item.id === activeId) ? activeId : null,
       ...preview.items,
       ...preview.items.map((item) => rowClockLabel(item, nowMs)),
@@ -1344,7 +1495,7 @@ export const SidebarNav = memo(function SidebarNav({
         <button type="button" onClick={onNewChat} data-cx-new-chat="" data-testid="sidebar-new-chat" className="cx-sb-new group/new">
           <Icon name="edit" size={16} />
           <span className="flex-1 text-left">{labels?.newThread ?? "新对话"}</span>
-          <span aria-hidden="true" className="text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.newChat).join("")}</span>
+          <span aria-hidden="true" className="cx-sb-new-kbd text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.newChat).join("")}</span>
         </button>
         <div className="flex items-center gap-1">
           {onOpenSearch ? (
@@ -1358,7 +1509,7 @@ export const SidebarNav = memo(function SidebarNav({
             >
               <Icon name="search" size={16} className="shrink-0" />
               <span className="min-w-0 flex-1 truncate text-left">{labels?.search ?? "搜索对话"}</span>
-              <span aria-hidden="true" className="text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.search).join("")}</span>
+              <kbd aria-hidden="true" className="font-cx-sans text-cx-2xs tracking-wide text-cx-fg-4">{splitShortcut(shortcuts.search).join("")}</kbd>
             </button>
           ) : <span className="min-w-0 flex-1" />}
           {onToggleActivityView ? (

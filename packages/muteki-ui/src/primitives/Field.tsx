@@ -99,10 +99,11 @@ export interface TextFieldProps extends InputProps {
   description?: ReactNode;
   error?: ReactNode;
   labelHint?: ReactNode;
+  reserveMessageSpace?: boolean;
   containerClassName?: string;
 }
 
-export function TextField({ label, description, error, labelHint, containerClassName, id, ...rest }: TextFieldProps) {
+export function TextField({ label, description, error, labelHint, reserveMessageSpace, containerClassName, id, ...rest }: TextFieldProps) {
   const autoId = useId();
   const inputId = id ?? autoId;
   return (
@@ -110,9 +111,11 @@ export function TextField({ label, description, error, labelHint, containerClass
       {label ? <Label htmlFor={inputId} hint={labelHint}>{label}</Label> : null}
       <Input id={inputId} invalid={Boolean(error) || rest.invalid} {...rest} />
       {error ? (
-        <p role="alert" className="mt-1.5 text-cx-xs text-cx-danger">{error}</p>
+        <p role="alert" className="mt-1.5 min-h-4 text-cx-xs leading-4 text-cx-danger">{error}</p>
       ) : description ? (
-        <p className="mt-1.5 text-cx-xs leading-4 text-cx-fg-4">{description}</p>
+        <p className="mt-1.5 min-h-4 text-cx-xs leading-4 text-cx-fg-4">{description}</p>
+      ) : reserveMessageSpace ? (
+        <p aria-hidden="true" className="mt-1.5 min-h-4 text-cx-xs leading-4">&nbsp;</p>
       ) : null}
     </div>
   );

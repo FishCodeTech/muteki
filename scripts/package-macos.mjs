@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { chmod, copyFile, cp, mkdir, readFile, rename, rm, writeFile, access } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { buildFrontend, cargo } from './build-steps.mjs';
+import { buildFrontend, cargo, cursorSdkWorker, ensureCursorSdkWorker } from './build-steps.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const args = new Set();
 const values = {};
@@ -88,6 +88,48 @@ async function exists(file) {
   return access(file).then(() => true, () => false);
 }
 
+async function isMachOFile(filePath) {
+  const handle = await open(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(8);
+    const { bytesRead } = await handle.read(buf, 0, 8, 0);
+    if (bytesRead < 4) return false;
+    const magic = buf.readUInt32BE(0);
+    if ([0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe].includes(magic)) return true;
+    if (magic === 0xcafebabe && bytesRead >= 8) {
+      const nfatArch = buf.readUInt32BE(4);
+      return nfatArch >= 1 && nfatArch <= 16;
+    }
+    if (magic === 0xbebafeca && bytesRead >= 8) {
+      const nfatArch = buf.readUInt32LE(4);
+      return nfatArch >= 1 && nfatArch <= 16;
+    }
+    return false;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function findMachOBinaries(dir) {
+  const results = [];
+  async function walk(current) {
+    const entries = await readdir(current);
+    entries.sort();
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry);
+      const st = await lstat(fullPath);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await walk(fullPath);
+      } else if (st.isFile() && await isMachOFile(fullPath)) {
+        results.push(fullPath);
+      }
+    }
+  }
+  await walk(dir);
+  return results;
+}
+
 try {
   const crateVersion = /^version\s*=\s*"([^"]+)"/m.exec(await readFile(path.join(root, 'crates/desktop/Cargo.toml'), 'utf8'))?.[1];
   const version = values['--version'] || crateVersion;
@@ -97,6 +139,7 @@ try {
     const builds = await Promise.allSettled([
       cargo(['build', '-p', 'muteki-desktop', '-p', 'muteki-server', ...cargoProfile], { ...process.env, MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET || '14.0' }),
       buildFrontend({ outDir: frontendDist }),
+      ensureCursorSdkWorker(),
     ]);
     const failed = builds.find(build => build.status === 'rejected');
     if (failed) throw failed.reason;
@@ -104,6 +147,9 @@ try {
   const builtFrontend = path.join(frontend, frontendDist);
   if (!(await exists(path.join(builtFrontend, 'index.html'))) || !(await exists(path.join(builtFrontend, 'assets')))) {
     throw new Error(`Cannot find built Vite frontend (index.html and assets) under ${builtFrontend}`);
+  }
+  if (!(await exists(path.join(cursorSdkWorker, 'src/worker.mjs'))) || !(await exists(path.join(cursorSdkWorker, 'node_modules/@cursor/sdk/.muteki-patched.json')))) {
+    throw new Error(`Cannot find patched Cursor SDK worker under ${cursorSdkWorker}. Run without --skip-build.`);
   }
   await rm(staging, { recursive: true, force: true });
   const macos = path.join(staging, 'Contents/MacOS');
@@ -167,8 +213,17 @@ try {
 `);
   run('plutil', ['-lint', path.join(staging, 'Contents/Info.plist')]);
   await mkdir(path.join(resources, 'runtime'), { recursive: true });
+  const workerBundle = path.join(resources, 'runtime/cursor-sdk-worker');
+  await mkdir(workerBundle, { recursive: true });
+  await copyFile(path.join(cursorSdkWorker, 'package.json'), path.join(workerBundle, 'package.json'));
+  for (const dirName of ['src', 'scripts', 'node_modules']) {
+    await cp(path.join(cursorSdkWorker, dirName), path.join(workerBundle, dirName), { recursive: true, dereference: false });
+  }
   await writeFile(path.join(resources, 'runtime/manifest.json'), `${JSON.stringify({ platform: 'darwin', arch, version }, null, 2)}\n`);
   const signArgs = ['--force', '--sign', signIdentity, '--timestamp=none'];
+  for (const machOFile of await findMachOBinaries(workerBundle)) {
+    run('codesign', [...signArgs, machOFile]);
+  }
   run('codesign', [...signArgs, '--identifier', `${bundleId}.server`, path.join(macos, 'muteki-server')]);
   run('codesign', [...signArgs, '--identifier', bundleId, staging]);
   run('codesign', ['--verify', '--deep', '--strict', staging]);

@@ -7,12 +7,13 @@
 
 use super::{
     RuntimeError,
-    descriptors::{EngineDescriptor, NativeTransport},
+    descriptors::{CustomTransport, EngineDescriptor, NativeTransport},
 };
-use agent::{CatalogRefresh, LaunchEnv, ModelSpec, OptionDescriptor, OptionSelection, ProviderKind};
+use agent::{CatalogRefresh, LaunchEnv, ModelSpec, OptionDescriptor, OptionSelection, ProviderKind, SelectOption};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::{path::Path, sync::LazyLock, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, path::Path, sync::{LazyLock, Mutex, OnceLock}, time::{Duration, Instant}};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -815,6 +816,250 @@ async fn acp_catalog(engine: &EngineDescriptor, binary: &Path, mut env: LaunchEn
     result.map_err(|_| RuntimeError::retryable("model_catalog.timeout", "ACP model catalog timed out"))?
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorVariantParam {
+    pub id: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorCatalogVariant {
+    pub params: Vec<CursorVariantParam>,
+    pub is_max_mode: bool,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorCatalogModel {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub variants: Vec<CursorCatalogVariant>,
+}
+
+const CURSOR_CATALOG_CACHE_TTL: Duration = Duration::from_secs(900);
+
+fn cursor_catalog_cache() -> &'static Mutex<HashMap<String, (Vec<CursorCatalogModel>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<CursorCatalogModel>, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cursor_catalog_cache_key(base_url: &str, api_key: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let bucket = match trimmed {
+        "" | "https://api.cursor.com" | "https://api2.cursor.sh" => "default",
+        other => other,
+    };
+    let mut digest = Sha256::new();
+    digest.update(api_key.as_bytes());
+    format!("{bucket}|{:x}", digest.finalize())
+}
+
+pub fn cached_cursor_sdk_models(base_url: &str, api_key: &str) -> Vec<CursorCatalogModel> {
+    let key = cursor_catalog_cache_key(base_url, api_key);
+    let Ok(cache) = cursor_catalog_cache().lock() else {
+        return Vec::new();
+    };
+    cache
+        .get(&key)
+        .filter(|(_, at)| at.elapsed() < CURSOR_CATALOG_CACHE_TTL)
+        .map(|(models, _)| models.clone())
+        .unwrap_or_default()
+}
+
+fn cursor_rest_base_url(env: &LaunchEnv) -> String {
+    for (k, v) in env.env.iter().rev() {
+        if matches!(k.as_str(), "CURSOR_BACKEND_URL" | "CURSOR_ENDPOINT" | "CURSOR_API_BASE_URL")
+            && !v.trim().is_empty()
+        {
+            return v.trim().trim_end_matches('/').to_owned();
+        }
+    }
+    crate::shell_env::var("CURSOR_BACKEND_URL")
+        .or_else(|| crate::shell_env::var("CURSOR_ENDPOINT"))
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.cursor.com".to_owned())
+}
+
+fn parse_cursor_sdk_payload(text: &str) -> Result<(Vec<Value>, Vec<CursorCatalogModel>), String> {
+    let payload: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let items = payload["items"]
+        .as_array()
+        .ok_or_else(|| "Cursor /v1/models 响应缺少 items 数组".to_owned())?;
+    let mut rows = Vec::new();
+    let mut meta = Vec::new();
+    for item in items {
+        let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let display_name = item["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let aliases: Vec<String> = item["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect();
+        let variants: Vec<CursorCatalogVariant> = item["variants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|variant| CursorCatalogVariant {
+                params: variant["params"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| {
+                        let pid = p["id"].as_str()?.trim().to_owned();
+                        let val = p["value"].as_str()?.trim().to_owned();
+                        (!pid.is_empty()).then_some(CursorVariantParam { id: pid, value: val })
+                    })
+                    .collect(),
+                is_max_mode: variant["isMaxMode"].as_bool() == Some(true),
+                is_default: variant["isDefault"].as_bool() == Some(true),
+            })
+            .collect();
+        let default_variant = variants.iter().find(|v| v.is_default);
+        let mut options = Vec::new();
+        for param in item["parameters"].as_array().into_iter().flatten() {
+            let Some(param_id) = param["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let param_label = param["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(param_id)
+                .to_owned();
+            let select_options: Vec<SelectOption> = param["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|choice| {
+                    let val = choice["value"].as_str()?.trim().to_owned();
+                    if val.is_empty() {
+                        return None;
+                    }
+                    let label = choice["displayName"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&val)
+                        .to_owned();
+                    Some(SelectOption {
+                        value: val,
+                        label,
+                        description: None,
+                        unavailable: None,
+                    })
+                })
+                .collect();
+            if select_options.is_empty() {
+                continue;
+            }
+            let default_value = default_variant
+                .and_then(|v| {
+                    v.params
+                        .iter()
+                        .find(|p| p.id == param_id)
+                        .map(|p| p.value.clone())
+                })
+                .filter(|d| select_options.iter().any(|o| &o.value == d))
+                .or_else(|| {
+                    (param_id == "fast")
+                        .then(|| "false".to_owned())
+                        .filter(|d| select_options.iter().any(|o| &o.value == d))
+                })
+                .or_else(|| select_options.first().map(|o| o.value.clone()));
+            options.push(OptionDescriptor::Select {
+                id: format!("{CONFIG_OPTION_PREFIX}{param_id}"),
+                label: param_label,
+                options: select_options,
+                default_value,
+                role: agent::OptionRole::Model,
+                apply: agent::ApplyTiming::Live,
+                recommended: None,
+                permissive: None,
+            });
+        }
+        let is_default = id == "default" || id == "auto";
+        let spec = ModelSpec {
+            id: id.to_owned(),
+            display_name: display_name.to_owned(),
+            is_default,
+            options,
+        };
+        rows.extend(configured_rows(&spec, "cursor.sdk.models", true));
+        meta.push(CursorCatalogModel {
+            id: id.to_owned(),
+            aliases,
+            variants,
+        });
+    }
+    Ok((rows, meta))
+}
+
+#[cfg(test)]
+fn parse_cursor_sdk_models(text: &str) -> Result<Vec<Value>, String> {
+    parse_cursor_sdk_payload(text).map(|(rows, _)| rows)
+}
+
+async fn cursor_sdk_catalog(env: &LaunchEnv) -> Result<Vec<Value>, RuntimeError> {
+    let api_key = super::native_drivers::resolve_sdk_api_key(
+        "",
+        &env.env,
+        env.home.as_deref(),
+    )
+    .ok_or_else(|| {
+        RuntimeError::new(
+            "model_catalog.unauthenticated",
+            "cursor.sdk 刷新模型目录需要 CURSOR_API_KEY（请在凭据管理中配置 API Key 或登录 Cursor SDK）",
+        )
+    })?;
+    let base_url = cursor_rest_base_url(env);
+    let url = format!("{base_url}/v1/models");
+    let client = crate::network_proxy::http_client_builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| RuntimeError::retryable("model_catalog.request_failed", e.to_string()))?;
+    let response = client
+        .get(&url)
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .map_err(|e| RuntimeError::retryable("model_catalog.request_failed", e.to_string()))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| RuntimeError::retryable("model_catalog.request_failed", e.to_string()))?;
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(RuntimeError::new(
+            "model_catalog.unauthenticated",
+            format!("Cursor /v1/models 认证失败（HTTP {}）", status.as_u16()),
+        ));
+    }
+    if !status.is_success() {
+        return Err(RuntimeError::retryable(
+            "model_catalog.request_failed",
+            format!("Cursor /v1/models 返回 HTTP {}", status.as_u16()),
+        ));
+    }
+    let (rows, meta) = parse_cursor_sdk_payload(&body)
+        .map_err(|e| RuntimeError::new("model_catalog.invalid_response", e))?;
+    if let Ok(mut cache) = cursor_catalog_cache().lock() {
+        cache.insert(cursor_catalog_cache_key(&base_url, &api_key), (meta, Instant::now()));
+    }
+    if rows.is_empty() {
+        return Err(RuntimeError::new("model_catalog.empty", "Cursor 没有返回任何模型"));
+    }
+    Ok(rows)
+}
+
 /// Every model `engine` offers under `env`, in the engine's own order.
 pub async fn list(
     engine: &EngineDescriptor,
@@ -823,13 +1068,16 @@ pub async fn list(
     mut env: LaunchEnv,
     cache_dir: &Path,
 ) -> Result<Vec<Value>, RuntimeError> {
+    if native == NativeTransport::Custom(CustomTransport::CursorSdk) {
+        return cursor_sdk_catalog(&env).await;
+    }
     if !env.env.iter().any(|(key, _)| key == "PATH") {
         env.env.push(("PATH".into(), super::binaries::launch_path(binary)?));
     }
     if engine.public()["models"]["method"] == "acp" {
         return acp_catalog(engine, binary, env).await;
     }
-    if native == NativeTransport::Custom(super::descriptors::CustomTransport::OpenCodeV2) {
+    if native == NativeTransport::Custom(CustomTransport::OpenCodeV2) {
         return super::native_drivers::list_opencode_v2(binary, &env).await;
     }
     let provider = match native {
@@ -904,6 +1152,24 @@ mod tests {
         assert_eq!(cursor[1]["id"], "b");
         assert_eq!(cursor[0]["variant"]["parameters"]["effort"], "High");
         assert_eq!(cursor[1]["variant"]["parameters"]["effort"], "Low");
+        let sdk_rows = parse_cursor_sdk_models(r#"{"items":[{"id":"claude-sonnet-4-6","displayName":"Claude Sonnet 4.6","aliases":["sonnet-4.6"],"parameters":[{"id":"effort","displayName":"Effort","values":[{"value":"medium","displayName":"Medium"},{"value":"high","displayName":"High"}]},{"id":"thinking","displayName":"Thinking","values":[{"value":"false","displayName":"No Thinking"},{"value":"true","displayName":"Thinking"}]}],"variants":[{"params":[{"id":"effort","value":"medium"},{"id":"thinking","value":"true"}],"displayName":"Default","isDefault":true,"isMaxMode":false},{"params":[{"id":"effort","value":"high"},{"id":"thinking","value":"true"}],"displayName":"High","isDefault":false,"isMaxMode":true}]}]}"#).unwrap();
+        assert_eq!(sdk_rows.len(), 4);
+        assert!(sdk_rows.iter().any(|r| r["id"] == "claude-sonnet-4-6" && r["variant"]["default"] == true));
+        assert!(sdk_rows.iter().any(|r| r["id"] == "claude-sonnet-4-6[effort=high,thinking=true]"));
+        assert_eq!(
+            cursor_catalog_cache_key("https://api.cursor.com/", "k-test"),
+            cursor_catalog_cache_key("https://api2.cursor.sh", "k-test"),
+        );
+        if let Ok(mut cache) = cursor_catalog_cache().lock() {
+            let (_, meta) = parse_cursor_sdk_payload(r#"{"items":[{"id":"test-cache-model","displayName":"Test","variants":[{"params":[],"isMaxMode":true,"isDefault":true}]}]}"#).unwrap();
+            cache.insert(cursor_catalog_cache_key("https://api.cursor.com", "k-test-cache"), (meta, Instant::now()));
+        }
+        let cached = cached_cursor_sdk_models("https://api2.cursor.sh", "k-test-cache");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].id, "test-cache-model");
+        if let Ok(mut cache) = cursor_catalog_cache().lock() {
+            cache.remove(&cursor_catalog_cache_key("https://api.cursor.com", "k-test-cache"));
+        }
     }
 
     #[test]

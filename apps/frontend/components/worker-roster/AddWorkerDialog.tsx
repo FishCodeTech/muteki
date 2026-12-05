@@ -3,7 +3,7 @@
 import { useId, useMemo, useState } from "react";
 import { EngineLogo } from "@/components/EngineLogo";
 import {
-  Badge, Button, Callout, Checkbox, Collapse, Dialog, EmptyState, Input, Label, OptionList,
+  ActionSwapLabel, Badge, Button, Callout, Checkbox, Collapse, Dialog, EmptyState, Input, Label, OptionList,
   ScrollArea, SearchInput, Select, Spinner, useListKeyboard, type ListOption,
 } from "@muteki/ui";
 import { copyToClipboard } from "@/lib/clipboard";
@@ -217,7 +217,7 @@ export function AddWorkerDialog({
                             }
                           })}
                         >
-                          {copiedCmd ? "已复制" : "复制升级命令"}
+                          <ActionSwapLabel active={copiedCmd} idle="复制升级命令" activeLabel="已复制" />
                         </Button>
                       </div>
                     ) : null}

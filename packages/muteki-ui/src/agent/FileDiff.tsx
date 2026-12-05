@@ -46,6 +46,19 @@ export interface FileDiffProps {
   className?: string;
 }
 
+function middleTruncatePath(path: string, maxChars = 64): string {
+  if (path.length <= maxChars) return path;
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (slash > 0 && path.length - slash <= Math.floor(maxChars * 0.65)) {
+    const tail = path.slice(slash);
+    const headLen = Math.max(8, maxChars - tail.length - 1);
+    return `${path.slice(0, headLen)}…${tail}`;
+  }
+  const tailLen = Math.floor(maxChars * 0.45);
+  const headLen = Math.max(8, maxChars - tailLen - 1);
+  return `${path.slice(0, headLen)}…${path.slice(-tailLen)}`;
+}
+
 export function FileDiff({
   file,
   label,
@@ -76,6 +89,13 @@ export function FileDiff({
   const streaming = status === "streaming";
   const additions = lines.filter((line) => line.type === "added").length;
   const deletions = lines.filter((line) => line.type === "removed").length;
+  const maxLineNumber = lines.reduce(
+    (max, line) => Math.max(max, line.oldLine ?? 0, line.newLine ?? 0),
+    0,
+  );
+  const gutterCh = Math.max(3, String(maxLineNumber || 1).length + 1);
+  const fileTitle = typeof file === "string" ? file : undefined;
+  const displayFile = typeof file === "string" ? middleTruncatePath(file) : file;
   const canCopy = Boolean(copyText || onCopy);
   const code = lines.map((line) => line.content).join("\n");
   const tokens = useAgentCodeTokens(code, language);
@@ -154,8 +174,8 @@ export function FileDiff({
       >
         <Icon name="fileCode" size={16} className="shrink-0 text-cx-fg-3" />
         {label ? <span className="shrink-0 font-medium text-cx-fg/90">{label}</span> : null}
-        <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg/80">
-          {file}
+        <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg/80" title={fileTitle}>
+          {displayFile}
         </span>
         <DiffStat additions={additions} deletions={deletions} className="shrink-0" />
         <span className="grid size-4 shrink-0 place-items-center text-cx-fg-3/60">
@@ -194,8 +214,9 @@ export function FileDiff({
                   return (
                     <div
                       key={line.id}
+                      style={{ gridTemplateColumns: `${gutterCh}ch ${gutterCh}ch 1rem minmax(0, 1fr)` }}
                       className={cn(
-                        "grid grid-cols-[2.25rem_2.25rem_1rem_minmax(0,1fr)]",
+                        "grid",
                         type === "added" && "bg-cx-add-bg",
                         type === "removed" && "bg-cx-del-bg",
                       )}

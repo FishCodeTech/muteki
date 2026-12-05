@@ -865,7 +865,7 @@ button.rt-chev:hover {
   background: color-mix(in srgb, var(--bc) var(--rt-mix), var(--panel));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bc) 30%, transparent);
   overflow: hidden;
-  transition: background-color 300ms ease, box-shadow 300ms ease;
+  transition: background-color 180ms var(--cx-ease-out), box-shadow 180ms var(--cx-ease-out);
 }
 .rt-bar:not([data-point]) {
   width: 100%;

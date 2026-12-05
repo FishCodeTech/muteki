@@ -70,6 +70,27 @@ fn run_prop<S: Strategy>(
         .map_err(|err| format!("FAIL  [rust-prop] {name}: {err}"))
 }
 
+fn run_once(
+    name: &'static str,
+    test: impl FnOnce() -> Result<(), TestCaseError>,
+) -> Result<(), String> {
+    match test() {
+        Ok(()) => {
+            println!("PASS  [rust-prop] {name} (1 case)");
+            Ok(())
+        }
+        Err(err) => Err(format!("FAIL  [rust-prop] {name}: {err}")),
+    }
+}
+
+fn reset_case_dir(path: &std::path::Path) -> Result<std::path::PathBuf, TestCaseError> {
+    if path.exists() {
+        std::fs::remove_dir_all(path).map_err(|e| TestCaseError::fail(e.to_string()))?;
+    }
+    std::fs::create_dir_all(path).map_err(|e| TestCaseError::fail(e.to_string()))?;
+    Ok(path.to_path_buf())
+}
+
 fn safe_text_strategy() -> impl Strategy<Value = String> {
     proptest::collection::vec(
         prop_oneof![
@@ -115,6 +136,15 @@ fn json_value_strategy() -> impl Strategy<Value = Value> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().len() > 1 {
+        eprintln!("muteki-verify-props does not accept subcommands");
+        return ExitCode::FAILURE;
+    }
+    let prop_root = tempfile::tempdir().expect("tempdir for verify_props root");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio multi_thread runtime");
     let mut errors = Vec::new();
 
     let res = run_prop(
@@ -207,8 +237,8 @@ fn main() -> ExitCode {
             safe_text_strategy(),
         ),
         |(name, bytes, message_text)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let cwd_canon = dir.path().canonicalize().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let dir = reset_case_dir(&prop_root.path().join("attachment_delivery"))?;
+            let cwd_canon = dir.canonicalize().map_err(|e| TestCaseError::fail(e.to_string()))?;
             let att_root = cwd_canon.join(".muteki").join("attachments");
             let id = uuid::Uuid::new_v4().to_string();
             let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -220,7 +250,7 @@ fn main() -> ExitCode {
                 "sha256": digest,
             });
 
-            let (attachments, delivery) = attachment_delivery::prepare(dir.path(), vec![(meta.clone(), bytes.clone())], false)
+            let (attachments, delivery) = attachment_delivery::prepare(&dir, vec![(meta.clone(), bytes.clone())], false)
                 .map_err(|e| TestCaseError::fail(format!("prepare failed: {e}")))?;
 
             prop_assert_eq!(attachments.len(), 1);
@@ -239,11 +269,11 @@ fn main() -> ExitCode {
             let mut bad_digest = meta.clone();
             bad_digest["sha256"] = json!("0".repeat(64));
             if digest != "0".repeat(64) {
-                prop_assert!(attachment_delivery::prepare(dir.path(), vec![(bad_digest, bytes.clone())], false).is_err());
+                prop_assert!(attachment_delivery::prepare(&dir, vec![(bad_digest, bytes.clone())], false).is_err());
             }
             let mut bad_size = meta;
             bad_size["size"] = json!(bytes.len() + 1);
-            prop_assert!(attachment_delivery::prepare(dir.path(), vec![(bad_size, bytes)], false).is_err());
+            prop_assert!(attachment_delivery::prepare(&dir, vec![(bad_size, bytes)], false).is_err());
 
             let msg = json!({
                 "message_id": "m1",
@@ -590,7 +620,7 @@ fn main() -> ExitCode {
         "step_tracker_syncs_live_claimed_running",
         (1u64..1000u64, any::<bool>(), "[a-z][a-z0-9-]{2,12}"),
         |(claim_seq, concluded, worker_name)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let dir = reset_case_dir(&prop_root.path().join("step_tracker"))?;
             let mut snapshot = json!({
                 "open_steps": [{
                     "id": "step_001",
@@ -624,7 +654,7 @@ fn main() -> ExitCode {
             }
             muteki_server::runs::apply_step_tracker_from_events(
                 &mut snapshot,
-                dir.path(),
+                &dir,
                 &events,
             );
             let step = &snapshot["open_steps"][0];
@@ -665,8 +695,7 @@ fn main() -> ExitCode {
                 .ok_or_else(|| TestCaseError::fail("expected plain title"))?;
             prop_assert!(truncated.chars().count() <= 80);
 
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = muteki_server::store::Store::open(dir.path().join("muteki.sqlite"))
+            let store = muteki_server::store::Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let state = muteki_server::AppState::new(store);
             state
@@ -723,8 +752,8 @@ fn main() -> ExitCode {
         "worker_plugin_staging_idempotent",
         "[a-z][a-z0-9-]{2,10}",
         |skill_slug| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let pkg_dir = dir.path().join("pkg");
+            let dir = reset_case_dir(&prop_root.path().join("worker_plugin_staging"))?;
+            let pkg_dir = dir.join("pkg");
             let skill_dir = pkg_dir.join("skills").join(&skill_slug);
             std::fs::create_dir_all(&skill_dir).map_err(|e| TestCaseError::fail(e.to_string()))?;
             std::fs::write(
@@ -743,7 +772,7 @@ fn main() -> ExitCode {
             )
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
-            let registry = muteki_server::plugins::Registry::open(&dir.path().join("chat-plugins"))
+            let registry = muteki_server::plugins::Registry::open(&dir.join("chat-plugins"))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let installed = registry
                 .install(
@@ -758,7 +787,7 @@ fn main() -> ExitCode {
                 .update(pkg_id, Some(true), false, None, "", Some(&json!(["ctf"])))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
-            let worker_ws = dir.path().join("worker-ws");
+            let worker_ws = dir.join("worker-ws");
             std::fs::create_dir_all(&worker_ws).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let first = registry
                 .stage_worker_assets(&worker_ws, "pi", "ctf")
@@ -923,8 +952,8 @@ fn main() -> ExitCode {
         "local_pi_session_file_uses_latest_step_context_not_sum",
         proptest::collection::vec((100u64..50_000u64, 10u64..10_000u64), 2..6),
         |steps| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let path = dir.path().join("session.jsonl");
+            let dir = reset_case_dir(&prop_root.path().join("local_pi_session"))?;
+            let path = dir.join("session.jsonl");
             let mut lines = String::new();
             let mut last_total = 0u64;
             for (inp, out) in &steps {
@@ -1071,8 +1100,11 @@ fn main() -> ExitCode {
             10usize..240usize,
         ),
         |(secret_suffix, input_tokens, output_tokens, extra_chars)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("muteki.sqlite"))
+            let dir = reset_case_dir(&prop_root.path().join("src_debug_logs"))?;
+            let store = Store::open(":memory:")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(&dir))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let secret_bearer = format!("br_{secret_suffix}");
@@ -1336,24 +1368,24 @@ fn main() -> ExitCode {
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             std::fs::write(
-                dir.path().join("desktop-startup.log"),
+                dir.join("desktop-startup.log"),
                 format!("boot ok\nAuthorization: Bearer {secret_bearer}\nkey={secret_sk}\ntoken={secret_ghp}\n"),
             )
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
-            std::fs::create_dir_all(dir.path().join("runner"))
+            std::fs::create_dir_all(dir.join("runner"))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             std::fs::write(
-                dir.path().join("runner/runner.log"),
+                dir.join("runner/runner.log"),
                 format!("proxy=https://alice:{secret_pass}@example.com/path\n"),
             )
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             prop_assert!(matches!(
-                build_debug_archive(&store, Some(dir.path()), "nonexistent-task"),
+                build_debug_archive(&store, Some(&dir), "nonexistent-task"),
                 Err(DebugExportError::NotFound(_))
             ));
 
-            let archive = build_debug_archive(&store, Some(dir.path()), "task-a")
+            let archive = build_debug_archive(&store, Some(&dir), "task-a")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&archive.bytes));
@@ -1474,8 +1506,7 @@ fn main() -> ExitCode {
         "src_debug_archive_omits_streaming_deltas_and_caps_event_payloads",
         (1usize..=4, 1usize..=4, 1usize..=4, 9000usize..=11000),
         |(msg_deltas, partial_reasonings, agent_deltas, big_len)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(&dir.path().join("state.db"))
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             store
                 .put(
@@ -1644,8 +1675,8 @@ fn main() -> ExitCode {
             "[a-zA-Z0-9 _-]{1,40}",
         ),
         |(name, card_v1, card_v2)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let work = dir.path().join("work");
+            let dir = reset_case_dir(&prop_root.path().join("local_pi_brief"))?;
+            let work = dir.join("work");
             std::fs::create_dir_all(&work).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let run_doc = json!({
                 "name": name,
@@ -1655,15 +1686,15 @@ fn main() -> ExitCode {
                 "target": "http://127.0.0.1:8080",
             });
             let before =
-                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, &dir);
             std::fs::write(work.join("STATE_CARD.md"), &card_v1)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let after_v1 =
-                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, &dir);
             std::fs::write(work.join("STATE_CARD.md"), &card_v2)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let after_v2 =
-                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, dir.path());
+                muteki_server::runs::local_pi::build_stable_challenge_brief(&run_doc, &dir);
             prop_assert_eq!(&before, &after_v1);
             prop_assert_eq!(&before, &after_v2);
             prop_assert!(!before.contains("STATE_CARD.md"));
@@ -1705,8 +1736,8 @@ fn main() -> ExitCode {
         ("[a-z][a-z0-9_-]{2,10}", "[a-z][a-z0-9_-]{2,10}"),
         |(read_name, hidden_name)| {
             prop_assume!(read_name != hidden_name);
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let outside = dir.path().join("outside");
+            let dir = reset_case_dir(&prop_root.path().join("workspace_preview"))?;
+            let outside = dir.join("outside");
             std::fs::create_dir_all(&outside).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let read_file = outside.join(format!("{read_name}.txt"));
             let hidden_file = outside.join(format!("{hidden_name}.txt"));
@@ -1724,7 +1755,10 @@ fn main() -> ExitCode {
             let read_canonical = canonical(&read_file)?;
             let hidden_canonical = canonical(&hidden_file)?;
 
-            let store = Store::open(dir.path().join("muteki.sqlite"))
+            let store = Store::open(":memory:")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(&dir))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let tool_event = |eid: &str, seq: u64, input: &std::path::Path, resources: Value| {
                 json!({
@@ -1992,8 +2026,7 @@ fn main() -> ExitCode {
             prop::bool::ANY,
         ),
         |((family, expect_vision), tag, catalog_ctx, override_text_only)| {
-            let tmp = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(tmp.path().join("state.sqlite"))
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let account_id = "acct-ollama-prop";
             let model_id = format!("{family}{tag}");
@@ -2064,8 +2097,7 @@ fn main() -> ExitCode {
             any::<bool>(),
         ),
         |(live_tag, dead_tag, lifecycle_state, compact)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("muteki.sqlite"))
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let live_task_id = format!("task-live-{live_tag}");
@@ -2209,8 +2241,11 @@ fn main() -> ExitCode {
         ("[a-z0-9]{2,6}", "[a-z0-9]{2,6}"),
         |(tag1, tag2)| {
             let suffix = format!("{tag1}-{tag2}");
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("muteki.sqlite"))
+            let dir = reset_case_dir(&prop_root.path().join("src_project_isolation"))?;
+            let store = Store::open(":memory:")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(&dir))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let proj1 = format!("proj1-{suffix}");
@@ -2667,20 +2702,16 @@ fn main() -> ExitCode {
         errors.push(e);
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime for verify_props");
     let res = run_prop(
         "legacy_grants_and_surrounding_control_isolation",
         ("[a-z0-9]{2,6}", "[a-z0-9]{2,6}"),
         |(tag1, tag2)| {
             let suffix = format!("{tag1}-{tag2}");
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("muteki.sqlite"))
+            let dir = reset_case_dir(&prop_root.path().join("legacy_grants_isolation"))?;
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             store
-                .put("system", "state_dir", &json!(dir.path()))
+                .put("system", "state_dir", &json!(&dir))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let proj1 = format!("proj1-{suffix}");
@@ -3510,18 +3541,15 @@ fn main() -> ExitCode {
         errors.push(e);
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio multi_thread runtime");
-
-    let channel_dir = tempfile::tempdir().expect("tempdir for channel engine prop");
+    let channel_dir = prop_root.path().join("channel_engine");
+    std::fs::create_dir_all(&channel_dir).expect("create channel_dir");
     let control_token = "a".repeat(64);
     let engine = rt
         .block_on(HeadlessEngine::boot(EngineConfig {
-            state_dir: channel_dir.path().to_path_buf(),
+            state_dir: channel_dir.clone(),
             managed_desktop: true,
             desktop_control_token: Some(control_token),
+            disable_local_runner: true,
             ..Default::default()
         }))
         .expect("boot HeadlessEngine");
@@ -3630,7 +3658,7 @@ fn main() -> ExitCode {
     }
 
     let (tls_client, quic_client, ws_client, cert_fp, tls_addr, quic_addr) = rt.block_on(async {
-        let cert_dir = channel_dir.path().join("prop-tls");
+        let cert_dir = channel_dir.join("prop-tls");
         let material = load_or_generate_cert(&cert_dir, &[]).expect("prop cert");
         let tls_listener = muteki_channel::TlsChannelListener::bind(
             "127.0.0.1:0".parse().unwrap(),
@@ -3848,12 +3876,11 @@ fn main() -> ExitCode {
         "src_dynamic_delta_lossless_and_redacted",
         proptest::collection::vec(proptest::char::range('a', 'z'), 4200..4500),
         |chars| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let dir = reset_case_dir(&prop_root.path().join("src_dynamic_delta"))?;
             let state_dir = dir
-                .path()
                 .canonicalize()
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(state_dir.join("muteki.sqlite"))
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             store
                 .put("system", "state_dir", &json!(state_dir))
@@ -3866,7 +3893,6 @@ fn main() -> ExitCode {
                 .business
                 .mark_ready(muteki_server::business::Module::Src);
             let long_text: String = chars.into_iter().collect();
-            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
             rt.block_on(async {
                 let resp = src_api::create_task(
                     axum::extract::State(state.clone()),
@@ -3921,13 +3947,11 @@ fn main() -> ExitCode {
         errors.push(e);
     }
 
-    let res = run_prop(
+    let res = run_once(
         "src_graph_and_finding_provenance_enforced",
-        Just(()),
-        |()| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        || {
+            let dir = reset_case_dir(&prop_root.path().join("src_graph_provenance"))?;
             let state_dir = dir
-                .path()
                 .canonicalize()
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let store = Store::open(state_dir.join("muteki.sqlite"))
@@ -3942,7 +3966,6 @@ fn main() -> ExitCode {
             state
                 .business
                 .mark_ready(muteki_server::business::Module::Src);
-            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
             rt.block_on(async {
                 let created_resp = src_api::create_task(
                     axum::extract::State(state.clone()),
@@ -4168,13 +4191,11 @@ fn main() -> ExitCode {
         errors.push(e);
     }
 
-    let res = run_prop(
+    let res = run_once(
         "src_proxy_bridge_strict_scope_and_header_strip",
-        Just(()),
-        |()| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        || {
+            let dir = reset_case_dir(&prop_root.path().join("src_proxy_bridge"))?;
             let state_dir = dir
-                .path()
                 .canonicalize()
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let store = Store::open(state_dir.join("muteki.sqlite"))
@@ -4189,7 +4210,6 @@ fn main() -> ExitCode {
             state
                 .business
                 .mark_ready(muteki_server::business::Module::Src);
-            let rt = tokio::runtime::Runtime::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
             rt.block_on(async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4314,8 +4334,7 @@ fn main() -> ExitCode {
             proptest::collection::vec(0u8..8, 12..140),
         ),
         |(agent_count, turns, event_kinds)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("compact-prop.sqlite"))
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let tid = "thread-prop-compact";
             let mut stream_seq = 1u64;
@@ -4518,11 +4537,11 @@ fn main() -> ExitCode {
         "run_registry_idle_handle_eviction",
         (26usize..=44, 1usize..=4),
         |(total_runs, active_subscribers)| {
-            let dir = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let store = Store::open(dir.path().join("runs-evict.sqlite"))
+            let dir = reset_case_dir(&prop_root.path().join("run_registry_eviction"))?;
+            let store = Store::open(":memory:")
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             store
-                .put("system", "state_dir", &json!(dir.path()))
+                .put("system", "state_dir", &json!(&dir))
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let state = muteki_server::AppState::new(store);
             let mut active_rxs = Vec::new();
@@ -4618,6 +4637,272 @@ fn main() -> ExitCode {
                         _ => prop_assert_eq!(&row["capability_refs"], &json!([])),
                     }
                 }
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "pricing_tier_and_variant_resolution_invariants",
+        (
+            1u64..500u64,
+            1u64..500u64,
+            1u64..500u64,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
+        |(base_in, fast_in, flex_in, long_ctx, fast_mode, has_prompt_override)| {
+            let store = Store::open(":memory:").map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let std_in_tok = (base_in as f64) * 1e-6;
+            let std_out_tok = (base_in as f64) * 4e-6;
+            let fast_in_tok = (fast_in as f64) * 1e-6;
+            let fast_out_tok = (fast_in as f64) * 4e-6;
+            let flex_in_tok = (flex_in as f64) * 1e-6;
+            let flex_out_tok = (flex_in as f64) * 4e-6;
+            let long_std_tok = std_in_tok * 2.0;
+            let long_fast_tok = fast_in_tok * 2.0;
+            store
+                .put(
+                    "pricing_live_cache",
+                    "public_model_prices",
+                    &json!({
+                        "document": {
+                            "_meta": { "schema_version": 1, "generated_at": "2026-12-04T00:00:00Z" },
+                            "gpt-6.2-sol": {
+                                "input_cost_per_token": std_in_tok,
+                                "output_cost_per_token": std_out_tok,
+                                "input_cost_per_token_priority": fast_in_tok,
+                                "output_cost_per_token_priority": fast_out_tok,
+                                "input_cost_per_token_flex": flex_in_tok,
+                                "output_cost_per_token_flex": flex_out_tok
+                            },
+                            "cursor/grok-4.7": {
+                                "input_cost_per_token": std_in_tok,
+                                "output_cost_per_token": std_out_tok,
+                                "_cursor_pricing": {
+                                    "variant": "standard",
+                                    "fast_model_id": "grok-4.7-fast",
+                                    "long_context_threshold_input_tokens": 256000,
+                                    "long_context_model_id": "grok-4.7-long"
+                                }
+                            },
+                            "cursor/grok-4.7-fast": {
+                                "input_cost_per_token": fast_in_tok,
+                                "output_cost_per_token": fast_out_tok,
+                                "_cursor_pricing": {
+                                    "variant": "fast",
+                                    "long_context_threshold_input_tokens": 256000,
+                                    "long_context_model_id": "grok-4.7-fast-long"
+                                }
+                            },
+                            "cursor/grok-4.7-long": {
+                                "input_cost_per_token": long_std_tok,
+                                "output_cost_per_token": std_out_tok * 2.0,
+                                "_cursor_pricing": {
+                                    "variant": "500k",
+                                    "fast_model_id": "grok-4.7-fast-long",
+                                    "long_context_threshold_input_tokens": 256000,
+                                    "long_context_model_id": "grok-4.7-long",
+                                    "short_context_model_id": "grok-4.7"
+                                }
+                            },
+                            "cursor/grok-4.7-fast-long": {
+                                "input_cost_per_token": long_fast_tok,
+                                "output_cost_per_token": fast_out_tok * 2.0,
+                                "_cursor_pricing": {
+                                    "variant": "500k fast",
+                                    "long_context_threshold_input_tokens": 256000,
+                                    "long_context_model_id": "grok-4.7-fast-long",
+                                    "short_context_model_id": "grok-4.7-fast"
+                                }
+                            },
+                            "gemini/gemini-4-neon": {
+                                "input_cost_per_token": std_in_tok,
+                                "output_cost_per_token": std_out_tok
+                            },
+                            "claude-fable-5-1": {
+                                "input_cost_per_token": std_in_tok,
+                                "output_cost_per_token": std_out_tok,
+                                "provider_specific_entry": {"fast": 2}
+                            },
+                            "zai/glm-5.3": {
+                                "input_cost_per_token": flex_in_tok,
+                                "output_cost_per_token": flex_out_tok
+                            }
+                        },
+                        "fetched_at": 1_800_000_000.0
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let ctx = if long_ctx { "500k" } else { "256k" };
+            let fast = if fast_mode { "true" } else { "false" };
+            let mut cursor_req = json!({
+                "engine": "cursor",
+                "model": format!("grok-4.7[context={ctx},reasoning_effort=low,fast={fast}]")
+            });
+            if has_prompt_override {
+                cursor_req["input_tokens"] = json!(100000);
+            }
+            let resolved = muteki_server::pricing_read::resolve(
+                &store,
+                &[
+                    json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "priority"}),
+                    json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "fast"}),
+                    json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "flex"}),
+                    cursor_req,
+                    json!({"engine": "agy", "model": "gemini-4-neon"}),
+                    json!({"engine": "droid", "model": "claude-fable-5.1-fast"}),
+                    json!({"engine": "droid", "model": "glm-5.3"}),
+                ],
+            )
+            .map_err(TestCaseError::fail)?;
+            let items = resolved["items"]
+                .as_array()
+                .ok_or_else(|| TestCaseError::fail("items must be array"))?;
+            prop_assert_eq!(items[0]["status"].as_str(), Some("catalog"));
+            prop_assert_eq!(&items[0]["rates"], &items[1]["rates"]);
+            prop_assert_eq!(items[2]["status"].as_str(), Some("catalog"));
+            prop_assert!((items[2]["rates"]["input"].as_f64().unwrap() - (flex_in as f64)).abs() < 1e-9);
+            prop_assert_eq!(items[3]["status"].as_str(), Some("catalog"));
+            let expect_long = !has_prompt_override && long_ctx;
+            let expected_cursor_in = match (fast_mode, expect_long) {
+                (false, false) => base_in as f64,
+                (false, true) => (base_in as f64) * 2.0,
+                (true, false) => fast_in as f64,
+                (true, true) => (fast_in as f64) * 2.0,
+            };
+            prop_assert!((items[3]["rates"]["input"].as_f64().unwrap() - expected_cursor_in).abs() < 1e-9);
+            prop_assert_eq!(items[4]["status"].as_str(), Some("catalog"));
+            prop_assert_eq!(items[5]["status"].as_str(), Some("catalog"));
+            prop_assert!((items[5]["rates"]["input"].as_f64().unwrap() - (base_in as f64) * 2.0).abs() < 1e-9);
+            prop_assert_eq!(items[6]["status"].as_str(), Some("catalog"));
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_once(
+        "server_executable_never_self_spawns_non_server_binary",
+        || {
+            let expected = if cfg!(windows) {
+                "muteki-server.exe"
+            } else {
+                "muteki-server"
+            };
+            if let Ok(resolved) = muteki_server::runtime_guardian::server_executable() {
+                prop_assert_eq!(
+                    resolved.file_name().and_then(|name| name.to_str()),
+                    Some(expected)
+                );
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "store_state_dir_falls_back_to_db_parent_not_cwd_dot_state",
+        "[a-z0-9]{2,8}",
+        |tag| {
+            let dir = reset_case_dir(&prop_root.path().join("state_dir_fallback"))?;
+            let nested = dir.join("db-slot");
+            std::fs::create_dir_all(&nested).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = Store::open(nested.join("muteki.sqlite"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "probe_tag", &json!(tag))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = muteki_server::AppState::new(store);
+            prop_assert_eq!(native_chat::state_dir(&state), nested);
+            Ok(())
+        },
+    );
+    if let Err(e) = res {
+        errors.push(e);
+    }
+
+    let res = run_prop(
+        "src_inspection_sync_is_read_only_and_idempotent_no_chmod_churn",
+        (
+            prop_oneof![Just("alpha"), Just("beta"), Just("gamma")],
+            "[a-z0-9]{3,10}",
+        ),
+        |(task_tag, thread_tag)| {
+            let dir = reset_case_dir(&prop_root.path().join("src_inspection_readonly"))?;
+            let store = Store::open(":memory:")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            store
+                .put("system", "state_dir", &json!(&dir))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let task_id = format!("src_prop_{task_tag}");
+            store
+                .put(
+                    "src_tasks",
+                    &task_id,
+                    &json!({
+                        "task_id": task_id,
+                        "title": format!("Readonly Sync Check {thread_tag}"),
+                        "lifecycle": {"state": "active"},
+                        "binding": {"task_id": task_id, "thread_id": format!("thr_{thread_tag}")}
+                    }),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let state = muteki_server::AppState::new(store);
+            let pending = src_api::sync_inspection_for_task(&state, &task_id)
+                .map_err(TestCaseError::fail)?;
+            prop_assert!(pending.is_empty());
+            prop_assert!(!dir.join("src-worker-egress").exists());
+            prop_assert!(!dir.join("src-browser").exists());
+
+            let worker_hash = format!("{:x}", Sha256::digest(format!("{task_id}:worker").as_bytes()));
+            let browser_hash = format!("{:x}", Sha256::digest(task_id.as_bytes()));
+            let worker_dir = dir
+                .join("src-worker-egress")
+                .join(format!("muteki-src-egress-{}", &worker_hash[..24]));
+            let browser_dir = dir.join("src-browser").join(&browser_hash[..24]);
+            muteki_server::private_files::ensure_dir_mode(&worker_dir, 0o2770)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            muteki_server::private_files::ensure_dir_mode(&browser_dir, 0o700)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let before_worker = std::fs::symlink_metadata(&worker_dir)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let before_browser = std::fs::symlink_metadata(&browser_dir)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let before_worker_ctime = (before_worker.ctime(), before_worker.ctime_nsec());
+                let before_browser_ctime = (before_browser.ctime(), before_browser.ctime_nsec());
+
+                muteki_server::private_files::ensure_dir_mode(&worker_dir, 0o2770)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                muteki_server::private_files::ensure_dir_mode(&browser_dir, 0o700)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let pending_again = src_api::sync_inspection_for_task(&state, &task_id)
+                    .map_err(TestCaseError::fail)?;
+                prop_assert!(pending_again.is_empty());
+
+                let after_worker = std::fs::symlink_metadata(&worker_dir)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let after_browser = std::fs::symlink_metadata(&browser_dir)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(
+                    (after_worker.ctime(), after_worker.ctime_nsec()),
+                    before_worker_ctime
+                );
+                prop_assert_eq!(
+                    (after_browser.ctime(), after_browser.ctime_nsec()),
+                    before_browser_ctime
+                );
             }
             Ok(())
         },

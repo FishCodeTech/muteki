@@ -10,7 +10,12 @@ export type PriceOverride = PriceIdentity & { rates: PriceRates };
 export type PriceReference = PriceIdentity & { reference_model: string };
 export type PricingCatalog = { catalog: { model: string; rates: PriceRates | null; tiers: string[]; status?: string }[]; overrides: PriceOverride[]; references: PriceReference[]; meta: { status?: string; source?: string; fetched_at?: number | null; message?: string } };
 const priceModel = (item: PriceIdentity) => item.model.trim().toLowerCase();
-const priceSpeed = (item: PriceIdentity) => item.speed?.trim().toLowerCase() || "standard";
+const priceSpeed = (item: PriceIdentity) => {
+  const speed = item.speed?.trim().toLowerCase() || "standard";
+  if (speed === "default") return "standard";
+  if (speed === "priority") return "fast";
+  return speed;
+};
 export const priceKey = (item: PriceIdentity) => JSON.stringify([item.engine, priceModel(item), item.credential_id || "", item.provider_id || "", priceSpeed(item)]);
 export async function pricingRequest<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await apiFetch(`/api/usage/pricing${path}`, { method, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });

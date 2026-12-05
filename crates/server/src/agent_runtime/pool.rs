@@ -453,13 +453,33 @@ impl Pool {
         }
         let attached = matches!(adapter.adapter_id.as_str(),"opencode.server" | "kimi.local_server")
             && request.env.iter().rev().find(|(key,_)|key == "MUTEKI_ADAPTER_ENDPOINT").is_some_and(|(_,value)|!value.is_empty());
-        let binary = if attached { binaries::Resolved {path:request.binary_override.clone().unwrap_or_default(),source:"external-service"} }
-            else { binaries::resolve(engine,request.binary_override.as_deref()).await? };
+        let is_cursor_sdk = matches!(native, NativeTransport::Custom(CustomTransport::CursorSdk));
+        let binary = if attached {
+            binaries::Resolved {
+                path: request.binary_override.clone().unwrap_or_default(),
+                source: "external-service",
+            }
+        } else if is_cursor_sdk {
+            let probe = native_drivers::probe_cursor_sdk(request.binary_override.as_deref()).await?;
+            binaries::Resolved {
+                path: probe.node_path,
+                source: probe.node_source,
+            }
+        } else {
+            binaries::resolve(engine, request.binary_override.as_deref()).await?
+        };
         if !attached && !request.env.iter().any(|(key, _)| key == "PATH") {
             request.env.push(("PATH".into(), binaries::launch_path(&binary.path)?));
         }
         let (native_model, model_selections) = match request.model.as_deref() {
-            Some(model) if matches!(native, NativeTransport::Provider(ProviderKind::Cursor | ProviderKind::Grok) | NativeTransport::Acp { agent_id: "cursor", .. }) => {
+            Some(model)
+                if matches!(
+                    native,
+                    NativeTransport::Provider(ProviderKind::Cursor | ProviderKind::Grok)
+                        | NativeTransport::Acp { agent_id: "cursor", .. }
+                        | NativeTransport::Custom(CustomTransport::CursorSdk)
+                ) =>
+            {
                 let (model, selections) = super::catalog::configured_model_selection(model)?;
                 (Some(model), selections)
             }
@@ -522,6 +542,25 @@ impl Pool {
                     request.resume.clone(),
                     request.instructions.clone(),
                     request.mcp_servers.clone(),
+                )
+                .await?
+            }
+            NativeTransport::Custom(CustomTransport::CursorSdk) => {
+                let mut selections = access.selections.clone();
+                selections.extend(model_selections.iter().cloned());
+                native_drivers::start_cursor_sdk(
+                    &request.thread_id,
+                    &request.cwd,
+                    native_model.clone(),
+                    &selections,
+                    &access.mode,
+                    &request.credential_id,
+                    &request.env,
+                    request.home.as_deref(),
+                    request.binary_override.as_deref(),
+                    request.resume.clone(),
+                    &request.mcp_servers,
+                    &request.extra_roots,
                 )
                 .await?
             }
@@ -751,6 +790,7 @@ impl Pool {
                     "Agent did not confirm shutdown before process teardown");
             }
         }
+        native_drivers::shutdown_cursor_sdk_workers().await;
         sessions.len()
     }
 }
@@ -771,7 +811,9 @@ pub fn supports_steering(adapter_id: &str) -> bool {
     transport(adapter_id).is_ok_and(|(_, adapter, native)| {
         adapter.capabilities.steer
             && match native {
-                NativeTransport::Custom(CustomTransport::DroidRpc | CustomTransport::KimiLocalServer)
+                NativeTransport::Custom(
+                    CustomTransport::DroidRpc | CustomTransport::KimiLocalServer | CustomTransport::CursorSdk,
+                )
                 | NativeTransport::Acp {
                     agent_id: "devin" | "agy",
                     ..
@@ -784,7 +826,12 @@ pub fn supports_steering(adapter_id: &str) -> bool {
 /// Whether the adapter's session transport can attach an HTTP or bridged MCP server.
 pub fn attaches_mcp(adapter_id: &str) -> bool {
     transport(adapter_id).is_ok_and(|(_, adapter, native)| match native {
-        NativeTransport::Custom(CustomTransport::DroidRpc | CustomTransport::OmpRpcV2 | CustomTransport::OpenCodeV2) => {
+        NativeTransport::Custom(
+            CustomTransport::DroidRpc
+            | CustomTransport::OmpRpcV2
+            | CustomTransport::OpenCodeV2
+            | CustomTransport::CursorSdk,
+        ) => {
             adapter.capability_gateway
         }
         NativeTransport::Custom(CustomTransport::KimiLocalServer) => false,
@@ -821,6 +868,7 @@ pub fn provider_of(native: NativeTransport) -> ProviderKind {
         NativeTransport::Acp { .. } => ProviderKind::Acp,
         NativeTransport::Custom(CustomTransport::OmpRpcV2) => ProviderKind::Pi,
         NativeTransport::Custom(CustomTransport::OpenCodeV2) => ProviderKind::OpenCode,
+        NativeTransport::Custom(CustomTransport::CursorSdk) => ProviderKind::Cursor,
         NativeTransport::Custom(CustomTransport::DroidRpc | CustomTransport::KimiLocalServer) => {
             ProviderKind::Acp
         }
@@ -860,6 +908,17 @@ mod tests {
             transport("omp.rpc_v2").unwrap().2,
             NativeTransport::Custom(CustomTransport::OmpRpcV2)
         );
+        assert_eq!(
+            transport("cursor.sdk").unwrap().2,
+            NativeTransport::Custom(CustomTransport::CursorSdk)
+        );
+        assert_eq!(
+            provider_of(transport("cursor.sdk").unwrap().2),
+            ProviderKind::Cursor
+        );
+        assert!(supports_steering("cursor.sdk"));
+        assert!(attaches_mcp("cursor.sdk"));
+        assert!(manual_compaction("cursor.sdk"));
     }
 
     #[test]

@@ -41,7 +41,8 @@ export const engineColor = (engine: string) => Object.hasOwn(ENGINES, engine) &&
 export const finiteValue = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 export const tokenValue = (value: unknown) => { const number = finiteValue(value); return number === null ? "—" : formatTokens(number); };
 export const moneyValue = (value: unknown) => { const number = finiteValue(value); return number === null ? "未定价" : number > 0 && number < .01 ? "<$0.01" : formatUsd(number); };
-export const exactMoney = (value: unknown) => { const number = finiteValue(value); return number === null ? "未定价" : `$${number}`; };
+const exactMoneyFormatter = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6 });
+export const exactMoney = (value: unknown) => { const number = finiteValue(value); return number === null ? "未定价" : exactMoneyFormatter.format(number); };
 const countFormatter = new Intl.NumberFormat();
 export const countValue = (value: unknown) => { const number = finiteValue(value); return number === null ? "—" : countFormatter.format(number); };
 export const pricingLabel = (totals: UsageTotals) => totals.reported_cost !== null && totals.estimated_cost !== null ? "上报 + 估算"
@@ -129,5 +130,5 @@ export function slotLabel(slot: string): string {
   return match[4] ? `${Number(match[2])}/${Number(match[3])} ${match[4]}:${match[5] || "00"}` : `${Number(match[2])}月${Number(match[3])}日`;
 }
 export function timestampLabel(value: number | null): string {
-  return value === null ? "尚未更新" : new Date(value * 1000).toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return value === null || !Number.isFinite(value) || value <= 0 ? "尚未更新" : new Date(value * 1000).toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }

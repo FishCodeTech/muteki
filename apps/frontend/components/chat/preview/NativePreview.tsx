@@ -1,10 +1,16 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { desktopChatBridge, type DesktopPreviewEvent } from "@/lib/desktopChatBridge";
 import { onPaneResizeEnd, paneResizing } from "@/lib/paneResize";
-
-type Hole = { x: number; y: number; width: number; height: number; radius: number };
+import {
+  type BoxRect,
+  type Hole,
+  disjoint,
+  intersectBoxes,
+  isFullyCoveredByHoles,
+  sameHoles,
+} from "./nativePreviewGeometry";
 
 const transparent = (color: string) => color === "transparent" || /^rgba\(.*,\s*0\)$/.test(color);
 
@@ -16,31 +22,47 @@ function paints(el: Element, style: CSSStyleDeclaration) {
   return Array.from(el.childNodes).some((child) => child.nodeType === Node.TEXT_NODE && Boolean(child.textContent?.trim()));
 }
 
-function collect(el: Element, out: DOMRect[], budget: { left: number }) {
+function collect(el: Element, out: Array<{ rect: DOMRect; el: Element }>, budget: { left: number }) {
   if (--budget.left < 0) return;
   const style = getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return;
   const rect = el.getBoundingClientRect();
-  if (rect.width >= 1 && rect.height >= 1 && (paints(el, style) || budget.left === 0)) { out.push(rect); return; }
+  if (rect.width >= 1 && rect.height >= 1 && (paints(el, style) || budget.left === 0)) { out.push({ rect, el }); return; }
   for (const child of Array.from(el.children)) collect(child, out, budget);
 }
 
 const positioned = (el: Element) => { const position = getComputedStyle(el).position; return position === "absolute" || position === "fixed"; };
+
+const CLIPPING_OVERFLOW = /(hidden|clip|scroll|auto)/;
+
+function visibleClipBox(node: HTMLElement, rect: DOMRect): BoxRect | null {
+  let clip = intersectBoxes(rect, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight });
+  if (!clip) return null;
+  for (let el: HTMLElement | null = node.parentElement; el; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return null;
+    if (el.getAttribute("aria-hidden") === "true" || el.inert) return null;
+    const clipX = CLIPPING_OVERFLOW.test(style.overflowX);
+    const clipY = CLIPPING_OVERFLOW.test(style.overflowY);
+    if (clipX || clipY) {
+      const bounds = el.getBoundingClientRect();
+      clip = intersectBoxes(clip, {
+        left: clipX ? bounds.left : -Infinity,
+        top: clipY ? bounds.top : -Infinity,
+        right: clipX ? bounds.right : Infinity,
+        bottom: clipY ? bounds.bottom : Infinity,
+      });
+      if (!clip) return null;
+    }
+  }
+  return clip;
+}
 
 function overlaps(target: Element, area: DOMRect) {
   const rect = target.getBoundingClientRect();
   return rect.width >= 1 && rect.height >= 1
     && rect.left < area.right && area.left < rect.right
     && rect.top < area.bottom && area.top < rect.bottom;
-}
-
-function sameHoles(a: Hole[], b: Hole[]) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i], y = b[i];
-    if (x.x !== y.x || x.y !== y.y || x.width !== y.width || x.height !== y.height || x.radius !== y.radius) return false;
-  }
-  return true;
 }
 
 function infiniteAnimation(el: Element) {
@@ -50,9 +72,7 @@ function infiniteAnimation(el: Element) {
 function findHoles(node: HTMLElement, area: DOMRect, remembered: Set<Element>, probe: boolean): Hole[] {
   const boxes: Array<{ rect: DOMRect; el: Element }> = [];
   const add = (el: Element) => {
-    const rects: DOMRect[] = [];
-    collect(el, rects, { left: 200 });
-    for (const rect of rects) boxes.push({ rect, el });
+    collect(el, boxes, { left: 200 });
   };
   for (const child of Array.from(document.body.children)) {
     if (child.contains(node) || child instanceof HTMLScriptElement || child instanceof HTMLStyleElement) continue;
@@ -98,33 +118,10 @@ function findHoles(node: HTMLElement, area: DOMRect, remembered: Set<Element>, p
   return disjoint(holes);
 }
 
-const intersects = (a: Hole, b: Hole) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
-
-function subtract(a: Hole, b: Hole): Hole[] {
-  if (!intersects(a, b)) return [a];
-  const out: Hole[] = [];
-  const top = Math.max(a.y, b.y), bottom = Math.min(a.y + a.height, b.y + b.height);
-  if (b.y > a.y) out.push({ x: a.x, y: a.y, width: a.width, height: b.y - a.y, radius: 0 });
-  if (b.y + b.height < a.y + a.height) out.push({ x: a.x, y: bottom, width: a.width, height: a.y + a.height - bottom, radius: 0 });
-  if (b.x > a.x) out.push({ x: a.x, y: top, width: b.x - a.x, height: bottom - top, radius: 0 });
-  if (b.x + b.width < a.x + a.width) out.push({ x: b.x + b.width, y: top, width: a.x + a.width - b.x - b.width, height: bottom - top, radius: 0 });
-  return out;
-}
-
-function disjoint(holes: Hole[]): Hole[] {
-  const out: Hole[] = [];
-  for (const hole of holes) {
-    const overlapping = holes.some((other) => other !== hole && intersects(hole, other));
-    let pieces = [overlapping ? { ...hole, radius: 0 } : hole];
-    for (const placed of out) pieces = pieces.flatMap((piece) => subtract(piece, placed));
-    out.push(...pieces);
-  }
-  return out;
-}
-
 const PROBE_GAP = 200;
 const HOLES_THROTTLE_MS = 80;
 const OVERLAY_SELECTOR = '[data-cx-layer], .cx-portal, [data-portal-scope], [role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], [aria-modal="true"], [popover], [data-slot="popover-content"], [data-slot="menu-content"], [data-slot="select-content"], [data-slot="tooltip-content"], [data-slot="hover-card-content"], [data-slot="dialog-content"], [data-slot="drawer-content"], [data-slot="toaster"]';
+const RELEVANT_ATTRS = new Set(["aria-modal", "hidden", "style", "class", "inert", "data-open", "data-ending-style", "data-collapsed"]);
 
 function hasVisibleModalDialog(node: HTMLElement): boolean {
   const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
@@ -148,6 +145,7 @@ function hasRelevantMutation(records: MutationRecord[], previewNode: HTMLElement
     if (!(target instanceof Element)) continue;
     if (target.contains(previewNode) || previewNode.contains(target)) return true;
     if (record.attributeName === "aria-modal") return true;
+    if (record.attributeName && RELEVANT_ATTRS.has(record.attributeName) && target.parentElement?.contains(previewNode)) return true;
     if (target.closest(OVERLAY_SELECTOR)) return true;
     if (target.parentElement === document.body) return true;
     if (record.type === "childList") {
@@ -246,16 +244,14 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       }
       const rect = node.getBoundingClientRect();
       const dialogVisible = hasVisibleModalDialog(node);
-      const onScreen = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0) >= 1
-        && Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0) >= 1;
-      if (dialogVisible || rect.width < 1 || rect.height < 1 || !onScreen) {
+      const clipped = visibleClipBox(node, rect);
+      if (dialogVisible || rect.width < 1 || rect.height < 1 || !clipped) {
         hidePreview();
         return;
       }
-      hiddenRef.current = false;
       const now = performance.now();
       const resizing = paneResizing();
-      const canReuseHoles = Boolean(lastOpened) && (resizing || (!forceHoles && !probeDue && now - lastHolesAt < HOLES_THROTTLE_MS));
+      const canReuseHoles = !hiddenRef.current && Boolean(lastOpened) && (resizing || (!forceHoles && !probeDue && now - lastHolesAt < HOLES_THROTTLE_MS));
       let holes: Hole[];
       if (canReuseHoles && lastOpened) {
         holes = lastOpened.holes;
@@ -275,6 +271,11 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
         lastHolesAt = now;
         holes = findHoles(node, rect, remembered, probe);
       }
+      if (isFullyCoveredByHoles(rect, holes)) {
+        hidePreview();
+        return;
+      }
+      hiddenRef.current = false;
       const reload = state.revision !== lastRevision;
       lastRevision = state.revision;
       const viewportWidth = state.viewport?.width ?? rect.width;
@@ -379,6 +380,10 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
     };
   }, [surfaceId, threadId]);
 
+  useLayoutEffect(() => {
+    if (!active) controlsRef.current?.update(false);
+  }, [active]);
+
   useEffect(() => {
     const controls = controlsRef.current;
     if (!controls) return;
@@ -399,12 +404,15 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       if (!tracking) running.clear();
     };
     const LAYOUT = /^(width|height|min-width|max-width|left|right|top|bottom|inset|margin|padding|flex|grid|transform|translate|scale)/;
+    const ANCESTOR_LAYOUT = /^(width|height|min-width|max-width|left|right|top|bottom|inset|margin|padding|flex|grid|transform|translate|scale|opacity)/;
+    const isOverlayTarget = (target: Element) => target.matches(OVERLAY_SELECTOR) || Boolean(target.closest(OVERLAY_SELECTOR));
     const ancestor = (event: TransitionEvent) => {
       const node = element.current;
       const target = event.target;
       if (!node || !(target instanceof Element)) return null;
-      if (target.contains(node)) return LAYOUT.test(event.propertyName) ? target : null;
-      return LAYOUT.test(event.propertyName) && overlaps(target, node.getBoundingClientRect()) ? target : null;
+      if (target.contains(node)) return ANCESTOR_LAYOUT.test(event.propertyName) ? target : null;
+      if (LAYOUT.test(event.propertyName) && target.parentElement?.contains(node)) return target;
+      return LAYOUT.test(event.propertyName) && (isOverlayTarget(target) || overlaps(target, node.getBoundingClientRect())) ? target : null;
     };
     const follow = (event: TransitionEvent) => {
       const target = ancestor(event);
@@ -427,7 +435,8 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
       const target = event.target;
       const node = element.current;
       if (!(target instanceof Element) || !node || target.contains(node) || node.contains(target)) return;
-      if (infiniteAnimation(target) || !overlaps(target, node.getBoundingClientRect())) return;
+      if (infiniteAnimation(target)) return;
+      if (!isOverlayTarget(target) && !overlaps(target, node.getBoundingClientRect())) return;
       const properties = running.get(target) ?? new Set<string>();
       properties.add(`animation:${event.animationName}`);
       running.set(target, properties);
@@ -436,12 +445,17 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
     };
     const animated = (event: AnimationEvent) => {
       const target = event.target;
+      const node = element.current;
       const properties = target instanceof Element ? running.get(target) : undefined;
       if (properties) {
         properties.delete(`animation:${event.animationName}`);
         if (!properties.size) running.delete(target as Element);
+        scheduleForced();
+        return;
       }
-      if (properties) scheduleForced();
+      if (target instanceof Element && node && !node.contains(target) && (isOverlayTarget(target) || overlaps(target, node.getBoundingClientRect()))) {
+        scheduleForced();
+      }
     };
     const inputTimers = new Set<number>();
     const input = () => {
@@ -462,13 +476,29 @@ export function NativePreview({ surfaceId, threadId, url, active, revision, pers
     document.addEventListener("animationcancel", animated, true);
     for (const type of ["pointerup", "keyup", "focusin"]) document.addEventListener(type, input, true);
     const resize = new ResizeObserver(resized);
-    if (element.current) resize.observe(element.current);
+    const observed = new Set<Element>();
+    for (const candidate of [
+      element.current,
+      element.current?.closest('[data-testid="preview-surface"]'),
+      element.current?.closest("aside, main"),
+      element.current?.closest(".ai-conv-shell"),
+    ]) {
+      if (candidate && !observed.has(candidate)) {
+        observed.add(candidate);
+        resize.observe(candidate);
+      }
+    }
     const mutations = new MutationObserver((records) => {
       const node = element.current;
       if (!node || !hasRelevantMutation(records, node)) return;
       controls.schedule(false);
     });
-    mutations.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-modal", "hidden", "style", "class"] });
+    mutations.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-modal", "hidden", "style", "class", "inert", "data-open", "data-ending-style", "data-collapsed"],
+    });
     window.addEventListener("resize", scheduleForced);
     window.addEventListener("scroll", schedule, true);
     document.addEventListener("visibilitychange", scheduleForced);

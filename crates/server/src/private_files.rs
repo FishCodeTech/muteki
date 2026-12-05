@@ -2,6 +2,83 @@
 use std::path::{Component, Path};
 
 #[cfg(unix)]
+fn fchmod_if_needed(fd: std::os::fd::RawFd, mode: libc::mode_t) -> std::io::Result<()> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let current = unsafe { stat.assume_init().st_mode } & 0o7777;
+    if current != (mode & 0o7777) && unsafe { libc::fchmod(fd, mode) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn ensure_dir_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::other(format!(
+                    "Directory path is a symlink: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "Expected directory at {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o7777) != (mode & 0o7777) {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)?;
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::other(format!(
+                    "Directory path is a symlink: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o7777) != (mode & 0o7777) {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn ensure_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if (meta.permissions().mode() & 0o7777) != (mode & 0o7777) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+#[cfg(unix)]
 fn directory_mode(root: &Path, path: &Path, create: bool, mode:libc::mode_t) -> std::io::Result<std::fs::File> {
     use std::{
         ffi::CString,
@@ -49,10 +126,12 @@ fn directory_mode(root: &Path, path: &Path, create: bool, mode:libc::mode_t) -> 
             return Err(Error::last_os_error());
         }
         directory = unsafe { File::from_raw_fd(fd) };
-        if create && mode==0o755 && unsafe {libc::fchmod(directory.as_raw_fd(),mode)}<0{return Err(Error::last_os_error());}
+        if create && mode == 0o755 {
+            fchmod_if_needed(directory.as_raw_fd(), mode)?;
+        }
     }
-    if create && !parts.is_empty() && unsafe { libc::fchmod(directory.as_raw_fd(), mode) } < 0 {
-        return Err(Error::last_os_error());
+    if create && !parts.is_empty() {
+        fchmod_if_needed(directory.as_raw_fd(), mode)?;
     }
     Ok(directory)
 }

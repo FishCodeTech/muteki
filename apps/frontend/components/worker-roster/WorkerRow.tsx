@@ -6,7 +6,7 @@ import { useState, type DragEvent, type ReactNode } from "react";
 import { EngineLogo } from "@/components/EngineLogo";
 import { Icon } from "@muteki/ui";
 import { AgentBot, type AgentBotState } from "@muteki/ui/agent";
-import { Badge, Button, IconButton, Menu, MenuItem, MenuSeparator, Switch, useContextMenu } from "@muteki/ui";
+import { ActionSwapLabel, Badge, Button, IconButton, Menu, MenuItem, MenuSeparator, Switch, useContextMenu } from "@muteki/ui";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import type { WorkerVersionIssue } from "@/lib/agentVersionPolicy";
@@ -142,9 +142,9 @@ export function WorkerRow(props: WorkerRowProps) {
             <EngineLogo engine={seat.engine} size={11} />
           </span>
         </span>
-        <button type="button" onClick={onOpenDetail} className="min-w-0 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--cx-focus)]" title="打开详细设置">
-          <div className="flex items-center gap-1.5">
-            <span className={cn("truncate text-cx-sm font-medium", seat.enabled ? "text-cx-fg" : "text-cx-fg-3")}>{seat.label}</span>
+        <button type="button" onClick={onOpenDetail} className="min-w-0 flex-1 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--cx-focus)]" title={`${seat.label} — 打开详细设置`}>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className={cn("min-w-0 truncate text-cx-sm font-medium", seat.enabled ? "text-cx-fg" : "text-cx-fg-3")}>{seat.label}</span>
             {versionIssue ? <Badge tone="danger">版本过低</Badge> : null}
           </div>
           <div className="truncate text-cx-xs text-cx-fg-3">{engineDisplayName(catalog, seat.engine)}{roleHint ? ` · ${roleHint}` : ""}</div>
@@ -170,7 +170,7 @@ export function WorkerRow(props: WorkerRowProps) {
       {versionIssue ? (
         <div className="order-4 flex w-full flex-wrap items-center gap-2 pl-10 text-cx-xs text-cx-danger">
           <Icon name="circleAlert" size={14} className="shrink-0" />
-          <span className="min-w-0 flex-1" title={versionIssue.detail}>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={versionIssue.detail}>
             {versionIssue.detail}
           </span>
           {versionIssue.upgradeCommand ? (
@@ -185,7 +185,7 @@ export function WorkerRow(props: WorkerRowProps) {
                 }
               })}
             >
-              {copiedUpgrade ? "已复制" : "复制升级命令"}
+              <ActionSwapLabel active={copiedUpgrade} idle="复制升级命令" activeLabel="已复制" />
             </Button>
           ) : null}
           {onOpenVersions ? (

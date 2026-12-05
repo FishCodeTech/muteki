@@ -62,6 +62,18 @@ export default defineConfig(({ mode }) => {
     },
     optimizeDeps: {
       exclude: ["@muteki/ui"],
+      include: [
+        "react-markdown",
+        "remark-gfm",
+        "remark-math",
+        "style-to-js",
+        "debug",
+        "ms",
+        "extend",
+        "use-sync-external-store",
+        "katex",
+        "motion/react",
+      ],
     },
     define: {
       "process.env.NEXT_PUBLIC_MUTEKI_UI_BUILD": JSON.stringify(uiBuild),

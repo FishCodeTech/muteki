@@ -6,6 +6,7 @@ import { cn } from "@/lib/cn";
 import { Icon, type IconName } from "@muteki/ui";
 import { EASE_OUT, Shortcut, Skeleton, Spinner, StatusDot, Tooltip, splitShortcut } from "@muteki/ui";
 import { EngineLogo } from "@/components/EngineLogo";
+import { describePanePlace, type PaneMapCell } from "@/lib/paneDrop";
 import { formatCompactRelative } from "./time";
 import { displayThreadTitle } from "./title";
 import type { NavItem, NavSection } from "./types";
@@ -122,11 +123,59 @@ function InlineRename({ item, indent, onDone }: { item: NavItem; indent: boolean
   );
 }
 
+const GLYPH_WIDTH = 14;
+const GLYPH_HEIGHT = 12;
+
+function roundHalf(value: number): number {
+  return Math.round(value * 2) / 2;
+}
+
+function PaneMapGlyph({ cells, threadId }: { cells: PaneMapCell[]; threadId: string }) {
+  const matched = cells.find((cell) => cell.threadId === threadId);
+  if (!matched || cells.length <= 1) return null;
+  const label = `已在${describePanePlace(matched.rect)}打开`;
+  return (
+    <span
+      data-testid="thread-pane-map-glyph"
+      title={label}
+      aria-label={label}
+      className="relative block shrink-0"
+      style={{ width: GLYPH_WIDTH, height: GLYPH_HEIGHT }}
+    >
+      {cells.map((cell) => {
+        const left = roundHalf(cell.rect.x * GLYPH_WIDTH) + 0.5;
+        const right = roundHalf((cell.rect.x + cell.rect.w) * GLYPH_WIDTH) - 0.5;
+        const top = roundHalf(cell.rect.y * GLYPH_HEIGHT) + 0.5;
+        const bottom = roundHalf((cell.rect.y + cell.rect.h) * GLYPH_HEIGHT) - 0.5;
+        const own = cell.threadId === threadId;
+        return (
+          <span
+            key={cell.paneId}
+            aria-hidden="true"
+            className={cn(
+              "absolute rounded-[1.5px]",
+              own ? (cell.active ? "bg-cx-accent" : "bg-cx-fg-2") : "bg-cx-fg-4/30",
+            )}
+            style={{
+              left,
+              top,
+              width: Math.max(1, right - left),
+              height: Math.max(1, bottom - top),
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+}
+
 export interface ThreadRowProps {
   item: NavItem;
   sectionKey: string;
   index: number;
   active: boolean;
+  paneShown?: boolean;
+  paneMap?: PaneMapCell[];
   variant?: "default" | "activity";
   indent?: boolean;
   clockLabel: string;
@@ -183,6 +232,8 @@ export const ThreadRow = memo(function ThreadRow({
   sectionKey,
   index,
   active,
+  paneShown = false,
+  paneMap,
   variant = "default",
   indent = false,
   clockLabel,
@@ -246,6 +297,7 @@ export const ThreadRow = memo(function ThreadRow({
       data-sidebar-item={item.id}
       data-sidebar-index={index}
       data-selected={active ? "true" : undefined}
+      data-pane-shown={paneShown ? "true" : undefined}
       data-multi-selected={selected ? "true" : undefined}
       data-menu-open={engaged ? "true" : undefined}
       data-hinting={hinting ? "true" : undefined}
@@ -295,6 +347,7 @@ export const ThreadRow = memo(function ThreadRow({
             activity ? "min-h-12 py-2" : "h-9",
             indent ? "pl-[30px]" : "pl-2.5",
             receded && !active && "text-cx-fg-3",
+            paneShown && !active && !selected && "bg-cx-hover/70 text-cx-fg",
             active && "bg-cx-active font-medium text-cx-fg hover:bg-cx-active group-data-[menu-open=true]/row:bg-cx-active",
             selected && "bg-cx-accent-soft text-cx-fg hover:bg-cx-accent-soft group-data-[menu-open=true]/row:bg-cx-accent-soft",
           )}
@@ -332,17 +385,20 @@ export const ThreadRow = memo(function ThreadRow({
             <span className="relative flex h-6 items-center justify-end">
               <span
                 className={cn(
-                  "flex items-center pr-1 transition-opacity duration-100",
+                  "flex items-center gap-1.5 pr-1 transition-opacity duration-100",
                   "group-hover/row:opacity-0 group-has-[:focus-visible]/row:opacity-0 group-data-[menu-open=true]/row:opacity-0",
+                  "[@media(hover:none)]:hidden",
                 )}
               >
+                {paneMap && paneMap.length > 1 ? <PaneMapGlyph cells={paneMap} threadId={item.id} /> : null}
                 <StatusSlot item={item} clockLabel={clockLabel} exactTime={exactTime} />
               </span>
               <span
                 className={cn(
                   "absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-100",
                   "group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 group-data-[menu-open=true]/row:opacity-100",
-                  "[&>*]:pointer-events-none group-hover/row:[&>*]:pointer-events-auto group-has-[:focus-visible]/row:[&>*]:pointer-events-auto group-data-[menu-open=true]/row:[&>*]:pointer-events-auto",
+                  "[@media(hover:none)]:static [@media(hover:none)]:opacity-100",
+                  "[&>*]:pointer-events-none group-hover/row:[&>*]:pointer-events-auto group-has-[:focus-visible]/row:[&>*]:pointer-events-auto group-data-[menu-open=true]/row:[&>*]:pointer-events-auto [@media(hover:none)]:[&>*]:pointer-events-auto",
                 )}
               >
                 {item.onPin ? (

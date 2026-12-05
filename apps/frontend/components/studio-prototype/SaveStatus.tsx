@@ -367,7 +367,7 @@ function StatusDetail({ status, close, onOpenMerge }: { status: SaveStatus; clos
   );
 }
 
-export function StudioSaveIndicator() {
+export function StudioSaveIndicator({ className }: { className?: string } = {}) {
   const status = useSaveStatus();
   const [mergeOpen, setMergeOpen] = useState(false);
   const meta = PHASE[status.phase];
@@ -386,6 +386,7 @@ export function StudioSaveIndicator() {
             className={cn(
               "inline-flex h-[32px] min-w-0 shrink-0 items-center gap-1.5 rounded-lg px-2 text-cx-sm outline-none hover:bg-cx-hover focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]",
               meta.className,
+              className,
             )}
             data-testid="studio-save-status"
             data-phase={status.phase}

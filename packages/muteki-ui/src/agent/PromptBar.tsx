@@ -138,7 +138,7 @@ export function ModelPicker({
     icon: "cpu",
   }));
   return (
-    <div data-slot="model-picker" className={className}>
+    <div data-slot="model-picker" className={cn("min-w-0 max-w-full", className)}>
       <Select
         value={value}
         onChange={onChange}
@@ -146,6 +146,7 @@ export function ModelPicker({
         ariaLabel={ariaLabel}
         size="xs"
         disabled={disabled}
+        className="max-w-full"
       />
     </div>
   );
@@ -187,6 +188,8 @@ export function EffortSlider({
   );
 }
 
+const METER_FORMAT = new Intl.NumberFormat();
+
 export function ContextMeter({
   used,
   limit,
@@ -198,8 +201,9 @@ export function ContextMeter({
   label?: ReactNode;
   className?: string;
 }) {
-  const safeLimit = Math.max(1, limit);
-  const ratio = Math.min(1, Math.max(0, used / safeLimit));
+  const safeLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : 1;
+  const safeUsed = typeof used === "number" && Number.isFinite(used) && used > 0 ? used : 0;
+  const ratio = Math.min(1, Math.max(0, safeUsed / safeLimit));
   const percent = Math.round(ratio * 100);
   const tone = ratio >= 0.9 ? "text-cx-danger" : ratio >= 0.72 ? "text-cx-warning" : "text-cx-fg-3";
 
@@ -207,19 +211,20 @@ export function ContextMeter({
     <div
       data-slot="context-meter"
       role="meter"
-      aria-valuenow={used}
+      aria-valuenow={safeUsed}
       aria-valuemin={0}
       aria-valuemax={safeLimit}
       aria-label={typeof label === "string" ? label : "上下文占用"}
-      className={cn("inline-flex items-center gap-2 text-cx-xs", className)}
+      title={`${METER_FORMAT.format(Math.round(safeUsed))} / ${METER_FORMAT.format(Math.round(safeLimit))}`}
+      className={cn("inline-flex shrink-0 items-center gap-2 whitespace-nowrap text-cx-xs", className)}
     >
       <div className="h-1.5 w-16 overflow-hidden rounded-full bg-cx-hover">
         <div
           className={cn(
-            "h-full rounded-full transition-[width] duration-200 ease-cx-out",
+            "h-full w-full origin-left rounded-full transition-transform duration-200 ease-cx-out",
             ratio >= 0.9 ? "bg-cx-danger" : ratio >= 0.72 ? "bg-cx-warning" : "bg-cx-accent",
           )}
-          style={{ width: `${percent}%` }}
+          style={{ transform: `scaleX(${ratio})` }}
         />
       </div>
       <span className={cn("cx-tabular font-cx-mono", tone)}>

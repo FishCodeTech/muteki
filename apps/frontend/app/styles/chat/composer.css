@@ -182,7 +182,7 @@
   clip-path: polygon(0 50%, 100% 10%, 100% 90%);
   background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--effort-hi) 55%, transparent) 55%, var(--effort-hi) 100%);
   opacity: 0;
-  transition: opacity 420ms var(--cx-ease-out);
+  transition: opacity 220ms var(--cx-ease-out);
 }
 .cx-effort-track[data-max] .cx-effort-beam { opacity: 0.85; }
 .cx-effort-sheen {
@@ -193,7 +193,7 @@
   left: -160%;
   width: 260%;
   opacity: 0;
-  transition: opacity 320ms var(--cx-ease-out);
+  transition: opacity 200ms var(--cx-ease-out);
 }
 .cx-effort-track[data-max] .cx-effort-sheen {
   opacity: 1;

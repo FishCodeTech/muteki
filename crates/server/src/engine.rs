@@ -40,6 +40,7 @@ pub struct EngineConfig {
     pub channel_key: Option<PathBuf>,
     pub channel_public_host: Option<String>,
     pub exposure_bind_label: Option<String>,
+    pub disable_local_runner: bool,
 }
 
 pub struct HeadlessEngine {
@@ -200,8 +201,12 @@ impl HeadlessEngine {
             || std::env::var("MUTEKI_DESKTOP_MAINTENANCE").is_ok_and(|v| v == "1");
         state.admission.set_draining(draining);
         crate::network_proxy::refresh(&state);
-        crate::runner::configure_local(&canonical_state_dir).map_err(anyhow::Error::msg)?;
-        let runner_supervisor = crate::runner::supervise_local(canonical_state_dir.clone());
+        let runner_supervisor = if config.disable_local_runner {
+            None
+        } else {
+            crate::runner::configure_local(&canonical_state_dir).map_err(anyhow::Error::msg)?;
+            crate::runner::supervise_local(canonical_state_dir.clone())
+        };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks = Vec::new();

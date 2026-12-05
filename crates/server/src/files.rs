@@ -50,9 +50,13 @@ fn state_dir(s: &AppState) -> Result<PathBuf, String> {
         .store
         .get("system", "state_dir")
         .map_err(|_| "Could not read state location")?;
-    Ok(PathBuf::from(
-        dir.as_ref().and_then(Value::as_str).unwrap_or(".state"),
-    ))
+    Ok(dir
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| s.store.root_dir().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(".state")))
 }
 
 fn root(s: &AppState) -> Result<PathBuf, String> {

@@ -270,7 +270,7 @@ function RunSideTargetPicker({
       placement="top-start"
       offset={8}
       ariaLabel="选择出战 Worker 或 Agent"
-      className="flex max-h-[min(460px,70vh)] w-[min(390px,calc(100vw-24px))] flex-col p-1.5"
+      className="flex max-h-[min(460px,70dvh)] w-[min(390px,calc(100vw-24px))] flex-col p-1.5"
     >
       <div className="cx-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto">
         {workerTargets.length > 0 ? (

@@ -4,7 +4,7 @@ import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
-import { buildFrontend, cargo } from './build-steps.mjs';
+import { buildFrontend, cargo, ensureCursorSdkWorker } from './build-steps.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const argv = process.argv.slice(2);
 let uiHost = '127.0.0.1';
@@ -92,6 +92,7 @@ async function hotPreview() {
     if (args.has('--skip-build')) throw new Error('Missing Rust binaries. Run --hot without --skip-build once.');
     await cargo(['build', '--workspace', ...cargoProfile], env);
   }
+  await ensureCursorSdkWorker({ env });
   if (args.has('--web') && !(await health())) {
     launch(path.join(root, '.cache/target', profile, 'muteki-server'), ['--state-dir', env.MUTEKI_STATE_DIR]);
     const deadline = Date.now() + 15000;
@@ -124,9 +125,11 @@ try {
   } else {
   const outDir = env.MUTEKI_FRONTEND_OUT_DIR || 'dist';
   if (!args.has('--skip-build')) {
-    const builds = await Promise.allSettled([cargo(['build', '--workspace', ...cargoProfile], env), buildFrontend({ outDir, env })]);
+    const builds = await Promise.allSettled([cargo(['build', '--workspace', ...cargoProfile], env), buildFrontend({ outDir, env }), ensureCursorSdkWorker({ env })]);
     const failed = builds.find(build => build.status === 'rejected');
     if (failed) throw failed.reason;
+  } else {
+    await ensureCursorSdkWorker({ env });
   }
   const webDir = path.join(frontend, outDir);
   if (!existsSync(path.join(webDir, 'index.html'))) throw new Error(`Missing Vite production build at ${webDir}. Run without --skip-build.`);

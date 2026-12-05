@@ -39,12 +39,20 @@ export function parseTimestamp(value: string | undefined | null): number {
 export function formatCompactRelative(value: string | undefined, nowMs: number): string {
   if (!value) return "";
   const then = Date.parse(value);
-  if (!Number.isFinite(then)) return "";
-  const delta = Math.max(0, nowMs - then);
+  if (!Number.isFinite(then) || then <= 0) return "";
   const minute = 60_000;
   const hour = 60 * minute;
   const month = 30 * DAY;
   const year = 365 * DAY;
+  const diff = nowMs - then;
+  if (diff < -minute) {
+    const ahead = -diff;
+    if (ahead < hour) return `${Math.ceil(ahead / minute)}分钟后`;
+    if (ahead < DAY) return `${Math.ceil(ahead / hour)}小时后`;
+    const date = new Date(then);
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
+  const delta = Math.max(0, diff);
   if (delta < minute) return "刚刚";
   if (delta < hour) return `${Math.floor(delta / minute)}分钟`;
   if (delta < DAY) return `${Math.floor(delta / hour)}小时`;

@@ -627,6 +627,56 @@ async fn probe_health(
     let cfg = instance(&state.store, &adapter.adapter_id, instance_id).unwrap_or(Value::Null);
     let configured = text(&cfg, "binary_path");
     let explicit = (!configured.is_empty()).then(|| std::path::PathBuf::from(configured));
+    if adapter.native
+        == Some(descriptors::NativeTransport::Custom(
+            descriptors::CustomTransport::CursorSdk,
+        ))
+    {
+        let mut probed =
+            super::agent_runtime::native_drivers::probe_cursor_sdk(explicit.as_deref()).await;
+        if probed.is_err() && explicit.is_none() {
+            let state_dir = crate::host_process::configured_state_dir(state);
+            let _ = crate::host_process::refresh_shell_env(
+                state_dir.as_deref(),
+                Duration::from_secs(15),
+            )
+            .await;
+            probed = super::agent_runtime::native_drivers::probe_cursor_sdk(None).await;
+        }
+        return match probed {
+            Ok(probe) => {
+                let mut capabilities = declared_capabilities(engine, adapter);
+                capabilities["runtime_version"] = json!(probe.sdk_version);
+                let mut snapshot = json!({
+                    "healthy": true,
+                    "detail": format!("Cursor SDK {} (Node v{})", probe.sdk_version, probe.node_version),
+                    "binary_path": probe.node_path.to_string_lossy(),
+                    "binary_source": probe.node_source,
+                    "binary_env": "MUTEKI_NODE",
+                    "runtime_version": probe.sdk_version,
+                    "version_check": version_check::disabled(engine.engine(), &probe.sdk_version),
+                    "probed_at": now(),
+                    "probe_cached": false,
+                    "capabilities": capabilities,
+                    "capability_injection": {},
+                    "field_sources": {"runtime_version": "probe"},
+                    "configuration_updated_at": cfg["updated_at"],
+                    "degradations": [],
+                    "auth": auth,
+                    "source": "native_adapter",
+                });
+                crate::agent_runtime::version_policy::annotate_health_snapshot(
+                    &state.store,
+                    engine.engine(),
+                    &mut snapshot,
+                );
+                snapshot
+            }
+            Err(error) => {
+                failure_health(previous.as_ref(), &error.message, error.code, "probe_error", auth)
+            }
+        };
+    }
     let binary = match binaries::resolve(engine, explicit.as_deref()).await {
         Ok(binary) => binary,
         Err(error) => {
@@ -865,9 +915,15 @@ pub async fn refresh_native_catalog(state: &AppState, credential_id: &str, runti
         let env = crate::native_chat::merge_credential_env(resolved.env, instance_env, refs, credential.starts_with("account:"));
         let home = Some(text(&cfg, "home")).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
         let explicit = Some(text(&cfg, "binary_path")).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-        let binary = binaries::resolve(engine, explicit.as_deref()).await?;
+        let binary_path = if native
+            == descriptors::NativeTransport::Custom(descriptors::CustomTransport::CursorSdk)
+        {
+            explicit.unwrap_or_default()
+        } else {
+            binaries::resolve(engine, explicit.as_deref()).await?.path
+        };
         let cache = crate::native_chat::state_dir(state).join("model-manifests");
-        catalog::list(engine, native, &binary.path, agent::LaunchEnv { env, home }, &cache).await
+        catalog::list(engine, native, &binary_path, agent::LaunchEnv { env, home }, &cache).await
     }
     .await };
     let ok = result.is_ok();
@@ -1897,17 +1953,17 @@ mod tests {
         assert!(rows.iter().all(|r| r["transport_kind"] == "structured"));
         assert!(rows.iter().any(|r| r["key"] == "droid.rpc:default" && r["default_for_engine"] == true));
         let cursor = rows.iter().find(|r| r["key"] == "cursor.sdk:default").unwrap();
-        assert_eq!(cursor["access_modes"], json!(["full-access"]));
+        assert_eq!(cursor["access_modes"], json!(["auto", "full-access"]));
         let droid = rows.iter().find(|r| r["key"] == "droid.rpc:default").unwrap();
         assert_eq!(droid["access_modes"], json!(["supervised", "auto-accept-edits", "auto", "full-access"]));
-        for adapter in ["droid.rpc", "kimi.local_server", "omp.acp"] {
+        for adapter in ["cursor.sdk", "droid.rpc", "kimi.local_server", "omp.acp"] {
             let row = rows.iter().find(|r| r["key"] == format!("{adapter}:default")).unwrap();
             for mode in row["access_modes"].as_array().unwrap() {
                 crate::agent_runtime::pool::admit(adapter, mode.as_str().unwrap()).unwrap();
             }
         }
         assert!(crate::agent_runtime::pool::admit("omp.rpc_v2", "supervised").is_err());
-        assert_eq!(declared_capabilities(descriptors::find("cursor").unwrap(), descriptors::find("cursor").unwrap().adapter("cursor.sdk").unwrap())["access_modes"], json!(["full-access"]));
+        assert_eq!(declared_capabilities(descriptors::find("cursor").unwrap(), descriptors::find("cursor").unwrap().adapter("cursor.sdk").unwrap())["access_modes"], json!(["auto", "full-access"]));
         let (_, cli) = call(&app, "GET", "/api/agent-runtimes?transport=cli", None).await;
         assert!(cli["instances"].as_array().unwrap().iter().all(|r| r["transport_kind"] == "cli"));
         let (status, _) = call(&app, "GET", "/api/agent-runtimes?transport=bogus", None).await;

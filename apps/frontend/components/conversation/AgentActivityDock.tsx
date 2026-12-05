@@ -154,7 +154,7 @@ export function AgentActivityDock({ threadId, running }: { threadId: string; run
         <IconButton icon="x" label="本轮不再显示" size="xs" onClick={() => setDismissed(turn)} />
       </div>
       {expanded ? (
-        <div className="pointer-events-auto flex max-h-[calc(100vh-180px)] flex-col gap-2 overflow-y-auto pb-1">
+        <div className="pointer-events-auto flex max-h-[calc(100dvh-180px)] flex-col gap-2 overflow-y-auto pb-1">
           {items.map((item) => (
             <div key={item.key} className="flex flex-col items-end gap-0.5">
               {card(item, true)}

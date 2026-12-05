@@ -1160,7 +1160,7 @@ function RailRow({
           <RenameInput initial={run.name} onCommit={onCommitRename} onCancel={onCancelRename} />
         ) : (
           <>
-            <span className="nm">{name}</span>
+            <span className="nm" title={name}>{name}</span>
             <span className="sub">
               {run.kind === "local_pi" && <span className="ct">Pi</span>}
               {run.mode !== "pentest" && run.category && <span className="ct">{run.category}</span>}

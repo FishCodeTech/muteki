@@ -150,6 +150,7 @@ export interface ConversationTurnPresentation {
   activity: ConversationTurnSegment[];
   answerText: string;
   answerSpans: ConversationTextSpan[];
+  answerProvisional: boolean;
 }
 
 export interface ConversationLiveActivity {
@@ -1137,6 +1138,7 @@ export function presentConversationTurn(
   status: string,
 ): ConversationTurnPresentation {
   const explicitAnswerIndexes = new Set<number>();
+  let answerProvisional = false;
   segments.forEach((segment, index) => {
     if (segment.kind === "text" && segment.phase === "final_answer") {
       explicitAnswerIndexes.add(index);
@@ -1158,6 +1160,13 @@ export function presentConversationTurn(
         explicitAnswerIndexes.add(index);
       }
     });
+  } else if (!explicitAnswerIndexes.size && status === "running") {
+    for (let index = segments.length - 1; index >= 0; index -= 1) {
+      const segment = segments[index];
+      if (segment.kind !== "text" || segment.phase !== "unknown") break;
+      explicitAnswerIndexes.add(index);
+      answerProvisional = true;
+    }
   }
 
   let answerText = "";
@@ -1168,7 +1177,7 @@ export function presentConversationTurn(
     answerText += segment.text;
   });
   const activity = segments.filter((_, index) => !explicitAnswerIndexes.has(index));
-  return { activity, answerText, answerSpans };
+  return { activity, answerText, answerSpans, answerProvisional };
 }
 
 export function collectConversationTools(

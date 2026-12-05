@@ -1,7 +1,7 @@
 pub mod access_api;
 pub mod activity;
 pub mod account_material;
-mod private_files;
+pub mod private_files;
 pub mod attachment_delivery;
 pub mod agent_runtime;
 mod tool_resources;

@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { useChatPreferences } from "@/lib/chatPreferences";
 import { cn } from "@/lib/cn";
 import { Icon } from "@muteki/ui";
@@ -8,14 +8,12 @@ import { Button, Collapse, ScrollArea, ShimmerText } from "@muteki/ui";
 import { ToolResultOutput } from "@muteki/ui/agent";
 import { LocalUrlChips } from "./LocalUrlChips";
 import { ToolFileLinks } from "./ToolFileLinks";
-import { WebResearchGroup } from "./WebResearchGroup";
-import { CountUp, SwapText, useEver, useFreshKeys, useStickToBottom } from "./turnMotion";
+import { SourceFavicon, toSourceViews } from "./SourceChips";
+import { CountUp, SwapText, useEver, useStickToBottom } from "./turnMotion";
 import { DisclosureChevron } from "./Disclosure";
 import {
-  countFailedTools,
   formatToolDuration,
   mergeRepeatedReads,
-  summarizeToolActivity,
   toolActivityRows,
   toolActivityText,
   toolEditLines,
@@ -23,18 +21,14 @@ import {
   toolImages,
   toolOutputText,
   toolTimedOut,
-  isWebResearchTool,
   type PresentableTool,
   type ToolActivityRow,
 } from "./toolPresentation";
 
 const MAX_OUTPUT_CHARS = 20_000;
 const GROUP_MAX_HEIGHT = "max-h-56";
-const LIVE_TAIL_HEIGHT = "max-h-[8.75rem]";
-const LIVE_TAIL_ROWS = 24;
 const PEEK_LINES = 40;
 const PEEK_DELAY_MS = 700;
-const STAGGER_ROWS = 12;
 
 function isActive(tool: PresentableTool): boolean {
   return tool.status === "running" || tool.status === "pending";
@@ -68,28 +62,8 @@ export function sameToolRecord(a: PresentableTool, b: PresentableTool): boolean 
   return true;
 }
 
-function sameTools(a: readonly PresentableTool[], b: readonly PresentableTool[]): boolean {
+function sameTools(a: readonly PresentableTool[] = [], b: readonly PresentableTool[] = []): boolean {
   return a === b || (a.length === b.length && a.every((tool, index) => sameToolRecord(tool, b[index])));
-}
-
-function useDwellLabel(label: string, minMs: number): string {
-  const [shown, setShown] = useState(label);
-  const shownAt = useRef(0);
-  useEffect(() => {
-    if (label === shown) return;
-    const apply = () => {
-      shownAt.current = Date.now();
-      setShown(label);
-    };
-    const wait = minMs - (Date.now() - shownAt.current);
-    if (!shown || wait <= 0) {
-      apply();
-      return;
-    }
-    const timer = window.setTimeout(apply, wait);
-    return () => window.clearTimeout(timer);
-  }, [label, shown, minMs]);
-  return label ? shown || label : "";
 }
 
 function useHeld(value: boolean, ms: number): boolean {
@@ -327,6 +301,7 @@ function ToolActivityRowView({
   const expandable = Boolean(row.body) && !(row.body === "diff" && tool.status === "failed");
   if (!shortenLongCommands && row.command) row = {...row, parts: [{text: active ? "正在运行" : "运行", tone: "verb"}, {text: " "}, {text: row.command, tone: "mono"}]};
   const text = toolActivityText(row);
+  const page = row.category === "browse" && row.title ? toSourceViews([{ url: row.title }])[0] : undefined;
   const showPeek = useHeld(!liveCommandPanelDisabled && peek && active && !open && row.body === "output", PEEK_DELAY_MS);
   const repeatPart = row.count && row.count > 1 ? row.parts.find((part) => part.tone === "muted" && part.text.endsWith(" 处")) : undefined;
   const enterStyle: CSSProperties | undefined = enterDelay != null ? { animationDelay: `${enterDelay}ms` } : undefined;
@@ -348,8 +323,9 @@ function ToolActivityRowView({
         aria-expanded={expandable ? open : undefined}
         aria-label={expandable ? undefined : `${text}，查看详情`}
         title={row.title}
-        className="group/row flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus disabled:cursor-default"
+        className="cx-row-hit group/row flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus disabled:cursor-default"
       >
+        {page ? <SourceFavicon source={page} size={14} /> : null}
         <SwapText value={`${active ? "active" : tool.status}:${text}`} className="min-w-0">
           {active ? <LiveLabel text={text} /> : <RowParts row={tool.resources?.length
             ? { ...row, parts: row.parts.filter((part) => part !== repeatPart && !tool.resources?.some((file) => file.name === part.text.trim())) }
@@ -391,176 +367,21 @@ function ToolActivityRowView({
   );
 }
 
-type Entry = { row: ToolActivityRow; tool: PresentableTool; tools: PresentableTool[] };
+export type ToolEntry = { row: ToolActivityRow; tool: PresentableTool; tools: PresentableTool[] };
 
-function LiveTail({ entries, render }: { entries: Entry[]; render: (entry: Entry) => ReactNode }) {
-  const stick = useStickToBottom(true);
-  const shown = entries.length > LIVE_TAIL_ROWS ? entries.slice(-LIVE_TAIL_ROWS) : entries;
-  return (
-    <ScrollArea ref={stick} className={cn(LIVE_TAIL_HEIGHT, "cx-live-tail cx-no-scrollbar")} data-testid="cx-tool-live-tail">
-      <div className="cx-tree" data-live>{shown.map(render)}</div>
-    </ScrollArea>
-  );
+export function toolEntries(tools: readonly PresentableTool[]): ToolEntry[] {
+  return mergeRepeatedReads(tools.flatMap((tool) => toolActivityRows(tool).map((row) => ({ row, tool }))));
 }
 
-export interface ToolActivityGroupProps {
-  tools: PresentableTool[];
-  live?: boolean;
-  liveFallback?: string;
-  threadId?: string;
-  onSelectTool?: (tool: PresentableTool) => void;
-  onOpenDiff?: (filePath?: string) => void;
-  bare?: boolean;
-}
-
-export const ToolActivityGroup = memo(function ToolActivityGroup(props: ToolActivityGroupProps) {
-  if (props.tools.length && props.tools.every((tool) => !tool.resources?.length && isWebResearchTool(tool))) {
-    return <WebResearchGroup tools={props.tools} live={props.live} liveFallback={props.liveFallback} onSelectTool={props.onSelectTool} />;
-  }
-  return <WorkGroup {...props} />;
-}, (prev, next) => (
-  prev.live === next.live
-  && prev.liveFallback === next.liveFallback
+export const ToolStreamRow = memo(ToolActivityRowView, (prev, next) => (
+  prev.row.key === next.row.key
+  && prev.fresh === next.fresh
+  && prev.peek === next.peek
+  && prev.tree === next.tree
+  && prev.enterDelay === next.enterDelay
   && prev.threadId === next.threadId
   && prev.onSelectTool === next.onSelectTool
   && prev.onOpenDiff === next.onOpenDiff
-  && prev.bare === next.bare
+  && sameToolRecord(prev.tool, next.tool)
   && sameTools(prev.tools, next.tools)
 ));
-
-function WorkGroup({
-  tools,
-  live = false,
-  liveFallback = "正在思考",
-  threadId,
-  onSelectTool,
-  onOpenDiff,
-  bare = false,
-}: ToolActivityGroupProps) {
-  const [open, setOpen] = useState(false);
-  const [liveHidden, setLiveHidden] = useState(false);
-  const [historyPage, setHistoryPage] = useState<number | null>(null);
-  const entries: Entry[] = useMemo(
-    () => mergeRepeatedReads(tools.flatMap((tool) => toolActivityRows(tool).map((row) => ({ row, tool })))),
-    [tools],
-  );
-  const entryRows = useMemo(() => entries.map((entry) => entry.row), [entries]);
-  const failedCount = countFailedTools(tools);
-  let activeEntry: Entry | undefined;
-  if (live) {
-    for (let index = entries.length - 1; index >= 0 && !activeEntry; index -= 1) {
-      if (isActive(entries[index].tool)) activeEntry = entries[index];
-    }
-  }
-  const liveLabel = useDwellLabel(
-    live ? (activeEntry ? summarizeToolActivity(entryRows, true) : liveFallback) : "",
-    1000,
-  );
-  const anyActive = entries.some((entry) => isActive(entry.tool));
-  const isFresh = useFreshKeys(entries.map((entry) => entry.row.key), live || anyActive);
-  const single = entries.length === 1;
-  const grewLive = useEver(live && single);
-
-  const wasLive = useRef(live);
-  useEffect(() => {
-    if (wasLive.current && !live) {
-      setLiveHidden(false);
-      setOpen(false);
-      setHistoryPage(null);
-    }
-    wasLive.current = live;
-  }, [live]);
-
-  const renderRow = (entry: Entry, options: { enterDelay?: number; peek?: boolean; tree?: boolean } = {}) => (
-    <ToolActivityRowView
-      key={entry.row.key}
-      row={entry.row}
-      tool={entry.tool}
-      tools={entry.tools}
-      threadId={threadId}
-      onSelectTool={onSelectTool}
-      onOpenDiff={onOpenDiff}
-      fresh={isFresh(entry.row.key)}
-      enterDelay={options.enterDelay}
-      peek={options.peek}
-      tree={options.tree}
-    />
-  );
-
-  if (!entries.length) return null;
-  if (single) {
-    const entry = entries[0];
-    const thinking = live && !activeEntry;
-    return (
-      <div className="min-w-0" data-testid="cx-tool-group" data-single data-live={live || undefined}>
-        {renderRow(entry, { peek: live })}
-        {thinking ? (
-          <div className="cx-enter flex h-7 items-center text-cx-sm text-cx-fg-3" data-testid="cx-tool-group-live">
-            <SwapText value={liveLabel}><LiveLabel text={liveLabel} /></SwapText>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  const summary = summarizeToolActivity(entryRows);
-  const showTail = live && !liveHidden;
-  const expanded = bare || (live ? showTail : open);
-  const label = live ? liveLabel : summary;
-  const lastPage = Math.max(0, Math.ceil(entries.length / LIVE_TAIL_ROWS) - 1);
-  const page = Math.min(historyPage ?? 0, lastPage);
-  const showLiveTail = live && historyPage == null;
-  const toggle = () => {
-    if (live) {
-      setLiveHidden((value) => !value);
-      return;
-    }
-    setOpen(!open);
-  };
-  return (
-    <div className="min-w-0" data-testid="cx-tool-group" data-live={live || undefined}>
-      {bare ? null : <button
-        type="button"
-        onClick={toggle}
-        aria-expanded={expanded}
-        title={label}
-        className={cn(
-          "group/group flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus",
-          grewLive && "cx-enter",
-        )}
-      >
-        <SwapText value={`${live ? "live" : "done"}:${label}`} className="min-w-0">
-          {live ? <LiveLabel text={label} /> : label}
-        </SwapText>
-        {failedCount ? <FailureTag pop={!live} testId="cx-tool-group-failed">{failedCount} 条失败</FailureTag> : null}
-        <DisclosureChevron open={expanded} />
-      </button>}
-      <Collapse open={expanded} initial={grewLive} enterDuration={0.28} exitDuration={0.22}>
-        {showLiveTail ? (
-          <LiveTail entries={entries} render={(entry) => renderRow(entry, { peek: entry === activeEntry, tree: !bare })} />
-        ) : (
-          <div key={page} className={bare ? undefined : "cx-tree"}>
-            {entries.slice(page * LIVE_TAIL_ROWS, (page + 1) * LIVE_TAIL_ROWS).map((entry, index) => renderRow(entry, {
-              enterDelay: index < STAGGER_ROWS ? 40 + index * 22 : undefined,
-              tree: !bare,
-            }))}
-          </div>
-        )}
-        {lastPage > 0 ? (
-          <div className="flex flex-wrap items-center gap-1 text-cx-xs text-cx-fg-3">
-            {showLiveTail ? (
-              <Button size="xs" variant="ghost" onClick={() => setHistoryPage(0)}>查看全部工具记录</Button>
-            ) : (
-              <>
-                <Button size="xs" variant="ghost" disabled={page === 0} onClick={() => setHistoryPage(page - 1)}>上一页</Button>
-                <span>{page + 1}/{lastPage + 1} 页</span>
-                <Button size="xs" variant="ghost" disabled={page === lastPage} onClick={() => setHistoryPage(page + 1)}>下一页</Button>
-                {live ? <Button size="xs" variant="ghost" onClick={() => setHistoryPage(null)}>返回实时记录</Button> : null}
-              </>
-            )}
-          </div>
-        ) : null}
-      </Collapse>
-    </div>
-  );
-}

@@ -360,7 +360,7 @@ export function CodeBlock({
       {!bare ? (
         <div className="flex h-9 items-center gap-2 border-b border-cx-border-subtle bg-cx-bg-subtle/60 pl-3 pr-1.5">
           {filename ? <Icon name="fileCode" size={14} className="shrink-0 text-cx-fg-4" /> : null}
-          <span className="min-w-0 flex-1 truncate font-cx-sans text-cx-xs font-medium text-cx-fg-2">
+          <span className="min-w-0 flex-1 truncate font-cx-sans text-cx-xs font-medium text-cx-fg-2" title={filenameStr}>
             {filename ?? displayLang}
           </span>
           {filename && displayLang ? (
@@ -456,7 +456,7 @@ export function CodeBlock({
           className="flex h-8 w-full items-center justify-center gap-1.5 border-t border-cx-border-subtle text-cx-xs font-medium text-cx-fg-3 transition-colors hover:bg-cx-hover hover:text-cx-fg"
         >
           <Icon name={expanded ? "chevronsDownUp" : "chevronsUpDown"} size={14} />
-          {expanded ? "收起" : `展开全部 ${lines.length} 行`}
+          {expanded ? "收起" : `展开全部 ${new Intl.NumberFormat().format(lines.length)} 行`}
         </button>
       ) : null}
     </div>

@@ -64,6 +64,7 @@ pub enum CustomTransport {
     KimiLocalServer,
     OmpRpcV2,
     OpenCodeV2,
+    CursorSdk,
 }
 
 /// How a live session for one adapter is actually run. `None` on an adapter
@@ -240,7 +241,7 @@ fn native(adapter_id: &str) -> Option<NativeTransport> {
     Some(match adapter_id {
         "codex.app_server" => Provider(ProviderKind::Codex),
         "claude.sdk" => Provider(ProviderKind::ClaudeCode),
-        "cursor.sdk" => Provider(ProviderKind::Cursor),
+        "cursor.sdk" => Custom(CustomTransport::CursorSdk),
         "cursor.acp" => Acp { agent_id: "cursor", args: &["acp"] },
         "grok.acp" => Provider(ProviderKind::Grok),
         "opencode.server" => Custom(CustomTransport::OpenCodeV2),

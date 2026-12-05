@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ActionSwapLabel,
   Badge,
   Button,
   Callout,
@@ -81,7 +82,7 @@ function CopyAction({ text, label }: { text: string; label: string }) {
   const { copied, copy } = useCopy();
   return (
     <Button size="sm" variant="secondary" icon={copied ? "check" : "copy"} onClick={() => void copy(text)}>
-      {copied ? "已复制" : label}
+      <ActionSwapLabel active={copied} idle={label} activeLabel="已复制" />
     </Button>
   );
 }

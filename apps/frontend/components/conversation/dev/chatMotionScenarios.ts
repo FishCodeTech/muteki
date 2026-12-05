@@ -92,13 +92,13 @@ class TurnScript {
     return this;
   }
 
-  say(text: string, phase: "commentary" | "final_answer", messageId: string, charsPerSecond = 70) {
+  say(text: string, phase: "commentary" | "final_answer" | "unknown", messageId: string, charsPerSecond = 70) {
     for (const chunk of this.chunks(text, 2, 18)) {
       const stall = this.random() < 0.08 ? 260 + this.random() * 380 : 0;
       this.push(stall + (chunk.length / charsPerSecond) * 1000 * (0.4 + this.random() * 1.2), "core.message.delta", {
         role: "assistant",
         text: chunk,
-        phase,
+        ...(phase === "unknown" ? {} : { phase }),
         message_id: messageId,
       });
     }
@@ -515,4 +515,41 @@ function interruptFlow(): MockScenario {
   };
 }
 
-export const MOCK_SCENARIOS: MockScenario[] = [fullFlow(), researchFlow(), approvalFlow(), compactionFlow(), burstFlow(), failureFlow(), interruptFlow()];
+const UNMARKED_ANSWER = `这个报错来自 \`useEffect\` 的依赖数组：回调里读取了 \`filters\`，但依赖里只写了 \`page\`，所以筛选条件变化时不会重新请求。
+
+## 怎么改
+
+1. 把 \`filters\` 加进依赖数组，让筛选变化时重新拉取数据。
+2. \`filters\` 每次渲染都是新对象，直接放进依赖会导致**无限请求**，先用 \`useMemo\` 稳定它。
+3. 请求函数里加上取消逻辑，避免旧请求晚到时覆盖新结果。
+
+\`\`\`ts
+const stableFilters = useMemo(() => filters, [filters.status, filters.owner]);
+useEffect(() => {
+  const controller = new AbortController();
+  load(page, stableFilters, controller.signal);
+  return () => controller.abort();
+}, [page, stableFilters]);
+\`\`\`
+
+改完以后切换筛选会立即刷新列表，翻页行为不变。`;
+
+function unmarkedFlow(): MockScenario {
+  const s = new TurnScript("turn-mock-unmarked", 17);
+  s.wait(400)
+    .think("r1", "**Reading the hook**\n\nThe user says the list does not refresh when filters change. Check the effect dependencies.")
+    .say("我先看一下列表组件里的请求逻辑。", "unknown", "m1")
+    .explore("t1", "sed -n '1,80p' src/OrderList.tsx", [{ type: "read", path: "src/OrderList.tsx", name: "OrderList.tsx" }], 360)
+    .wait(400)
+    .say(UNMARKED_ANSWER, "unknown", "m2", 90)
+    .finish("completed");
+  return {
+    id: "unmarked",
+    title: "未标记阶段的回答",
+    description: "运行时不区分说明与答案（Claude 等）：末尾文本直接在回答区流式出现",
+    prompt: "订单列表切换筛选后不刷新，帮我看看。",
+    steps: s.steps,
+  };
+}
+
+export const MOCK_SCENARIOS: MockScenario[] = [fullFlow(), unmarkedFlow(), researchFlow(), approvalFlow(), compactionFlow(), burstFlow(), failureFlow(), interruptFlow()];

@@ -843,6 +843,7 @@ pub async fn resolve(
                 set("CURSOR_API_KEY", secret);
                 if let Some(url) = &base_url {
                     set("CURSOR_ENDPOINT", url.clone());
+                    set("CURSOR_BACKEND_URL", url.clone());
                 }
             }
         }

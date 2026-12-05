@@ -11,6 +11,9 @@ export const MAX_PANES = 6;
 export const PRIMARY_PANE_ID = "pane-primary";
 
 export type PaneAxis = "horizontal" | "vertical";
+export type PanePlacement = "left" | "right" | "top" | "bottom";
+export type PaneDropPlacement = PanePlacement | "center";
+export type PaneDirection = "left" | "right" | "up" | "down";
 
 export type PaneLayoutPreset =
   | "single"
@@ -97,14 +100,35 @@ function mapLeaves(node: PaneNode, fn: (leaf: PaneLeaf) => PaneLeaf): PaneNode {
   return first === node.first && second === node.second ? node : { ...node, first, second };
 }
 
-function removeLeafNode(node: PaneNode, targetPaneId: string): PaneNode | null {
+export function removePaneLeaf(node: PaneNode, targetPaneId: string): PaneNode | null {
   if (node.kind === "leaf") return node.id === targetPaneId ? null : node;
-  const first = removeLeafNode(node.first, targetPaneId);
-  const second = removeLeafNode(node.second, targetPaneId);
+  const first = removePaneLeaf(node.first, targetPaneId);
+  const second = removePaneLeaf(node.second, targetPaneId);
   if (!first && !second) return null;
   if (!first) return second;
   if (!second) return first;
   return first === node.first && second === node.second ? node : { ...node, first, second };
+}
+
+export function insertPaneLeaf(
+  node: PaneNode,
+  targetPaneId: string,
+  placement: PanePlacement,
+  created: PaneLeaf,
+  makeSplit: (axis: PaneAxis, first: PaneNode, second: PaneNode) => PaneSplit,
+): PaneNode {
+  const axis: PaneAxis = placement === "left" || placement === "right" ? "horizontal" : "vertical";
+  const before = placement === "left" || placement === "top";
+  const visit = (current: PaneNode): PaneNode => {
+    if (current.kind === "leaf") {
+      if (current.id !== targetPaneId) return current;
+      return before ? makeSplit(axis, created, current) : makeSplit(axis, current, created);
+    }
+    const first = visit(current.first);
+    const second = visit(current.second);
+    return first === current.first && second === current.second ? current : { ...current, first, second };
+  };
+  return visit(node);
 }
 
 function clampRatio(ratio: number): number {
@@ -365,7 +389,7 @@ export function createPaneLayoutStore(workspace: string, options: { persist?: bo
       return store.openInPane(paneId, { threadId, search: "" });
     },
 
-    splitPane(paneId: string, axis: PaneAxis, target?: PaneTarget): string | null {
+    splitPaneAt(paneId: string, placement: PanePlacement, target?: PaneTarget): string | null {
       hydrate();
       if (countPanes(state.root) >= MAX_PANES) return null;
       if (target) {
@@ -377,14 +401,64 @@ export function createPaneLayoutStore(workspace: string, options: { persist?: bo
       }
       const targetId = findPaneLeaf(state.root, paneId) ? paneId : state.activePaneId;
       const created = newLeaf(target);
-      const insert = (node: PaneNode): PaneNode => {
-        if (node.kind === "leaf") return node.id === targetId ? split(axis, node, created) : node;
-        const first = insert(node.first);
-        const second = insert(node.second);
-        return first === node.first && second === node.second ? node : { ...node, first, second };
-      };
-      emit({ root: insert(state.root), activePaneId: created.id, zoomedPaneId: null });
+      const nextRoot = insertPaneLeaf(
+        state.root,
+        targetId,
+        placement,
+        created,
+        (axis, first, second) => split(axis, first, second),
+      );
+      emit({ root: nextRoot, activePaneId: created.id, zoomedPaneId: null });
       return created.id;
+    },
+
+    splitPane(paneId: string, axis: PaneAxis, target?: PaneTarget): string | null {
+      return store.splitPaneAt(paneId, axis === "horizontal" ? "right" : "bottom", target);
+    },
+
+    movePane(sourcePaneId: string, targetPaneId: string, placement: PanePlacement): boolean {
+      hydrate();
+      if (sourcePaneId === targetPaneId || countPanes(state.root) < 2) return false;
+      const source = findPaneLeaf(state.root, sourcePaneId);
+      if (!source || !findPaneLeaf(state.root, targetPaneId)) return false;
+      const without = removePaneLeaf(state.root, sourcePaneId);
+      if (!without || !findPaneLeaf(without, targetPaneId)) return false;
+      const nextRoot = insertPaneLeaf(
+        without,
+        targetPaneId,
+        placement,
+        source,
+        (axis, first, second) => split(axis, first, second),
+      );
+      emit({ root: nextRoot, activePaneId: source.id, zoomedPaneId: null });
+      return true;
+    },
+
+    swapPaneTargets(
+      firstPaneId: string,
+      secondPaneId: string,
+      options: { follow?: boolean } = {},
+    ): { promotedPrimary: PaneTarget | null } | null {
+      hydrate();
+      if (firstPaneId === secondPaneId) return null;
+      const first = findPaneLeaf(state.root, firstPaneId);
+      const second = findPaneLeaf(state.root, secondPaneId);
+      if (!first || !second) return null;
+      const firstTarget = paneTarget(first);
+      const secondTarget = paneTarget(second);
+      const nextRoot = mapLeaves(state.root, (leaf) => {
+        if (leaf.id === first.id) return withTarget(leaf, secondTarget);
+        if (leaf.id === second.id) return withTarget(leaf, firstTarget);
+        return leaf;
+      });
+      const nextActive = options.follow ? second.id : first.id;
+      emit({ ...state, root: nextRoot, activePaneId: nextActive, zoomedPaneId: null });
+      const promotedPrimary = first.id === PRIMARY_PANE_ID
+        ? secondTarget
+        : second.id === PRIMARY_PANE_ID
+          ? firstTarget
+          : null;
+      return { promotedPrimary };
     },
 
     closePane(paneId: string): string | null {
@@ -393,7 +467,7 @@ export function createPaneLayoutStore(workspace: string, options: { persist?: bo
       const before = leaves();
       const index = before.findIndex((leaf) => leaf.id === paneId);
       if (index < 0) return null;
-      const nextRoot = removeLeafNode(state.root, paneId);
+      const nextRoot = removePaneLeaf(state.root, paneId);
       if (!nextRoot) return null;
       const after = listPaneLeaves(nextRoot);
       const nextActive = state.activePaneId !== paneId && findPaneLeaf(nextRoot, state.activePaneId)

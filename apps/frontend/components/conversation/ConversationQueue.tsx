@@ -106,6 +106,7 @@ export function ConversationQueue({
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const [draggingId, setDraggingId] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
   const savingRef = useRef(false);
   const editButtonRefs = useRef(new Map<string, HTMLButtonElement | null>());
   const pendingFocusIdRef = useRef("");
@@ -189,7 +190,32 @@ export function ConversationQueue({
   if (!items.length && !editingId && !editError) return null;
   const reorderLocked = items.some((item) => item.status === "dispatching");
   const rowMenuTarget = rowMenu ? items.find((row) => row.queue_id === rowMenu.queueId) : undefined;
+  const solo = items.length === 1 ? items[0] : undefined;
+  const compact = Boolean(
+    solo
+    && !editingId
+    && !editError
+    && !paused
+    && solo.status === "queued"
+    && solo.not_before == null
+    && !(Array.isArray(solo.attachments) && solo.attachments.length)
+    && !(Array.isArray(solo.capability_refs) && solo.capability_refs.length),
+  );
+  const listHidden = collapsed && !editingId && items.length > 1;
 
+  const openRowMenu = (event: React.MouseEvent<HTMLElement>, queueId: string) => {
+    if (busy || editingId === queueId || shouldUseNativeContextMenu(event.target, event.currentTarget)) return;
+    event.preventDefault();
+    setRowMenu({ queueId, x: event.clientX, y: event.clientY });
+  };
+  const editButtonRef = (queueId: string) => (node: HTMLButtonElement | null) => {
+    editButtonRefs.current.set(queueId, node);
+  };
+  const pauseButton = (
+    <Button size="xs" variant="ghost" icon="pause" disabled={busy} aria-label="暂停自动发送后续消息" onClick={() => onPause("user_paused")}>
+      暂停
+    </Button>
+  );
   const move = (queueId: string, offset: -1 | 1) => {
     const index = items.findIndex((item) => item.queue_id === queueId);
     const target = index + offset;
@@ -211,26 +237,127 @@ export function ConversationQueue({
     onReorder(next);
   };
 
+  const menu = rowMenuTarget ? (
+    <Menu
+      open
+      onOpenChange={(open) => { if (!open) setRowMenu(null); }}
+      anchorPoint={rowMenu ? { x: rowMenu.x, y: rowMenu.y } : null}
+      placement="bottom-start"
+      ariaLabel="队列消息操作"
+      className="min-w-[180px]"
+    >
+      {rowMenuTarget.not_before != null && onSendNow ? (
+        <MenuItem
+          icon="send"
+          disabled={busy || rowMenuTarget.status === "dispatching"}
+          onSelect={() => onSendNow(rowMenuTarget.queue_id)}
+        >
+          立即发送
+        </MenuItem>
+      ) : null}
+      <MenuItem
+        icon="target"
+        disabled={busy || rowMenuTarget.status === "dispatching" || !canSteer || !runningTurnId}
+        description={!runningTurnId ? "当前没有正在执行的轮次" : !canSteer ? "当前 Agent 接入不支持引导" : undefined}
+        onSelect={() => onSteer(rowMenuTarget.queue_id)}
+      >
+        引导到当前一轮
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon="pencil"
+        disabled={busy || rowMenuTarget.status === "dispatching" || preparingEdit}
+        onSelect={() => { void startEdit(rowMenuTarget); }}
+      >
+        编辑
+      </MenuItem>
+      <MenuItem
+        icon="trash"
+        danger
+        disabled={busy || rowMenuTarget.status === "dispatching"}
+        onSelect={() => onDelete(rowMenuTarget.queue_id)}
+      >
+        删除
+      </MenuItem>
+    </Menu>
+  ) : null;
+
+  if (compact && solo) {
+    const steerAllowed = Boolean(canSteer && runningTurnId);
+    return (
+      <section
+        className="cx-conversation-queue cx-animate-in"
+        aria-label="后续消息队列，共 1 条"
+        data-layout="compact"
+      >
+        <div
+          className="group/queue-item flex h-9 min-w-0 items-center gap-2 pl-3 pr-1.5"
+          onContextMenu={(event) => openRowMenu(event, solo.queue_id)}
+        >
+          <Icon name="rows" size={14} className="shrink-0 text-cx-fg-4" />
+          <h2 className="shrink-0 text-cx-sm font-medium text-cx-fg-2">排队</h2>
+          <p className="min-w-0 flex-1 truncate text-cx-sm text-cx-fg" title={solo.text}>{solo.text}</p>
+          <div className="grid shrink-0 items-center justify-items-end">
+            <span className="col-start-1 row-start-1 whitespace-nowrap text-cx-xs text-cx-fg-4 transition-opacity group-hover/queue-item:opacity-0 group-focus-within/queue-item:opacity-0 [@media(hover:none)]:opacity-0">
+              本轮结束后发送
+            </span>
+            <div className="col-start-1 row-start-1 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/queue-item:opacity-100 group-focus-within/queue-item:opacity-100 [@media(hover:none)]:opacity-100">
+              {steerAllowed ? (
+                <IconButton size="xs" icon="target" label="引导到当前一轮" disabled={busy} onClick={() => onSteer(solo.queue_id)} />
+              ) : null}
+              <IconButton
+                size="xs"
+                icon="pencil"
+                label="编辑"
+                disabled={busy || preparingEdit}
+                ref={editButtonRef(solo.queue_id)}
+                onClick={() => { void startEdit(solo); }}
+              />
+              <IconButton size="xs" icon="trash" label="删除" disabled={busy} className="hover:text-cx-danger" onClick={() => onDelete(solo.queue_id)} />
+            </div>
+          </div>
+          <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-cx-border" />
+          {pauseButton}
+        </div>
+        {menu}
+      </section>
+    );
+  }
+
   return (
     <section
-      className="cx-conversation-queue cx-animate-in mx-2 mb-[-1px] overflow-hidden rounded-t-2xl border border-b-0 border-cx-border bg-cx-bg-subtle"
+      className="cx-conversation-queue cx-animate-in"
       aria-label={`后续消息队列，共 ${items.length} 条`}
+      data-layout="list"
     >
       <header className="flex h-9 items-center gap-2 pl-3 pr-1.5">
         <Icon name="rows" size={14} className="shrink-0 text-cx-fg-4" />
-        <h2 className="shrink-0 text-cx-sm font-medium text-cx-fg-2">排队 {items.length} 条</h2>
-        <p className={cn("min-w-0 flex-1 truncate text-cx-xs", paused ? "text-cx-warning" : "text-cx-fg-4")}>
-          {paused ? pauseLabel(pauseReason) : "当前回答结束后按顺序自动发送"}
+        <h2 className="flex shrink-0 items-center gap-1.5 text-cx-sm font-medium text-cx-fg-2">
+          排队
+          <span className="cx-tabular inline-grid h-4 min-w-4 place-items-center rounded-full bg-cx-active px-1 text-cx-2xs font-semibold text-cx-fg-2">{items.length}</span>
+        </h2>
+        <p className={cn("flex min-w-0 flex-1 items-center gap-1 text-cx-xs", paused ? "text-cx-warning" : "text-cx-fg-4")}>
+          {paused ? <Icon name="alert" size={12} className="shrink-0" /> : null}
+          <span className="truncate">
+            {paused ? pauseLabel(pauseReason) : listHidden && items[0] ? `下一条：${items[0].text}` : "当前回答结束后依次发送"}
+          </span>
         </p>
         {paused ? (
           <Button size="xs" variant="primary" icon="play" disabled={busy || Boolean(editingId) || preparingEdit} onClick={onResume}>
             继续发送
           </Button>
-        ) : (
-          <IconButton size="xs" icon="pause" label="暂停自动发送后续消息" disabled={busy} onClick={() => onPause("user_paused")} />
-        )}
+        ) : pauseButton}
+        {items.length > 1 ? (
+          <IconButton
+            size="xs"
+            icon={listHidden ? "chevronUp" : "chevronDown"}
+            label={listHidden ? "展开队列" : "收起队列"}
+            aria-expanded={!listHidden}
+            disabled={Boolean(editingId)}
+            onClick={() => setCollapsed((value) => !value)}
+          />
+        ) : null}
       </header>
-
       {editError ? <p role="alert" className="mx-3 mb-2 whitespace-pre-wrap break-words text-cx-xs text-cx-warning">{editError}</p> : null}
       {editingId && !items.some((item) => item.queue_id === editingId) ? (
         <div className="mx-3 mb-3 space-y-2">
@@ -242,7 +369,8 @@ export function ConversationQueue({
           </div>
         </div>
       ) : null}
-      <ol className="m-0 flex list-none flex-col p-0 pb-1">
+      {listHidden ? null : (
+      <ol className={cn("m-0 flex list-none flex-col p-0 pb-1", items.length > 4 && "max-h-[min(40vh,236px)] overflow-y-auto")}>
         <AnimatePresence initial={false}>
           {items.map((item, index) => {
             const editing = editingId === item.queue_id;
@@ -266,11 +394,7 @@ export function ConversationQueue({
                 draggable={!busy && !reorderLocked && !fixed && !editing}
                 onDragStart={() => setDraggingId(item.queue_id)}
                 onDragEnd={() => setDraggingId("")}
-                onContextMenu={(event) => {
-                  if (busy || editing || shouldUseNativeContextMenu(event.target, event.currentTarget as HTMLElement)) return;
-                  event.preventDefault();
-                  setRowMenu({ queueId: item.queue_id, x: event.clientX, y: event.clientY });
-                }}
+                onContextMenu={(event) => openRowMenu(event, item.queue_id)}
                 onDragOver={(event) => {
                   if (!reorderLocked) event.preventDefault();
                 }}
@@ -317,6 +441,9 @@ export function ConversationQueue({
                   ) : (
                     <p className="line-clamp-2 whitespace-pre-wrap break-words pt-0.5 text-cx-sm leading-5 text-cx-fg-2">
                       {item.text}
+                      {index === 0 && !paused && !fixed && item.status === "queued" ? (
+                        <span className="ml-1.5 inline-flex rounded bg-cx-accent-soft px-1 align-[1px] text-cx-2xs font-medium leading-4 text-cx-accent">下一条</span>
+                      ) : null}
                     </p>
                   )}
                   {scheduled ? (
@@ -341,7 +468,7 @@ export function ConversationQueue({
                         </Button>
                       ) : null}
                       {attachments.length ? (
-                        <span className="inline-flex items-center gap-1"><Icon name="paperclip" size={12} />{attachments.length}</span>
+                        <span className="inline-flex items-center gap-1"><Icon name="paperclip" size={12} />{attachments.length} 个附件</span>
                       ) : null}
                       {capabilityRefs.map((raw, refIndex) => {
                         const node = normalizeContextNode(raw);
@@ -399,7 +526,7 @@ export function ConversationQueue({
                         </Button>
                       ) : steerAllowed ? (
                         <Button size="xs" variant="soft" icon="target" disabled={busy} onClick={() => onSteer(item.queue_id)} aria-label="引导到当前一轮">
-                          立即发送
+                          引导本轮
                         </Button>
                       ) : null}
                       <IconButton size="xs" icon="arrowUp" label="上移" disabled={busy || reorderLocked || fixed || index === 0} onClick={() => move(item.queue_id, -1)} />
@@ -409,12 +536,7 @@ export function ConversationQueue({
                         icon="pencil"
                         label="编辑"
                         disabled={busy || fixed || preparingEdit}
-                        ref={(node) => {
-                          editButtonRefs.current.set(
-                            item.queue_id,
-                            node as HTMLButtonElement | null,
-                          );
-                        }}
+                        ref={editButtonRef(item.queue_id)}
                         onClick={() => { void startEdit(item); }}
                       />
                       <IconButton size="xs" icon="trash" label="删除" disabled={busy || fixed} className="hover:text-cx-danger" onClick={() => onDelete(item.queue_id)} />
@@ -426,50 +548,8 @@ export function ConversationQueue({
           })}
         </AnimatePresence>
       </ol>
-      {rowMenuTarget ? (
-        <Menu
-          open
-          onOpenChange={(open) => { if (!open) setRowMenu(null); }}
-          anchorPoint={rowMenu ? { x: rowMenu.x, y: rowMenu.y } : null}
-          placement="bottom-start"
-          ariaLabel="队列消息操作"
-          className="min-w-[180px]"
-        >
-          {rowMenuTarget.not_before != null && onSendNow ? (
-            <MenuItem
-              icon="send"
-              disabled={busy || rowMenuTarget.status === "dispatching"}
-              onSelect={() => onSendNow(rowMenuTarget.queue_id)}
-            >
-              立即发送
-            </MenuItem>
-          ) : null}
-          <MenuItem
-            icon="target"
-            disabled={busy || rowMenuTarget.status === "dispatching" || !canSteer || !runningTurnId}
-            description={!runningTurnId ? "当前没有正在执行的轮次" : !canSteer ? "当前 Agent 接入不支持引导" : undefined}
-            onSelect={() => onSteer(rowMenuTarget.queue_id)}
-          >
-            引导到当前一轮
-          </MenuItem>
-          <MenuSeparator />
-          <MenuItem
-            icon="pencil"
-            disabled={busy || rowMenuTarget.status === "dispatching" || preparingEdit}
-            onSelect={() => { void startEdit(rowMenuTarget); }}
-          >
-            编辑
-          </MenuItem>
-          <MenuItem
-            icon="trash"
-            danger
-            disabled={busy || rowMenuTarget.status === "dispatching"}
-            onSelect={() => onDelete(rowMenuTarget.queue_id)}
-          >
-            删除
-          </MenuItem>
-        </Menu>
-      ) : null}
+      )}
+      {menu}
     </section>
   );
 }

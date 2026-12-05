@@ -84,7 +84,7 @@
   --cx-shadow-composer: 0 0 0 1px var(--cx-ring), 0 10px 30px -14px hsl(var(--cx-shadow-color) / 0.2), 0 2px 6px -2px hsl(var(--cx-shadow-color) / 0.06);
   --cx-shadow-composer-focus: 0 0 0 1px var(--cx-ring-strong), 0 14px 38px -14px hsl(var(--cx-shadow-color) / 0.26), 0 2px 6px -2px hsl(var(--cx-shadow-color) / 0.08);
 
-  --cx-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --cx-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --cx-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --cx-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --cx-dur-fast: 120ms;
@@ -215,6 +215,7 @@
 }
 
 .cx-scroll {
+  overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--ink) 16%, transparent) transparent;
 }
@@ -325,13 +326,13 @@ input.cx-field-quiet {
 
 .cx-caret {
   display: inline-block;
-  width: 0.55em;
-  height: 1.05em;
+  width: 2px;
+  height: 1.1em;
   margin-left: 1px;
-  vertical-align: -0.15em;
+  vertical-align: -0.18em;
   border-radius: 1px;
   background: currentColor;
-  opacity: 0.7;
+  opacity: 0.6;
   animation: cx-caret 1s steps(1) infinite;
 }
 

@@ -117,7 +117,7 @@
   color: var(--cx-danger, #c62a2f);
 }
 .desktop-window .workspace-frame { background: var(--chrome, var(--rail)); }
-.desktop-window .workspace-activity-rail { background: var(--chrome, var(--rail)); }
+.desktop-window .workspace-activity-rail { background: transparent; }
 .desktop-window .workspace-frame-content { margin-top: 2px; }
 .desktop-window .cx-sidebar-nav::before { display: none; }
 .desktop-window .cx-settings-web { height: 100%; }

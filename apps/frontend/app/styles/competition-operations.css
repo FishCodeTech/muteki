@@ -1,5 +1,5 @@
 
-.wsettings-skeleton { width: 100vw; height: 100vh; display: grid; grid-template-columns: 232px minmax(0, 1fr); overflow: hidden; background: var(--bg); }
+.wsettings-skeleton { width: 100%; height: 100dvh; display: grid; grid-template-columns: 232px minmax(0, 1fr); overflow: hidden; background: var(--bg); }
 .wsettings-skel-rail { display: flex; flex-direction: column; gap: 8px; padding: 16px 12px; border-right: 1px solid var(--line); background: var(--rail); }
 .wsettings-skeleton .sk-brand { width: 96px; height: 18px; margin: 2px 6px 16px; }
 .wsettings-skeleton .sk-label { width: 64px; height: 11px; margin: 0 6px 6px; }

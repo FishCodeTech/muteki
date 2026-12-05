@@ -177,20 +177,20 @@ export function ToolApproval({
 
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="font-medium text-cx-fg">{title}</div>
-              <div className="mt-0.5 truncate font-cx-mono text-cx-xs text-cx-fg-3">{tool}</div>
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-cx-fg [overflow-wrap:anywhere]">{title}</div>
+              <div className="mt-0.5 truncate font-cx-mono text-cx-xs text-cx-fg-3" title={typeof tool === "string" ? tool : undefined}>{tool}</div>
             </div>
             <span
               className={cn(
-                "shrink-0 rounded-full border px-2 py-0.5 text-cx-xs font-medium transition-colors",
+                "shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-cx-xs font-medium transition-colors",
                 getStatusBadgeClass(status),
               )}
             >
               {getStatusCopy(status)}
             </span>
           </div>
-          {description ? <p className="mt-2 leading-5 text-cx-fg-3">{description}</p> : null}
+          {description ? <p className="mt-2 leading-5 text-cx-fg-3 [overflow-wrap:anywhere]">{description}</p> : null}
           {children ? <div className="mt-3 flex flex-col gap-3">{children}</div> : null}
 
           {parameters.length ? (
@@ -218,9 +218,9 @@ export function ToolApproval({
           className="mx-4 mb-4 grid gap-2 rounded-[10px] border border-cx-border bg-cx-bg-subtle p-3"
         >
           {parameters.map((parameter) => (
-            <div key={parameter.id} className="grid grid-cols-[minmax(0,7rem)_minmax(0,1fr)] items-center gap-3 text-cx-xs">
+            <div key={parameter.id} className="grid grid-cols-[minmax(0,7rem)_minmax(0,1fr)] items-start gap-3 text-cx-xs">
               <dt className="text-cx-fg-3">{parameter.label}</dt>
-              <dd className="min-w-0 break-words font-cx-mono text-cx-fg/85">{parameter.value}</dd>
+              <dd className="min-w-0 font-cx-mono text-cx-fg/85 [overflow-wrap:anywhere]">{parameter.value}</dd>
             </div>
           ))}
         </dl>
@@ -476,7 +476,7 @@ export function ApprovalCard({
   const noDiffFiles = pathList.filter((f) => !diffFilePaths.has(f.path));
 
   const parameters: ToolApprovalParameter[] = [];
-  if (cwd) parameters.push({ id: "cwd", label: "工作目录", value: <code data-testid="approval-cwd" className="break-all">{cwd}</code> });
+  if (cwd) parameters.push({ id: "cwd", label: "工作目录", value: <code data-testid="approval-cwd" className="[overflow-wrap:anywhere]">{cwd}</code> });
   if (scope) parameters.push({ id: "scope", label: "权限范围", value: scope });
   if (expires) parameters.push({ id: "expires", label: "有效期", value: expires });
   if (args && !command) {
@@ -505,7 +505,7 @@ export function ApprovalCard({
         title={expired ? "审批已过期" : title}
         tool={
           <span className="flex min-w-0 flex-col gap-0.5">
-            <span className="whitespace-normal break-words font-cx-sans text-cx-base font-semibold text-cx-fg">
+            <span className="whitespace-normal font-cx-sans text-cx-base font-semibold text-cx-fg [overflow-wrap:anywhere]">
               {action}
             </span>
           </span>
@@ -581,7 +581,7 @@ export function ApprovalCard({
                   data-approval-path={file.path}
                 >
                   <Icon name="file" size={14} className="mt-[3px] shrink-0 text-cx-fg-4" />
-                  <span className="min-w-0 flex-1 break-all">{file.path}</span>
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{file.path}</span>
                   {file.status ? (
                     <span className="shrink-0 rounded bg-cx-bg px-1.5 font-cx-sans text-cx-xs leading-5 text-cx-fg-3">
                       {statusLabel(file.status)}

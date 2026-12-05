@@ -622,9 +622,14 @@ async fn instance_config(s: &AppState, plan: &TurnPlan) -> Result<InstanceConfig
     })
 }
 
-pub(crate) fn state_dir(s: &AppState) -> PathBuf {
+pub fn state_dir(s: &AppState) -> PathBuf {
     let dir = s.store.get("system", "state_dir").ok().flatten();
-    PathBuf::from(dir.as_ref().and_then(Value::as_str).unwrap_or(".state"))
+    dir.as_ref()
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| s.store.root_dir().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(".state"))
 }
 
 /// Root that Worker containers and the Runner address paths against. Draft and
@@ -3199,13 +3204,13 @@ pub async fn stop_background_task(s: &Arc<AppState>, tid: &str, body: &Value, ke
         if agent["cancel_supported"] != true {
             return Err(code(StatusCode::CONFLICT, "runtime.native_cancel_unsupported", "The provider has not exposed cancellation for this native agent"));
         }
-    } else if session.adapter_id != "droid.rpc" && !matches!(session.engine.as_str(), "claude" | "codex")
+    } else if !matches!(session.adapter_id.as_str(), "droid.rpc" | "devin.acp") && !matches!(session.engine.as_str(), "claude" | "codex")
         && !(task_id.is_none() && v["thread"]["state"]["agents"]["agents"].as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["cancel_supported"] == true)))
     {
         return Err(code(StatusCode::CONFLICT, "runtime.background_stop_unsupported", "The provider has not exposed cancellation for this background work"));
     }
-    if session.adapter_id == "droid.rpc" && task_id.is_none() {
+    if matches!(session.adapter_id.as_str(), "droid.rpc" | "devin.acp") && task_id.is_none() {
         let tasks = v["native_session"]["background_task_list"].as_array().into_iter().flatten();
         for id in tasks.filter_map(|task| task["id"].as_str()) {
             session.send(SessionCommand::StopBackgroundTask { task_id: Some(id.to_owned()) })
@@ -3443,6 +3448,7 @@ mod tests {
         assert_eq!(plan(&json!({"adapter_id":"pi.rpc","interaction_mode":"plan"})).unwrap_err().code, "conversation.interaction_mode_unsupported");
         assert_eq!(plan(&json!({"adapter_id":"claude.sdk","interaction_mode":"plan"})).unwrap().interaction_mode, "plan");
         assert_eq!(plan(&json!({"adapter_id":"cursor.sdk","access_mode":"full-access","interaction_mode":"plan"})).unwrap().interaction_mode, "plan");
+        assert_eq!(plan(&json!({"adapter_id":"cursor.sdk","access_mode":"auto","interaction_mode":"plan"})).unwrap().interaction_mode, "plan");
         assert_eq!(plan(&json!({"adapter_id":"opencode.server","interaction_mode":"plan"})).unwrap().interaction_mode, "plan");
         let plan = plan(&json!({"adapter_id":"codex","model":"gpt-5","effort":"high"})).unwrap();
         assert_eq!(plan.adapter_id, "codex.app_server");
@@ -3499,7 +3505,7 @@ mod tests {
         assert_eq!(rewind["invocable"], true);
         for (adapter, expected) in [
             ("droid.rpc", [("approval", "supported"), ("user_input", "supported"), ("steer", "supported"), ("plan", "unsupported")]),
-            ("cursor.sdk", [("approval", "unsupported"), ("user_input", "unsupported"), ("steer", "unsupported"), ("plan", "supported")]),
+            ("cursor.sdk", [("approval", "unsupported"), ("user_input", "unsupported"), ("steer", "supported"), ("plan", "supported")]),
         ] {
             let (connection, _) = super::connection("e1", &json!({"runtime":{"adapter_id":adapter}})).unwrap();
             for (key, want) in expected {

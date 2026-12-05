@@ -46,6 +46,7 @@ import { useConversationLocalPreview } from "@/lib/conversationPreviewMode";
 import { rebaseSidebarPreferences, sameSidebarPreferences } from "@/lib/sidebarPreferenceMerge";
 import { formatWakeTime, inboxStateOf, nextWakeAt, pruneTimeMap, type InboxState } from "@/lib/sidebarInbox";
 import { publishSidebarThreadStates, registerSidebarCommandHandler, type SidebarThreadState } from "@/lib/sidebarThreadBridge";
+import type { PaneMapCell } from "@/lib/paneDrop";
 import type { SidebarBulkActions, SidebarLabels, SidebarProjectFilter } from "@/components/chat/sidebar/types";
 
 const PINNED_THREADS_KEY = "muteki.sidebar.pinned-threads.v1";
@@ -279,6 +280,10 @@ export interface ConversationSidebarProps {
   onWidthPreview?: (width: number | null) => void;
   loading?: boolean;
   className?: string;
+  paneWorkspace?: string;
+  paneMap?: PaneMapCell[];
+  onOpenThreadInSplit?: (threadId: string) => void;
+  canOpenInSplit?: boolean;
 }
 
 const ACTIVITY_PREFS_KEY = "muteki.sidebar.activity-view.v2";
@@ -387,6 +392,10 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   onWidthPreview,
   loading = false,
   className = "",
+  paneWorkspace,
+  paneMap,
+  onOpenThreadInSplit,
+  canOpenInSplit = true,
 }: ConversationSidebarProps) {
   const mobile = useMediaQuery("(max-width: 768px)");
   const localPreview = useConversationLocalPreview();
@@ -1695,6 +1704,10 @@ export const ConversationSidebar = memo(function ConversationSidebar({
         onGroupChange={changeGroupMode}
         collapsed={false}
         loading={loading}
+        paneWorkspace={paneWorkspace}
+        paneMap={paneMap}
+        onOpenInSplit={onOpenThreadInSplit}
+        canOpenInSplit={canOpenInSplit}
       />
       {projectNavigationOnly ? (
         <div className="border-t border-cx-border-subtle px-3 py-2 text-cx-2xs text-cx-fg-4">

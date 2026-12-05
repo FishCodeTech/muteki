@@ -245,19 +245,19 @@
 .cx-prose .cx-md-code { margin-top: var(--cx-prose-gap); margin-bottom: 0; }
 .cx-prose-sm .cx-md-code { font-size: var(--text-cx-xs); }
 
-.cx-prose[data-streaming="true"]:not([data-words]) > .cx-md-block:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
-.cx-prose[data-streaming="true"]:not([data-words]) > .cx-md-block:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(ul, ol, p)))::after,
-.cx-prose[data-streaming="true"]:not([data-words]) > .cx-md-block:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
-.cx-prose[data-streaming="true"]:not([data-words]) > .cx-md-block:last-child > blockquote:last-child > p:last-child::after {
+.cx-prose[data-streaming="true"] > .cx-md-block:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.cx-prose[data-streaming="true"] > .cx-md-block:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(ul, ol, p)))::after,
+.cx-prose[data-streaming="true"] > .cx-md-block:last-child > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+.cx-prose[data-streaming="true"] > .cx-md-block:last-child > blockquote:last-child > p:last-child::after {
   content: "";
   display: inline-block;
-  width: 0.5em;
-  height: 1.05em;
+  width: 2px;
+  height: 1.1em;
   margin-left: 2px;
-  vertical-align: -0.16em;
-  border-radius: 1.5px;
+  vertical-align: -0.18em;
+  border-radius: 1px;
   background: currentColor;
-  opacity: 0.55;
+  opacity: 0.6;
   animation: cx-caret 1s steps(1) infinite;
 }
 

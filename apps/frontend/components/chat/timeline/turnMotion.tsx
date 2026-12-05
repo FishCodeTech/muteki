@@ -177,10 +177,98 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(active:
   return setNode;
 }
 
+const FOLLOW_MS = 260;
+const PINNED_SLACK_PX = 6;
+const INTENT_WINDOW_MS = 700;
+
+export function useFollowBottom<T extends HTMLElement = HTMLDivElement>(active: boolean) {
+  const reduced = useReducedMotion();
+  const [node, setNode] = useState<T | null>(null);
+  const [detached, setDetached] = useState(false);
+  const jumpRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    setDetached(false);
+    if (!node || !active) return;
+    let pinned = true;
+    let frame = 0;
+    let intentAt = -Infinity;
+    const target = () => node.scrollHeight - node.clientHeight;
+    const stop = () => cancelAnimationFrame(frame);
+    const glide = (instant = false) => {
+      stop();
+      const from = node.scrollTop;
+      if (instant || reduced || target() - from < 1) {
+        node.scrollTop = target();
+        return;
+      }
+      const startedAt = performance.now();
+      const step = (now: number) => {
+        const progress = Math.min(1, (now - startedAt) / FOLLOW_MS);
+        node.scrollTop = from + (target() - from) * (1 - (1 - progress) ** 4);
+        if (progress < 1) frame = requestAnimationFrame(step);
+      };
+      frame = requestAnimationFrame(step);
+    };
+    const pin = (value: boolean) => {
+      pinned = value;
+      setDetached(!value);
+    };
+    const onContent = () => { if (pinned) glide(); };
+    const onIntent = () => {
+      intentAt = performance.now();
+      stop();
+    };
+    const onScrollbarPress = (event: PointerEvent) => {
+      if (event.target === node && event.offsetX >= node.clientWidth) onIntent();
+    };
+    const onWheel = (event: WheelEvent) => {
+      onIntent();
+      if (event.deltaY < 0 && target() > 1) pin(false);
+    };
+    const onScroll = () => {
+      if (performance.now() - intentAt > INTENT_WINDOW_MS) return;
+      pin(target() - node.scrollTop <= PINNED_SLACK_PX);
+    };
+    glide(true);
+    jumpRef.current = () => { pin(true); glide(); };
+    node.addEventListener("wheel", onWheel, { passive: true });
+    node.addEventListener("touchmove", onIntent, { passive: true });
+    node.addEventListener("pointerdown", onScrollbarPress, { passive: true });
+    node.addEventListener("scroll", onScroll, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onContent);
+    observer?.observe(node);
+    for (const child of Array.from(node.children)) observer?.observe(child);
+    const mutations = new MutationObserver(() => {
+      for (const child of Array.from(node.children)) observer?.observe(child);
+      onContent();
+    });
+    mutations.observe(node, { childList: true });
+    return () => {
+      stop();
+      jumpRef.current = () => {};
+      observer?.disconnect();
+      mutations.disconnect();
+      node.removeEventListener("wheel", onWheel);
+      node.removeEventListener("touchmove", onIntent);
+      node.removeEventListener("pointerdown", onScrollbarPress);
+      node.removeEventListener("scroll", onScroll);
+    };
+  }, [node, active, reduced]);
+  const jump = useCallback(() => jumpRef.current(), []);
+  return { ref: setNode, detached: active && detached, jump };
+}
+
 const WORDS_PER_SECOND = 60;
 const CATCH_UP_CHARS = 240;
 const LAG_SECONDS = 0.35;
 const MIN_CHARS_PER_SECOND = 24;
+
+export function useRestoredLength(text: string, restoreKey?: object | true): number {
+  const restored = useRef<{ key?: object | true; length: number }>({ length: 0 });
+  if (restoreKey === undefined) return 0;
+  if (restoreKey === true || restored.current.key !== restoreKey) restored.current = { key: restoreKey, length: text.length };
+  return restored.current.length;
+}
 
 export function useSmoothText(text: string, streaming: boolean, restoreKey?: object | true): string {
   const reduced = useReducedMotion();

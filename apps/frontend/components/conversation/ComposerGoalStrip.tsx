@@ -63,7 +63,7 @@ export function ComposerGoalStrip({
   return (
     <section
       className={cn(
-        "mx-2 mb-[-1px] flex items-center gap-2 overflow-hidden rounded-t-2xl border border-b-0 border-cx-border bg-cx-bg-subtle px-3 py-1.5",
+        "flex min-h-9 items-center gap-2 py-1.5 pl-3 pr-1.5",
         className,
       )}
       aria-label={`目标 · ${label}`}

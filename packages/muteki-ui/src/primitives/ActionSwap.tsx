@@ -36,15 +36,15 @@ export function ActionSwapIcon({
 
   const initial =
     animation === "roll"
-      ? { opacity: 0, y: 6 }
-      : { opacity: 0, scale: 0.72, filter: "blur(3px)" };
+      ? { opacity: 0, transform: "translateY(6px)" }
+      : { opacity: 0, transform: "scale(0.92)", filter: "blur(2px)" };
 
   const animate =
     animation === "roll"
-      ? { opacity: 1, y: 0, transition: SPRING_SWAP }
+      ? { opacity: 1, transform: "translateY(0px)", transition: SPRING_SWAP }
       : {
           opacity: 1,
-          scale: 1,
+          transform: "scale(1)",
           filter: "blur(0px)",
           transition: SPRING_SWAP,
           transitionEnd: { filter: "none" },
@@ -52,8 +52,8 @@ export function ActionSwapIcon({
 
   const exit =
     animation === "roll"
-      ? { opacity: 0, y: -6, transition: { duration: 0.12, ease: EASE_OUT } }
-      : { opacity: 0, scale: 0.72, filter: "blur(3px)", transition: { duration: 0.12, ease: EASE_OUT } };
+      ? { opacity: 0, transform: "translateY(-6px)", transition: { duration: 0.12, ease: EASE_OUT } }
+      : { opacity: 0, transform: "scale(0.92)", filter: "blur(2px)", transition: { duration: 0.12, ease: EASE_OUT } };
 
   return (
     <span className={cn("relative inline-grid shrink-0 place-items-center", className)}>
@@ -105,14 +105,34 @@ export function ActionSwapRollText({ value, children, className }: ActionSwapRol
       <AnimatePresence initial={false}>
         <motion.span
           key={String(value)}
-          initial={{ y: "90%", opacity: 0 }}
-          animate={{ y: "0%", opacity: 1, transition: SPRING_SWAP }}
-          exit={{ y: "-90%", opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
+          initial={{ transform: "translateY(90%)", opacity: 0 }}
+          animate={{ transform: "translateY(0%)", opacity: 1, transition: SPRING_SWAP }}
+          exit={{ transform: "translateY(-90%)", opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
           className="col-start-1 row-start-1 inline-block whitespace-nowrap"
         >
           {children}
         </motion.span>
       </AnimatePresence>
+    </span>
+  );
+}
+
+export interface ActionSwapLabelProps {
+  active?: boolean;
+  idle: ReactNode;
+  activeLabel: ReactNode;
+  className?: string;
+}
+
+export function ActionSwapLabel({ active = false, idle, activeLabel, className }: ActionSwapLabelProps) {
+  return (
+    <span className={cn("inline-grid place-items-center whitespace-nowrap", className)}>
+      <span aria-hidden={active || undefined} className={cn("col-start-1 row-start-1", active && "invisible")}>
+        {idle}
+      </span>
+      <span aria-hidden={!active || undefined} className={cn("col-start-1 row-start-1", !active && "invisible")}>
+        {activeLabel}
+      </span>
     </span>
   );
 }

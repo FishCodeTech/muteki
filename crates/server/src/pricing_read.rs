@@ -214,6 +214,64 @@ fn engine(raw: &str) -> String {
     }
     .to_string()
 }
+fn normalize_speed(raw: &str) -> &str {
+    match raw {
+        "default" => "standard",
+        "priority" => "fast",
+        other => other,
+    }
+}
+fn parse_context_tokens(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let (digits, scale) = if let Some(prefix) = trimmed.strip_suffix('m') {
+        (prefix, 1_000_000.0)
+    } else if let Some(prefix) = trimmed.strip_suffix('k') {
+        (prefix, 1_000.0)
+    } else {
+        (trimmed.as_str(), 1.0)
+    };
+    let value = digits.parse::<f64>().ok()?;
+    let scaled = value * scale;
+    (scaled.is_finite() && scaled > 0.0).then_some(scaled)
+}
+fn first_party_prefixes(model: &str) -> &'static [&'static str] {
+    if model.starts_with("gemini-") {
+        &["gemini", "google"]
+    } else if model.starts_with("grok-") {
+        &["xai"]
+    } else if model.starts_with("glm-") {
+        &["zai"]
+    } else if model.starts_with("kimi-") {
+        &["moonshot", "moonshotai"]
+    } else if model.starts_with("minimax-") {
+        &["minimax"]
+    } else if model.starts_with("deepseek-") {
+        &["deepseek"]
+    } else if model.starts_with("mistral-") {
+        &["mistral"]
+    } else if model.starts_with("qwen") {
+        &["dashscope", "alibaba"]
+    } else if model.starts_with("muse-") {
+        &["meta"]
+    } else {
+        &[]
+    }
+}
+fn resolve_droid_base(rates: &BTreeMap<String, Value>, raw_model: &str) -> Option<String> {
+    if rates.contains_key(raw_model) {
+        return Some(raw_model.to_owned());
+    }
+    if raw_model.starts_with("claude-") {
+        let hyphenated = raw_model.replace('.', "-");
+        if rates.contains_key(&hyphenated) {
+            return Some(hyphenated);
+        }
+    }
+    first_party_prefixes(raw_model)
+        .iter()
+        .map(|prefix| format!("{prefix}/{raw_model}"))
+        .find(|candidate| rates.contains_key(candidate))
+}
 fn identity(raw: &Value) -> Result<Value, String> {
     if !raw.is_object() || text(raw, "engine").is_empty() || text(raw, "model").is_empty() {
         return Err("engine and model are required".into());
@@ -224,7 +282,8 @@ fn identity(raw: &Value) -> Result<Value, String> {
         if text(raw, "speed").is_empty() {
             return Err("speed must be a nonempty identifier".into());
         }
-        let speed = text(raw, "speed").to_lowercase();
+        let lowered = text(raw, "speed").to_lowercase();
+        let speed = normalize_speed(&lowered);
         if speed != "standard" {
             item["speed"] = json!(speed);
         }
@@ -373,6 +432,9 @@ fn parse_rates(document: &Value) -> BTreeMap<String, Value> {
                 }
                 if let Some(fast) = tier(raw, "_ultrafast") {
                     row["ultrafast"] = fast;
+                }
+                if let Some(flex) = tier(raw, "_flex") {
+                    row["flex"] = flex;
                 }
                 let key = model.trim().to_lowercase();
                 if key.starts_with("xai/grok-") || key.starts_with("grok/grok-") {
@@ -543,7 +605,7 @@ pub fn catalog(store: &Store, search: &str, selected_engine: &str) -> rusqlite::
         .iter()
         .filter(|(key, _)| key.contains(&query))
         .map(|(key, row)| {
-            let tiers: Vec<_> = ["standard", "fast", "ultrafast"]
+            let tiers: Vec<_> = ["standard", "fast", "ultrafast", "flex"]
                 .into_iter()
                 .filter(|tier| row.get(*tier).is_some())
                 .collect();
@@ -680,11 +742,51 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
         }
         let mut key = model.to_string();
         let eng = text(&item, "engine");
+        let mut effective_speed = speed.to_owned();
+        let mut cursor_speed_explicit = raw.get("speed").is_some_and(|v| !v.is_null());
+        let mut cursor_context_tokens: Option<f64> = None;
         if matches!(eng, "grok" | "agy") && reference.is_none()
             && let Ok((base, selections)) = crate::agent_runtime::catalog::configured_model_selection(model)
             && selections.iter().all(|selection| matches!(selection.id.as_str(), "acp:cfg:context" | "acp:cfg:context_window" | "acp:cfg:contextWindow"))
         {
             key = base;
+        } else if eng == "cursor"
+            && reference.is_none()
+            && let Ok((base, selections)) = crate::agent_runtime::catalog::configured_model_selection(model)
+            && !selections.is_empty()
+            && selections.iter().all(|selection| {
+                matches!(
+                    selection.id.as_str(),
+                    "acp:cfg:context"
+                        | "acp:cfg:context_window"
+                        | "acp:cfg:contextWindow"
+                        | "acp:cfg:fast"
+                        | "acp:cfg:effort"
+                        | "acp:cfg:reasoning"
+                        | "acp:cfg:reasoning_effort"
+                        | "acp:cfg:thinking"
+                )
+            })
+        {
+            key = base;
+            for selection in selections {
+                let val = selection.value.as_str().unwrap_or("");
+                match selection.id.as_str() {
+                    "acp:cfg:fast" if !cursor_speed_explicit => {
+                        if val.eq_ignore_ascii_case("true") {
+                            effective_speed = "fast".to_owned();
+                            cursor_speed_explicit = true;
+                        } else if val.eq_ignore_ascii_case("false") {
+                            effective_speed = "standard".to_owned();
+                            cursor_speed_explicit = true;
+                        }
+                    }
+                    "acp:cfg:context" | "acp:cfg:context_window" | "acp:cfg:contextWindow" => {
+                        cursor_context_tokens = parse_context_tokens(val);
+                    }
+                    _ => {}
+                }
+            }
         }
         if reference.is_none() {
             if text(raw, "catalog_provider") == "ollama-cloud"
@@ -706,6 +808,33 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
                 } else {
                     format!("xai/{key}")
                 };
+            } else if eng == "agy"
+                && item.get("provider_id").is_none()
+                && !key.contains('/')
+                && !rates.contains_key(&key)
+                && key.starts_with("gemini-")
+            {
+                if let Some(prefixed) = ["gemini", "google"]
+                    .into_iter()
+                    .map(|prefix| format!("{prefix}/{key}"))
+                    .find(|candidate| rates.contains_key(candidate))
+                {
+                    key = prefixed;
+                }
+            } else if eng == "droid"
+                && item.get("provider_id").is_none()
+                && !key.contains('/')
+                && !rates.contains_key(&key)
+            {
+                if raw.get("speed").is_none()
+                    && let Some(base) = key.strip_suffix("-fast")
+                    && let Some(resolved) = resolve_droid_base(&rates, base)
+                {
+                    key = resolved;
+                    effective_speed = "fast".to_owned();
+                } else if let Some(resolved) = resolve_droid_base(&rates, &key) {
+                    key = resolved;
+                }
             } else if !key.contains('/') && item.get("provider_id").is_some() {
                 key = format!("{}/{key}", text(&item, "provider_id").to_lowercase());
             }
@@ -764,15 +893,16 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
                     + number(&raw["cache_write"])?,
             )
         });
+        let resolved_speed = effective_speed.as_str();
         let mut unknown = false;
         if eng == "cursor" {
             let meta = &rate["cursor_pricing"];
-            if (raw.get("speed").is_none() && !text(meta, "fast_model_id").is_empty())
-                || !["standard", "fast"].contains(&speed)
+            if (!cursor_speed_explicit && !text(meta, "fast_model_id").is_empty())
+                || !["standard", "fast"].contains(&resolved_speed)
             {
                 unknown = true;
             }
-            if speed == "fast" && !text(meta, "variant").contains("fast") {
+            if resolved_speed == "fast" && !text(meta, "variant").contains("fast") {
                 if let Some(next) = rates.get(&format!("cursor/{}", text(meta, "fast_model_id"))) {
                     rate = next;
                 } else {
@@ -782,10 +912,10 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
             if let Some(threshold) =
                 number(&rate["cursor_pricing"]["long_context_threshold_input_tokens"])
             {
-                if let Some(prompt) = prompt {
+                if let Some(tokens) = prompt.or(cursor_context_tokens) {
                     let target = text(
                         &rate["cursor_pricing"],
-                        if prompt > threshold {
+                        if tokens > threshold {
                             "long_context_model_id"
                         } else {
                             "short_context_model_id"
@@ -806,13 +936,13 @@ pub fn resolve(store: &Store, items: &[Value]) -> Result<Value, String> {
         let tier = if eng == "cursor" {
             "standard"
         } else if rate.get("long_context").is_some() && prompt.unwrap_or(0.0) > 200000.0 {
-            if speed == "standard" {
+            if resolved_speed == "standard" {
                 "long_context"
             } else {
                 "unsupported"
             }
         } else {
-            speed
+            resolved_speed
         };
         if unknown || rate.get(tier).is_none() {
             result["status"] = json!("unknown-tier");
@@ -945,5 +1075,294 @@ mod refresh_tests {
         assert!(rows.is_empty());
         assert_eq!(meta["status"], "unavailable");
         assert_eq!(meta["last_error"], "timeout");
+    }
+    fn rich_feed() -> Value {
+        json!({
+            "_meta": {"schema_version": 1, "generated_at": "2026-12-04T00:00:00Z"},
+            "gpt-6.2-sol": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000010,
+                "cache_read_input_token_cost": 0.0000001,
+                "input_cost_per_token_priority": 0.000004,
+                "output_cost_per_token_priority": 0.000020,
+                "input_cost_per_token_ultrafast": 0.000006,
+                "output_cost_per_token_ultrafast": 0.000030,
+                "input_cost_per_token_flex": 0.000001,
+                "output_cost_per_token_flex": 0.000005
+            },
+            "cursor/grok-4.7": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000006,
+                "_cursor_pricing": {
+                    "variant": "standard",
+                    "fast_model_id": "grok-4.7-fast",
+                    "long_context_threshold_input_tokens": 256000,
+                    "long_context_model_id": "grok-4.7-long"
+                }
+            },
+            "cursor/grok-4.7-fast": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000012,
+                "_cursor_pricing": {
+                    "variant": "fast",
+                    "long_context_threshold_input_tokens": 256000,
+                    "long_context_model_id": "grok-4.7-fast-long"
+                }
+            },
+            "cursor/grok-4.7-long": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000012,
+                "_cursor_pricing": {
+                    "variant": "500k",
+                    "fast_model_id": "grok-4.7-fast-long",
+                    "long_context_threshold_input_tokens": 256000,
+                    "long_context_model_id": "grok-4.7-long",
+                    "short_context_model_id": "grok-4.7"
+                }
+            },
+            "cursor/grok-4.7-fast-long": {
+                "input_cost_per_token": 0.000006,
+                "output_cost_per_token": 0.000018,
+                "_cursor_pricing": {
+                    "variant": "500k fast",
+                    "long_context_threshold_input_tokens": 256000,
+                    "long_context_model_id": "grok-4.7-fast-long",
+                    "short_context_model_id": "grok-4.7-fast"
+                }
+            },
+            "cursor/composer-2.5": {
+                "input_cost_per_token": 0.0000005,
+                "output_cost_per_token": 0.0000025,
+                "_cursor_pricing": {"variant": "standard", "fast_model_id": "composer-2.5-fast"}
+            },
+            "cursor/composer-2.5-fast": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "_cursor_pricing": {"variant": "fast"}
+            },
+            "cursor/claude-opus-5-5": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+                "_cursor_pricing": {"variant": "standard"}
+            },
+            "gemini/gemini-4-neon": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            },
+            "google/gemini-4-argon": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020
+            },
+            "claude-fable-5-1": {
+                "input_cost_per_token": 0.000010,
+                "output_cost_per_token": 0.000050
+            },
+            "claude-opus-5-5": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+                "provider_specific_entry": {"fast": 2}
+            },
+            "claude-opus-4-8": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025
+            },
+            "xai/grok-4.7": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000006
+            },
+            "moonshot/kimi-k3": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            },
+            "zai/glm-5.3": {
+                "input_cost_per_token": 0.0000014,
+                "output_cost_per_token": 0.0000044
+            },
+            "minimax/minimax-m3": {
+                "input_cost_per_token": 0.0000003,
+                "output_cost_per_token": 0.0000012
+            },
+            "dashscope/qwen3.8-max": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000006
+            },
+            "mistral/mistral-large-4": {
+                "input_cost_per_token": 0.0000007,
+                "output_cost_per_token": 0.0000021
+            },
+            "meta/muse-spark-1.3": {
+                "input_cost_per_token": 0.00000125,
+                "output_cost_per_token": 0.00000425
+            },
+            "openrouter/auto": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000001
+            },
+            "other/kimi-k3": {
+                "input_cost_per_token": 0.000009,
+                "output_cost_per_token": 0.000019
+            },
+            "devin/swe-2-1-medium": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000010
+            }
+        })
+    }
+    #[test]
+    fn resolves_codex_priority_flex_and_override_symmetry() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .put(
+                LIVE_COLLECTION,
+                LIVE_KEY,
+                &json!({"source": RATE_URL, "document": rich_feed(), "fetched_at": 100.0}),
+            )
+            .unwrap();
+        let resolved = resolve(
+            &store,
+            &[
+                json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "priority"}),
+                json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "fast"}),
+                json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "ultrafast"}),
+                json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "flex"}),
+            ],
+        )
+        .unwrap();
+        let items = resolved["items"].as_array().unwrap();
+        assert_eq!(items[0]["status"], "catalog");
+        assert_eq!(items[0]["rates"], items[1]["rates"]);
+        assert_eq!(items[0]["rates"]["input"], 4.0);
+        assert_eq!(items[2]["rates"]["input"], 6.0);
+        assert_eq!(items[3]["rates"]["input"], 1.0);
+        assert_eq!(items[3]["rates"]["output"], 5.0);
+
+        let cat = catalog(&store, "gpt-6.2-sol", "").unwrap();
+        assert_eq!(
+            cat["catalog"][0]["tiers"],
+            json!(["standard", "fast", "ultrafast", "flex"])
+        );
+
+        write_config(
+            &store,
+            "override",
+            &json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "fast", "rates": {"input": 7.0, "output": 21.0}}),
+            false,
+        )
+        .unwrap();
+        let custom_via_priority = resolve(
+            &store,
+            &[json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "priority"})],
+        )
+        .unwrap();
+        assert_eq!(custom_via_priority["items"][0]["status"], "custom");
+        assert_eq!(custom_via_priority["items"][0]["rates"]["input"], 7.0);
+
+        write_config(
+            &store,
+            "override",
+            &json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "priority"}),
+            true,
+        )
+        .unwrap();
+        write_config(
+            &store,
+            "override",
+            &json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "priority", "rates": {"input": 9.0, "output": 27.0}}),
+            false,
+        )
+        .unwrap();
+        let custom_via_fast = resolve(
+            &store,
+            &[json!({"engine": "codex", "model": "gpt-6.2-sol", "speed": "fast"})],
+        )
+        .unwrap();
+        assert_eq!(custom_via_fast["items"][0]["status"], "custom");
+        assert_eq!(custom_via_fast["items"][0]["rates"]["input"], 9.0);
+    }
+    #[test]
+    fn resolves_cursor_variants_agy_droid_and_devin() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .put(
+                LIVE_COLLECTION,
+                LIVE_KEY,
+                &json!({"source": RATE_URL, "document": rich_feed(), "fetched_at": 100.0}),
+            )
+            .unwrap();
+        let resolved = resolve(
+            &store,
+            &[
+                json!({"engine": "cursor", "model": "grok-4.7[context=256k,reasoning_effort=low,fast=false]"}),
+                json!({"engine": "cursor", "model": "grok-4.7[context=500k,reasoning_effort=low,fast=false]"}),
+                json!({"engine": "cursor", "model": "grok-4.7[context=500k,reasoning_effort=low,fast=true]"}),
+                json!({"engine": "cursor", "model": "grok-4.7[context=500k,reasoning_effort=low,fast=false]", "input_tokens": 100000}),
+                json!({"engine": "cursor", "model": "composer-2.5"}),
+                json!({"engine": "cursor", "model": "composer-2.5[fast=false]"}),
+                json!({"engine": "cursor", "model": "composer-2.5[fast=true]"}),
+                json!({"engine": "cursor", "model": "claude-opus-5-5[context=300k,effort=low,fast=false]"}),
+                json!({"engine": "cursor", "model": "claude-opus-5-5[context=300k,effort=low,fast=true]"}),
+                json!({"engine": "agy", "model": "gemini-4-neon"}),
+                json!({"engine": "agy", "model": "gemini-4-argon"}),
+                json!({"engine": "droid", "model": "claude-fable-5.1"}),
+                json!({"engine": "droid", "model": "claude-opus-5-5-fast"}),
+                json!({"engine": "droid", "model": "claude-opus-4-8-fast"}),
+                json!({"engine": "droid", "model": "gemini-4-argon"}),
+                json!({"engine": "droid", "model": "grok-4.7"}),
+                json!({"engine": "droid", "model": "kimi-k3"}),
+                json!({"engine": "droid", "model": "glm-5.3"}),
+                json!({"engine": "droid", "model": "minimax-m3"}),
+                json!({"engine": "droid", "model": "qwen3.8-max"}),
+                json!({"engine": "droid", "model": "mistral-large-4"}),
+                json!({"engine": "droid", "model": "muse-spark-1.3"}),
+                json!({"engine": "droid", "model": "auto"}),
+                json!({"engine": "devin", "model": "swe-2-1-medium"}),
+            ],
+        )
+        .unwrap();
+        let items = resolved["items"].as_array().unwrap();
+        assert_eq!(items[0]["status"], "catalog");
+        assert_eq!(items[0]["rates"]["input"], 2.0);
+        assert_eq!(items[1]["status"], "catalog");
+        assert_eq!(items[1]["rates"]["input"], 4.0);
+        assert_eq!(items[2]["status"], "catalog");
+        assert_eq!(items[2]["rates"]["input"], 6.0);
+        assert_eq!(items[3]["status"], "catalog");
+        assert_eq!(items[3]["rates"]["input"], 2.0);
+        assert_eq!(items[4]["status"], "unknown-tier");
+        assert_eq!(items[5]["status"], "catalog");
+        assert_eq!(items[5]["rates"]["input"], 0.5);
+        assert_eq!(items[6]["status"], "catalog");
+        assert_eq!(items[6]["rates"]["input"], 3.0);
+        assert_eq!(items[7]["status"], "catalog");
+        assert_eq!(items[7]["rates"]["input"], 4.0);
+        assert_eq!(items[8]["status"], "unknown-tier");
+        assert_eq!(items[9]["status"], "catalog");
+        assert_eq!(items[9]["rates"]["input"], 3.0);
+        assert_eq!(items[10]["status"], "catalog");
+        assert_eq!(items[10]["rates"]["input"], 4.0);
+        assert_eq!(items[11]["status"], "catalog");
+        assert_eq!(items[11]["rates"]["input"], 10.0);
+        assert_eq!(items[12]["status"], "catalog");
+        assert_eq!(items[12]["rates"]["input"], 8.0);
+        assert_eq!(items[13]["status"], "unknown-tier");
+        assert_eq!(items[14]["status"], "catalog");
+        assert_eq!(items[14]["rates"]["input"], 4.0);
+        assert_eq!(items[15]["status"], "catalog");
+        assert_eq!(items[15]["rates"]["input"], 2.0);
+        assert_eq!(items[16]["status"], "catalog");
+        assert_eq!(items[16]["rates"]["input"], 3.0);
+        assert_eq!(items[17]["status"], "catalog");
+        assert_eq!(items[17]["rates"]["input"], 1.4);
+        assert_eq!(items[18]["status"], "catalog");
+        assert_eq!(items[18]["rates"]["input"], 0.3);
+        assert_eq!(items[19]["status"], "catalog");
+        assert_eq!(items[19]["rates"]["input"], 2.0);
+        assert_eq!(items[20]["status"], "catalog");
+        assert_eq!(items[20]["rates"]["input"], 0.7);
+        assert_eq!(items[21]["status"], "catalog");
+        assert_eq!(items[21]["rates"]["input"], 1.25);
+        assert_eq!(items[22]["status"], "missing");
+        assert_eq!(items[23]["status"], "catalog");
+        assert_eq!(items[23]["rates"]["input"], 2.0);
     }
 }

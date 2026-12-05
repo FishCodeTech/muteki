@@ -1072,15 +1072,11 @@ function SrcWorkbenchBody({
     </>,
     composerAccessory: (
       <div className="flex w-full min-w-0 flex-col gap-1">
-        <div className="mb-2 flex w-full min-w-0 items-center justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <StudioContextTray threadId={threadId} className="mb-0" />
-          </div>
-          <StudioSaveIndicator />
-        </div>
+        <StudioContextTray threadId={threadId} />
         <PendingSuggestionTray />
       </div>
     ),
+    composerProjectAccessory: <StudioSaveIndicator className="h-6 rounded-[7px] text-cx-sm font-medium" />,
     composerControls: undefined,
     composerHandle: studioComposer,
     composerRefs: (): ComposerCapabilityRef[] => {

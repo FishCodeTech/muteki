@@ -5,7 +5,7 @@ import { cn } from "@/lib/cn";
 import { copyToClipboard } from "@/lib/clipboard";
 import type { ConversationReadiness, ReadinessBlocker } from "@/lib/conversationReadiness";
 import { Icon, type IconName } from "@muteki/ui";
-import { Button, Popover, Spinner } from "@muteki/ui";
+import { ActionSwapLabel, Button, Popover, Spinner } from "@muteki/ui";
 import { ConversationRouteLink } from "./ConversationNavigation";
 
 export interface ConversationReadinessBannerProps {
@@ -108,7 +108,7 @@ function BlockerActions({
       ) : null}
       {blocker.recovery === "probe" || blocker.kind === "runtime_unhealthy" ? (
         <Button size="xs" variant="secondary" icon="refresh" loading={probing} data-testid="conversation-readiness-probe" onClick={onProbe}>
-          {probing ? "验证中…" : "验证 Agent"}
+          <ActionSwapLabel active={Boolean(probing)} idle="验证 Agent" activeLabel="验证中…" />
         </Button>
       ) : null}
       {blocker.recovery === "open_agents" || blocker.kind === "not_installed" || blocker.kind === "version_unsupported" || blocker.kind === "not_logged_in" || blocker.kind === "model_unavailable" ? (
@@ -130,7 +130,11 @@ function BlockerActions({
       ) : null}
       {blocker.loginCommand ? (
         <Button size="xs" variant="ghost" icon={copied ? "check" : "copy"} onClick={() => void copyCommand()}>
-          {copied ? "已复制" : blocker.kind === "version_unsupported" ? "复制升级命令" : "复制登录命令"}
+          <ActionSwapLabel
+            active={copied}
+            idle={blocker.kind === "version_unsupported" ? "复制升级命令" : "复制登录命令"}
+            activeLabel="已复制"
+          />
         </Button>
       ) : null}
     </div>
@@ -168,7 +172,7 @@ export function ConversationReadinessBanner({
     const primary = sendBlockers[0];
     return (
       <div
-        className={cn("flex h-8 w-full items-center", className)}
+        className={cn("pointer-events-none flex h-8 w-full items-center", className)}
         data-testid="conversation-readiness-banner"
         data-guide={readiness?.guide ?? "hidden"}
         data-can-send={readiness?.canSend ? "true" : "false"}
@@ -177,7 +181,7 @@ export function ConversationReadinessBanner({
           <div
             key="readiness-slot"
             className={cn(
-              "flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border px-2.5 text-cx-xs",
+              "pointer-events-auto flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border px-2.5 text-cx-xs",
               `is-${primary.kind}`,
               primary.kind === "connecting" ? "border-cx-border bg-cx-bg-subtle" : "border-cx-border bg-cx-elevated",
             )}
@@ -251,12 +255,12 @@ export function ConversationReadinessBanner({
             </Popover>
           </div>
         ) : connecting ? (
-          <div key="readiness-slot" className="is-connecting flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2.5 text-cx-xs text-cx-fg-3" data-kind="connecting">
+          <div key="readiness-slot" className="is-connecting pointer-events-auto flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent bg-cx-bg px-2.5 text-cx-xs text-cx-fg-3" data-kind="connecting">
             <Spinner size={12} />
             <span className="truncate">正在连接 Agent…</span>
           </div>
         ) : showProbe ? (
-          <div key="readiness-slot" className="flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent px-2.5 text-cx-xs text-cx-fg-3" data-testid="conversation-readiness-guide">
+          <div key="readiness-slot" className="pointer-events-auto flex h-8 w-full min-w-0 items-center gap-2 rounded-xl border border-transparent bg-cx-bg px-2.5 text-cx-xs text-cx-fg-3" data-testid="conversation-readiness-guide">
             <span className="min-w-0 flex-1 truncate">Agent 接入环境待验证</span>
             <Button size="xs" variant="secondary" loading={probing} onClick={onProbe}>
               {probing ? "验证中…" : "验证 Agent"}

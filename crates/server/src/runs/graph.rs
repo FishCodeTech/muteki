@@ -870,38 +870,26 @@ pub struct SharedGraph {
 impl SharedGraph {
     pub fn open(state: &AppState, run_id: &str) -> Result<Self, String> {
         let dir = graph_dir(state, run_id);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        crate::private_files::ensure_dir_mode(&dir, 0o700).map_err(|e| e.to_string())?;
         let db_path = dir.join("shared_graph.db");
         Self::open_at(db_path)
     }
 
     pub fn open_for_src_task(state: &AppState, task_id: &str) -> Result<Self, String> {
         let dir = src_task_graph_dir(state, task_id);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        crate::private_files::ensure_dir_mode(&dir, 0o700).map_err(|e| e.to_string())?;
         let db_path = dir.join("shared_graph.db");
         Self::open_at(db_path)
     }
 
     pub fn open_at(db_path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.is_dir()
+        {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::private_files::ensure_file_mode(&db_path, 0o600);
         let page_count: i64 = conn
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .unwrap_or(1);

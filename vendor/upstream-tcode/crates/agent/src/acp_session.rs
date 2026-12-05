@@ -164,6 +164,9 @@ pub(crate) trait Dialect: Send + Sync + 'static {
         attachments: Vec<Attachment>,
     );
 
+    /// Stop background work. `None` stops everything the dialect tracks.
+    async fn stop_background(&self, _session: &Session, _task_id: Option<String>) {}
+
     /// Whether an agent→client request outside the standard set belongs to
     /// this dialect, by its literal method name.
     fn handles_request(&self, _method: &str) -> bool {
@@ -368,6 +371,11 @@ impl Session {
 
     pub(crate) async fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(event).await;
+    }
+
+    pub(crate) async fn raw(&self, method: &str, params: Value) -> Result<Value, acp::Error> {
+        let request = sdk::UntypedMessage::new(method, params)?;
+        self.connection.send_request(request).block_task().await
     }
 
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -1398,8 +1406,8 @@ async fn handle_command<D: Dialect>(
                 })
                 .await;
         }
-        SessionCommand::StopBackgroundTask { .. }
-        | SessionCommand::RetryTurn { .. }
+        SessionCommand::StopBackgroundTask { task_id } => dialect.stop_background(session, task_id).await,
+        SessionCommand::RetryTurn { .. }
         | SessionCommand::SetGoal { .. }
         | SessionCommand::ClearGoal => {}
         SessionCommand::Shutdown => unreachable!("handled by the caller"),
@@ -2512,6 +2520,14 @@ impl State {
             .and_then(|raw| raw.get("exitCode").or_else(|| raw.get("exit_code")))
             .and_then(Value::as_i64)
             .map(|code| code as i32)
+    }
+
+    /// Kills a host-run terminal. Devin reports these under their `term-N` id,
+    /// and its own `killBackgroundShell` knows nothing about them.
+    pub(crate) fn kill_host_terminal(&self, id: &str) -> bool {
+        let Some(terminal) = self.terminals.get(id) else { return false };
+        terminal.kill();
+        true
     }
 
     /// Reject any path the agent asks for that escapes the session's cwd.
@@ -3996,6 +4012,49 @@ mod tests {
             "sessionId": "s1",
             "update": update,
         })
+    }
+
+    fn devin_tool_update(call: &str, meta: Value) -> Value {
+        json!({
+            "sessionId": "s1",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "in_progress", "_meta": meta},
+        })
+    }
+
+    #[test]
+    fn devin_background_shells_are_listed_until_their_terminal_exits() {
+        let mut state = state();
+        let started = state.vendor_update("devin", &devin_tool_update("exec:0#a", json!({
+            "cognition.ai/background": true,
+            "cognition.ai/backgroundShellId": "78a81f",
+            "cognition.ai/backgroundCommand": "sleep 777",
+        })));
+        let tasks = started.iter().find_map(|event| match event {
+            AgentEvent::BackgroundTaskList { tasks } => Some(tasks),
+            _ => None,
+        }).expect("a background shell publishes the task list");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].id.as_str(), tasks[0].name.as_str()), ("78a81f", "sleep 777"));
+        assert_eq!(tasks[0].item_id.as_deref(), Some("exec:0#a"));
+        assert_eq!(state.devin_shell_ids(), ["78a81f"]);
+
+        let repeated = state.vendor_update("devin", &devin_tool_update("exec:0#a", json!({
+            "cognition.ai/background": true,
+            "cognition.ai/backgroundShellId": "78a81f",
+        })));
+        assert!(!repeated.iter().any(|event| matches!(event, AgentEvent::BackgroundTaskList { .. })));
+
+        let foreign_exit = state.vendor_update("devin", &devin_tool_update("exec:1#b", json!({
+            "terminal_exit": {"terminal_id": "other", "exit_code": 0},
+        })));
+        assert!(!foreign_exit.iter().any(|event| matches!(event, AgentEvent::BackgroundTaskList { .. })));
+        assert_eq!(state.devin_shell_ids(), ["78a81f"]);
+
+        let exited = state.vendor_update("devin", &devin_tool_update("exec:0#a", json!({
+            "terminal_exit": {"terminal_id": "78a81f", "exit_code": -1},
+        })));
+        assert!(exited.iter().any(|event| matches!(event, AgentEvent::BackgroundTaskList { tasks } if tasks.is_empty())));
+        assert!(state.devin_shell_ids().is_empty());
     }
 
     #[test]

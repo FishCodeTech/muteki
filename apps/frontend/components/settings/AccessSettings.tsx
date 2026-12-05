@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Badge, Button, Icon, Select, Switch, TextField } from "@muteki/ui";
+import { ActionSwapLabel, Badge, Button, Icon, Select, Switch, TextField } from "@muteki/ui";
 import { SettingsNote, SettingsRow, SettingsSection } from "./primitives";
 import { RemotePairingQr } from "./RemotePairingQr";
 import { useLang } from "@/lib/i18n";
@@ -314,7 +314,11 @@ export function AccessSettings() {
                   </div>
                   <Button type="button" size="sm" variant="ghost" className="shrink-0" onClick={() => void copyValue(`uri-${item.key}`, item.uri)}>
                     <Icon name={copiedField === `uri-${item.key}` ? "check" : "copy"} size={14} />
-                    <span>{copiedField === `uri-${item.key}` ? t("已复制", "Copied") : t("复制", "Copy")}</span>
+                    <ActionSwapLabel
+                      active={copiedField === `uri-${item.key}`}
+                      idle={t("复制", "Copy")}
+                      activeLabel={t("已复制", "Copied")}
+                    />
                   </Button>
                 </div>
               ))}
@@ -335,10 +339,14 @@ export function AccessSettings() {
       </form>
     </SettingsSection>
 
-    {authenticationSupported ? <SettingsSection anchor="access-session" title={t("当前登录", "Current session")}>
-      <SettingsRow title={t("登录有效期", "Session duration")} description={t(`每次登录最多保持 ${Math.round(config.session_ttl_seconds / 3600 * 10) / 10} 小时。修改密码会提前退出。`, `Each sign-in lasts up to ${Math.round(config.session_ttl_seconds / 3600 * 10) / 10} hours. Password changes sign you out sooner.`)} />
-      <SettingsRow title={t("记住登录", "Remember sign-in")} description={isNativeAuth() ? t("桌面端使用系统安全存储保存会话；下次登录可选择仅本次使用。", "Desktop sessions use system secure storage. You can choose a temporary session when signing in.") : t("网页端会话由浏览器管理；下次登录可选择仅本次浏览器会话使用。", "Web sessions are managed by the browser. You can choose a temporary browser session when signing in.")} />
-      {config.auth_required ? <SettingsRow title={t("退出当前登录", "Sign out")} description={t("退出这台设备的登录。服务中的对话和设置会保留。", "Sign out on this device. Chats and settings remain on the service.")} control={<Button variant="secondary" size="sm" disabled={busy} onClick={() => void exit()}>{t("退出登录", "Sign out")}</Button>} /> : null}
-    </SettingsSection> : null}
+    {authenticationSupported ? (() => {
+      const ttlHours = Math.round(config.session_ttl_seconds / 3600 * 10) / 10;
+      const enHourUnit = new Intl.PluralRules("en-US").select(ttlHours) === "one" ? "hour" : "hours";
+      return <SettingsSection anchor="access-session" title={t("当前登录", "Current session")}>
+        <SettingsRow title={t("登录有效期", "Session duration")} description={t(`每次登录最多保持 ${ttlHours} 小时。修改密码会提前退出。`, `Each sign-in lasts up to ${ttlHours} ${enHourUnit}. Password changes sign you out sooner.`)} />
+        <SettingsRow title={t("记住登录", "Remember sign-in")} description={isNativeAuth() ? t("桌面端使用系统安全存储保存会话；下次登录可选择仅本次使用。", "Desktop sessions use system secure storage. You can choose a temporary session when signing in.") : t("网页端会话由浏览器管理；下次登录可选择仅本次浏览器会话使用。", "Web sessions are managed by the browser. You can choose a temporary browser session when signing in.")} />
+        {config.auth_required ? <SettingsRow title={t("退出当前登录", "Sign out")} description={t("退出这台设备的登录。服务中的对话和设置会保留。", "Sign out on this device. Chats and settings remain on the service.")} control={<Button variant="secondary" size="sm" disabled={busy} onClick={() => void exit()}>{t("退出登录", "Sign out")}</Button>} /> : null}
+      </SettingsSection>;
+    })() : null}
   </>;
 }

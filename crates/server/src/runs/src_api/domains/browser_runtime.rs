@@ -28,8 +28,7 @@ fn names(id: &str) -> (String, String) {
         format!("muteki-src-browser-{hash}"),
     )
 }
-pub(super) fn root(s: &AppState, id: &str) -> Api<PathBuf> {
-    task(s, id)?;
+fn managed_browser_dir(s: &AppState) -> Api<PathBuf> {
     let state = s
         .store
         .get("system", "state_dir")
@@ -53,6 +52,40 @@ pub(super) fn root(s: &AppState, id: &str) -> Api<PathBuf> {
             "Task browser root is a symlink",
         ));
     }
+    Ok(managed)
+}
+pub(super) fn existing_root(s: &AppState, id: &str) -> Api<Option<PathBuf>> {
+    task(s, id)?;
+    let managed = managed_browser_dir(s)?;
+    let path = managed.join(token(id));
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "src.browser_root_invalid",
+            "Task browser Task directory is a symlink",
+        )),
+        Ok(meta) if meta.is_dir() => {
+            if !path
+                .canonicalize()
+                .map_err(crate::runs::src_api::db)?
+                .starts_with(managed.canonicalize().map_err(crate::runs::src_api::db)?)
+            {
+                return Err(Error::new(
+                    StatusCode::FORBIDDEN,
+                    "src.browser_root_invalid",
+                    "Task browser directory escapes managed state",
+                ));
+            }
+            Ok(Some(path))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(crate::runs::src_api::db(err)),
+    }
+}
+pub(super) fn root(s: &AppState, id: &str) -> Api<PathBuf> {
+    task(s, id)?;
+    let managed = managed_browser_dir(s)?;
     let path = managed.join(token(id));
     if path
         .symlink_metadata()
@@ -64,7 +97,7 @@ pub(super) fn root(s: &AppState, id: &str) -> Api<PathBuf> {
             "Task browser Task directory is a symlink",
         ));
     }
-    std::fs::create_dir_all(&path).map_err(crate::runs::src_api::db)?;
+    crate::private_files::ensure_dir_mode(&path, 0o700).map_err(crate::runs::src_api::db)?;
     if !path
         .canonicalize()
         .map_err(crate::runs::src_api::db)?
@@ -76,8 +109,6 @@ pub(super) fn root(s: &AppState, id: &str) -> Api<PathBuf> {
             "Task browser directory escapes managed state",
         ));
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .map_err(crate::runs::src_api::db)?;
     Ok(path)
 }
 fn directory(path: &Path, mode: u32) -> Api<()> {
@@ -91,9 +122,7 @@ fn directory(path: &Path, mode: u32) -> Api<()> {
             "managed browser directory is a symlink",
         ));
     }
-    std::fs::create_dir_all(path).map_err(crate::runs::src_api::db)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(crate::runs::src_api::db)?;
+    crate::private_files::ensure_dir_mode(path, mode).map_err(crate::runs::src_api::db)?;
     Ok(())
 }
 pub(super) async fn docker(args: &[String], seconds: u64) -> Api<String> {

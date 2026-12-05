@@ -920,7 +920,7 @@ function EvidenceDetail({ evidence, parent, onBack }: { evidence: StudioEvidence
                 </div>
                 {shot.id === evidence.id && shot.url ? (
                   <div className="bg-cx-bg p-3">
-                    <img src={shot.url} alt={evidence.title} className="max-h-[420px] w-full rounded-lg border border-cx-border-subtle object-contain" />
+                    <img src={shot.url} alt={evidence.title} className="aspect-video max-h-[420px] w-full rounded-lg border border-cx-border-subtle bg-cx-bg-subtle object-contain" />
                   </div>
                 ) : shot.id === evidence.id && shot.error ? (
                   <p className="p-3 text-cx-xs text-cx-danger">{shot.error}</p>

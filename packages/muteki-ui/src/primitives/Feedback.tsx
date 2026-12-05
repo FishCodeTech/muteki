@@ -90,6 +90,7 @@ export function Badge({
   className,
   icon,
   dot,
+  spinner,
 }: {
   tone?: AlertTone;
   variant?: "soft" | "outline";
@@ -97,20 +98,24 @@ export function Badge({
   className?: string;
   icon?: IconName;
   dot?: boolean;
+  spinner?: boolean;
 }) {
+  const titleAttr = typeof children === "string" ? children : undefined;
   return (
     <span
       data-slot="badge"
       data-tone={tone}
+      title={titleAttr}
       className={cn(
-        "inline-flex h-5 shrink-0 items-center gap-1 rounded-[6px] border px-1.5 text-cx-xs font-medium leading-none",
+        "inline-flex h-5 max-w-full shrink-0 items-center gap-1 overflow-hidden whitespace-nowrap rounded-[6px] border px-1.5 text-cx-xs font-medium leading-none",
         variant === "outline" ? BADGE_OUTLINE[tone] : BADGE_SOFT[tone],
         className,
       )}
     >
       {dot ? <StatusDot tone={tone} /> : null}
-      {icon ? <Icon name={icon} size={12} /> : null}
-      {children}
+      {spinner ? <Spinner size={11} /> : null}
+      {icon ? <Icon name={icon} size={12} className="shrink-0" /> : null}
+      <span className="min-w-0 truncate">{children}</span>
     </span>
   );
 }
@@ -143,8 +148,9 @@ export function Chip({
   style?: CSSProperties;
 }) {
   const height = size === "xs" ? "h-5 px-1.5 text-cx-2xs" : size === "md" ? "h-7 px-2.5 text-cx-xs" : "h-6 px-2 text-cx-xs";
+  const titleAttr = typeof children === "string" ? children : undefined;
   const classes = cn(
-    "inline-flex shrink-0 items-center gap-1.5 rounded-full border font-medium leading-none transition-colors",
+    "inline-flex max-w-full min-w-0 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border font-medium leading-none transition-colors",
     height,
     variant === "outline" ? BADGE_OUTLINE[tone] : BADGE_SOFT[tone],
     selected && "border-cx-accent bg-cx-accent-soft text-cx-accent",
@@ -155,14 +161,14 @@ export function Chip({
   const content = (
     <>
       {dot ? <StatusDot tone={tone} /> : null}
-      {icon ? <Icon name={icon} size={12} /> : null}
-      <span className="truncate">{children}</span>
+      {icon ? <Icon name={icon} size={12} className="shrink-0" /> : null}
+      <span className="min-w-0 truncate" title={titleAttr}>{children}</span>
       {onRemove ? (
         <button
           type="button"
           aria-label="移除"
           onClick={(e) => { e.stopPropagation(); onRemove(); }}
-          className="-mr-0.5 grid size-3.5 place-items-center rounded-full hover:bg-black/15"
+          className="-mr-0.5 grid size-3.5 shrink-0 place-items-center rounded-full hover:bg-black/15"
         >
           <Icon name="x" size={12} />
         </button>
@@ -191,21 +197,34 @@ export function Chip({
   );
 }
 
+const INT_FORMAT = new Intl.NumberFormat();
+
+function safeCount(value: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
 function compact(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
-  if (value >= 10_000) return `${Math.round(value / 1000)}k`;
-  if (value >= 1_000) return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-  return String(value);
+  const safe = safeCount(value);
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
+  if (safe >= 10_000) return `${Math.round(safe / 1000)}k`;
+  if (safe >= 1_000) return `${(safe / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return INT_FORMAT.format(safe);
 }
 
 export function DiffStat({ additions, deletions, className, bar }: { additions: number; deletions: number; className?: string; bar?: boolean }) {
-  const total = additions + deletions;
+  const safeAdd = safeCount(additions);
+  const safeDel = safeCount(deletions);
+  const total = safeAdd + safeDel;
   const blocks = 5;
-  const addBlocks = total ? Math.round((additions / total) * blocks) : 0;
+  const addBlocks = total ? Math.round((safeAdd / total) * blocks) : 0;
   return (
-    <span data-slot="diff-stat" className={cn("cx-tabular inline-flex items-center gap-1.5 font-cx-mono text-cx-xs leading-none", className)}>
-      <span className="text-cx-add">+{compact(additions)}</span>
-      <span className="text-cx-del">−{compact(deletions)}</span>
+    <span
+      data-slot="diff-stat"
+      title={`+${INT_FORMAT.format(safeAdd)} / −${INT_FORMAT.format(safeDel)}`}
+      className={cn("cx-tabular inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-cx-mono text-cx-xs leading-none", className)}
+    >
+      <span className="text-cx-add">+{compact(safeAdd)}</span>
+      <span className="text-cx-del">−{compact(safeDel)}</span>
       {bar && total ? (
         <span className="inline-flex gap-[2px]" aria-hidden>
           {Array.from({ length: blocks }, (_, i) => (
@@ -239,9 +258,9 @@ export function EmptyState({
           <Icon name={icon} size={isCompact ? 16 : 20} />
         </span>
       ) : null}
-      <div className="flex max-w-[320px] flex-col gap-1">
-        <p className="text-cx-sm font-medium text-cx-fg">{title}</p>
-        {description ? <p className="text-cx-xs leading-5 text-cx-fg-3">{description}</p> : null}
+      <div className="flex w-full max-w-[320px] min-w-0 flex-col gap-1">
+        <p className="text-balance text-cx-sm font-medium text-cx-fg [overflow-wrap:anywhere]">{title}</p>
+        {description ? <p className="text-balance text-cx-xs leading-5 text-cx-fg-3 [overflow-wrap:anywhere]">{description}</p> : null}
       </div>
       {action ? <div className="mt-1 flex items-center gap-2">{action}</div> : null}
     </div>
@@ -286,7 +305,7 @@ export function InlineStatus({
           <Icon name={glyph} size={14} />
         </span>
       ) : null}
-      <span className="min-w-0">{children}</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
       {action ? (
         <span className="shrink-0 text-cx-fg-3 [&_a]:underline [&_a]:decoration-cx-border-strong [&_a]:underline-offset-4 [&_a]:transition-colors [&_a:hover]:text-cx-fg [&_a:hover]:decoration-current">
           {action}
@@ -319,12 +338,12 @@ export function Callout({
 }) {
   const tint: Record<AlertTone, string> = {
     neutral: "bg-cx-bg-subtle text-cx-fg-2",
-    accent: "[--ui-surface-ring:color-mix(in_srgb,var(--cx-accent-line)_40%,transparent)] bg-cx-accent-soft text-cx-fg",
-    info: "[--ui-surface-ring:color-mix(in_srgb,var(--ui-info)_32%,transparent)] bg-[color-mix(in_srgb,var(--ui-info)_10%,transparent)] text-cx-fg",
+    accent: "[--ui-surface-ring:color-mix(in_srgb,var(--cx-accent-line)_38%,transparent)] bg-[color-mix(in_srgb,var(--cx-accent)_10%,var(--cx-elevated))] text-cx-fg",
+    info: "[--ui-surface-ring:color-mix(in_srgb,var(--ui-info)_32%,transparent)] bg-[color-mix(in_srgb,var(--ui-info)_10%,var(--cx-elevated))] text-cx-fg",
     success: "[--ui-surface-ring:color-mix(in_srgb,var(--green)_30%,transparent)] bg-cx-success-soft text-cx-fg",
     warning: "bg-cx-elevated text-cx-fg",
     danger: "[--ui-surface-ring:color-mix(in_srgb,var(--red)_30%,transparent)] bg-cx-danger-soft text-cx-fg",
-    running: "[--ui-surface-ring:color-mix(in_srgb,var(--cx-accent-line)_40%,transparent)] bg-cx-accent-soft text-cx-fg",
+    running: "[--ui-surface-ring:color-mix(in_srgb,var(--cx-accent-line)_38%,transparent)] bg-[color-mix(in_srgb,var(--cx-accent)_10%,var(--cx-elevated))] text-cx-fg",
   };
   const iconTone: Record<AlertTone, string> = {
     neutral: "text-cx-fg-3",
@@ -354,8 +373,8 @@ export function Callout({
     >
       <Icon name={icon ?? defaultIcon[tone]} size={16} className={cn("mt-[2px] shrink-0", iconTone[tone], tone === "running" && "cx-spin")} />
       <div className="min-w-0 flex-1">
-        {title ? <p data-slot="alert-title" className="font-medium text-cx-fg">{title}</p> : null}
-        {children ? <div data-slot="alert-description" className={cn(title && "mt-0.5 text-cx-xs leading-5 text-cx-fg-2")}>{children}</div> : null}
+        {title ? <p data-slot="alert-title" className="font-medium text-cx-fg [overflow-wrap:anywhere]">{title}</p> : null}
+        {children ? <div data-slot="alert-description" className={cn("[overflow-wrap:anywhere]", title && "mt-0.5 text-cx-xs leading-5 text-cx-fg-2")}>{children}</div> : null}
       </div>
       {action ? <div className="flex shrink-0 items-center gap-1">{action}</div> : null}
       {onDismiss ? (

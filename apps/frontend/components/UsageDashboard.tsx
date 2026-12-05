@@ -115,12 +115,40 @@ function SummaryContent({ data, metric, scope }: { data: UsageSummary; metric: "
   </>;
 }
 
+function readInitialUsageState(scoped: boolean): { preferences: Preferences; startDate: string; endDate: string } {
+  if (scoped || typeof window === "undefined") {
+    return {
+      preferences: { metric: scoped ? "tokens" : "limits", days: scoped ? "all" : "7", scope: scoped ? "muteki" : "history" },
+      startDate: "",
+      endDate: "",
+    };
+  }
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "null") as (Partial<Preferences> & { startDate?: string; endDate?: string }) | null;
+    if (stored) {
+      const allowedDays = ["1", "7", "30", "90", ...(stored.scope === "muteki" ? ["all", "custom"] : [])];
+      const validDate = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(new Date(`${value}T00:00:00`).getTime());
+      return {
+        preferences: {
+          metric: ["cost", "tokens", "limits"].includes(stored.metric || "") ? stored.metric! : "limits",
+          days: allowedDays.includes(stored.days || "") ? stored.days! : "7",
+          scope: stored.scope === "muteki" ? "muteki" : "history",
+        },
+        startDate: validDate(stored.startDate) ? stored.startDate! : "",
+        endDate: validDate(stored.endDate) ? stored.endDate! : "",
+      };
+    }
+  } catch { }
+  return { preferences: { metric: "limits", days: "7", scope: "history" }, startDate: "", endDate: "" };
+}
+
 export function UsageDashboard({ runId, competitionId, threadId, challenges = [] }: { runId?: string; competitionId?: string; threadId?: string; challenges?: ChallengeOption[] }) {
   const scoped = Boolean(runId || competitionId || threadId);
-  const [preferences, setPreferences] = useState<Preferences>({ metric: scoped ? "tokens" : "limits", days: scoped ? "all" : "7", scope: scoped ? "muteki" : "history" });
-  const [ready, setReady] = useState(false);
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
+  const initialState = useMemo(() => readInitialUsageState(scoped), [scoped]);
+  const [preferences, setPreferences] = useState<Preferences>(() => initialState.preferences);
+  const [ready, setReady] = useState(true);
+  const [startDate, setStartDate] = useState(() => initialState.startDate);
+  const [endDate, setEndDate] = useState(() => initialState.endDate);
   const [workspace, setWorkspace] = useState("");
   const [generation, setGeneration] = useState("");
   const [model, setModel] = useState("");
@@ -139,21 +167,14 @@ export function UsageDashboard({ runId, competitionId, threadId, challenges = []
     window.addEventListener("muteki:model-pricing", invalidate);
     return () => window.removeEventListener("muteki:model-pricing", invalidate);
   }, []);
+  const lastScoped = useRef(scoped);
   useEffect(() => {
-    if (scoped) {
-      setPreferences({ metric: "tokens", days: "all", scope: "muteki" });
-    } else {
-      try {
-        const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "null") as (Partial<Preferences> & { startDate?: string; endDate?: string }) | null;
-        if (stored) {
-          const allowedDays = ["1", "7", "30", "90", ...(stored.scope === "muteki" ? ["all", "custom"] : [])];
-          const validDate = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(new Date(`${value}T00:00:00`).getTime());
-          setStartDate(validDate(stored.startDate) ? stored.startDate! : "");
-          setEndDate(validDate(stored.endDate) ? stored.endDate! : "");
-          setPreferences({ metric: ["cost", "tokens", "limits"].includes(stored.metric || "") ? stored.metric! : "limits", days: allowedDays.includes(stored.days || "") ? stored.days! : "7", scope: stored.scope === "muteki" ? "muteki" : "history" });
-        }
-      } catch {  }
-    }
+    if (lastScoped.current === scoped) return;
+    lastScoped.current = scoped;
+    const next = readInitialUsageState(scoped);
+    setPreferences(next.preferences);
+    setStartDate(next.startDate);
+    setEndDate(next.endDate);
     setReady(true);
   }, [scoped]);
   useEffect(() => {
@@ -225,8 +246,12 @@ export function UsageDashboard({ runId, competitionId, threadId, challenges = []
     {!limits && invalidDates ? <Callout tone="danger" role="alert">结束日期不能早于开始日期。</Callout> : null}
     {resource.error && resource.key === resourceKey ? <Callout tone="danger" role="alert">{resource.error}{data ? "。当前保留上次成功结果。" : ""}</Callout> : null}
     {!data && !resource.error && (limits || !invalidDates) ? <div className={styles.skeleton} role="status" aria-label="正在读取用量"><span className={styles.srOnly}>正在读取{limits ? "额度" : "用量"}…</span><Skeleton className="h-8 w-44" /><Skeleton className="h-60 w-full rounded-lg" /><Skeleton className="h-32 w-full rounded-lg" /></div> : null}
-    {summary && !limits ? <><div className={styles.contextBar}><p>{scope === "history" ? "原生记录与账户历史，按来源去重" : competitionId ? "包含失败、中断和重试；不含 Reason、标题和摘要" : "此 Muteki 实例的任务、对话及辅助调用"}</p><span>{summary.window.slots.length ? `${slotLabel(summary.window.slots[0])} — ${slotLabel(summary.window.slots[summary.window.slots.length - 1])} · ` : ""}更新于 {timestampLabel(summary.as_of)}</span></div><SummaryContent data={summary} metric={metric} scope={scope} />{scope === "muteki" ? <details className={styles.ledgerDisclosure} onToggle={event => setLedgerOpen(event.currentTarget.open)}><summary>查看调用账本与归属 <span>任务、题目、角色和执行批次</span></summary>{ledgerOpen ? <Suspense fallback={null}><UsageLedger key={query} query={ledgerQuery} refresh={refresh + pricingRevision} competitionId={competitionId} challenges={challenges} allowImport={!scoped} onImport={() => setRefresh(value => value + 1)} /></Suspense> : null}</details> : null}</> : null}
-    {data && resource.key === resourceKey && resource.loading ? <p role="status">正在刷新，当前显示上次成功结果。</p> : null}
+    {summary && !limits ? <><div className={styles.contextBar}><p>{scope === "history" ? "原生记录与账户历史，按来源去重" : competitionId ? "包含失败、中断和重试；不含 Reason、标题和摘要" : "此 Muteki 实例的任务、对话及辅助调用"}</p><span>{summary.window.slots.length ? `${slotLabel(summary.window.slots[0])} — ${slotLabel(summary.window.slots[summary.window.slots.length - 1])} · ` : ""}更新于 {timestampLabel(summary.as_of)}</span></div><SummaryContent data={summary} metric={metric} scope={scope} />{scope === "muteki" ? <details className={styles.ledgerDisclosure} onToggle={event => setLedgerOpen(event.currentTarget.open)}><summary>查看调用账本与归属 <span>任务、题目、角色和执行批次</span></summary>{ledgerOpen ? <Suspense fallback={<div className={styles.skeleton} aria-busy="true"><Skeleton className="h-8 w-56" /><Skeleton className="h-40 w-full rounded-lg" /></div>}><UsageLedger key={query} query={ledgerQuery} refresh={refresh + pricingRevision} competitionId={competitionId} challenges={challenges} allowImport={!scoped} onImport={() => setRefresh(value => value + 1)} /></Suspense> : null}</details> : null}</> : null}
     {limitData && limits ? <UsageLimitsView data={limitData} /> : null}
+    {data ? (
+      <p role="status" aria-live="polite" className="mt-2 min-h-5 text-cx-xs text-cx-fg-3">
+        {resource.key === resourceKey && resource.loading ? "正在刷新，当前显示上次成功结果。" : "\u00a0"}
+      </p>
+    ) : null}
   </section>;
 }

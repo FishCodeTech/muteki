@@ -124,6 +124,12 @@ pub fn honored(provider: ProviderKind, approvals: bool) -> Vec<&'static str> {
             modes.push(AUTO);
             modes.push(FULL_ACCESS);
         }
+        ProviderKind::Cursor => {
+            if !approvals {
+                modes.push(AUTO);
+            }
+            modes.push(FULL_ACCESS);
+        }
         _ => {
             if permission
                 .as_ref()
@@ -271,15 +277,17 @@ mod tests {
         assert!(honored(ProviderKind::ClaudeCode, true).contains(&AUTO));
         assert!(honored(ProviderKind::Codex, true).contains(&AUTO));
         assert!(honored(ProviderKind::Grok, true).contains(&AUTO));
-        assert!(!honored(ProviderKind::Cursor, false).contains(&AUTO));
+        assert!(honored(ProviderKind::Cursor, false).contains(&AUTO));
         assert!(!honored(ProviderKind::OpenCode, true).contains(&AUTO));
     }
 
     #[test]
     fn cursor_sdk_versus_cursor_acp_access_modes() {
-        assert_eq!(honored(ProviderKind::Cursor, false), vec![FULL_ACCESS]);
+        assert_eq!(honored(ProviderKind::Cursor, false), vec![AUTO, FULL_ACCESS]);
         assert_eq!(plan(ProviderKind::Cursor, "cursor.sdk", false, &declared(), SUPERVISED)
             .unwrap_err().code, "capability.unsupported");
+        assert!(plan(ProviderKind::Cursor, "cursor.sdk", false, &declared(), AUTO).is_ok());
+        assert!(plan(ProviderKind::Cursor, "cursor.sdk", false, &declared(), FULL_ACCESS).is_ok());
         let acp_declared = vec![SUPERVISED.to_owned(), AUTO_ACCEPT_EDITS.to_owned(), FULL_ACCESS.to_owned()];
         assert_eq!(
             offered(ProviderKind::Acp, true, &acp_declared),

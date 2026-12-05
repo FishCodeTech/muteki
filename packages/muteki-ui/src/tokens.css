@@ -35,15 +35,15 @@
   --ui-radius-lg: 12px;
   --ui-radius-xl: 14px;
 
-  --ui-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ui-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ui-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --ui-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --ui-dur-fast: 160ms;
-  --ui-dur-normal: 240ms;
-  --ui-dur-slow: 340ms;
+  --ui-dur-normal: 220ms;
+  --ui-dur-slow: 300ms;
   --ui-dur-exit-fast: 110ms;
   --ui-dur-exit-normal: 140ms;
-  --ui-dur-exit-slow: 240ms;
+  --ui-dur-exit-slow: 220ms;
 }
 
 :root[data-theme="light"],

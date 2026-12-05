@@ -114,13 +114,27 @@ export function Button({
       )}
       {...rest}
     >
-      {loading || icon ? (
-        <ActionSwapIcon value={loading ? "__loading" : icon ?? ""}>
-          {loading ? <Icon name="loader" size={glyph} className="cx-spin" /> : icon ? <Icon name={icon} size={glyph} /> : null}
-        </ActionSwapIcon>
-      ) : null}
-      {children}
-      {iconRight && !loading ? <Icon name={iconRight} size={snapIconSize(glyph - 1)} className="opacity-70" /> : null}
+      {loading && !icon ? (
+        <>
+          <span className="inline-flex items-center [gap:inherit] opacity-0">
+            {children}
+            {iconRight ? <Icon name={iconRight} size={snapIconSize(glyph - 1)} className="opacity-70" /> : null}
+          </span>
+          <span aria-hidden="true" className="pointer-events-none absolute inset-0 grid place-items-center">
+            <Icon name="loader" size={glyph} className="cx-spin" />
+          </span>
+        </>
+      ) : (
+        <>
+          {loading || icon ? (
+            <ActionSwapIcon value={loading ? "__loading" : icon ?? ""}>
+              {loading ? <Icon name="loader" size={glyph} className="cx-spin" /> : icon ? <Icon name={icon} size={glyph} /> : null}
+            </ActionSwapIcon>
+          ) : null}
+          {children}
+          {iconRight ? <Icon name={iconRight} size={snapIconSize(glyph - 1)} className={cn("opacity-70", loading && "invisible")} /> : null}
+        </>
+      )}
     </button>
   );
   if (!tooltip) return button;
@@ -140,6 +154,8 @@ export interface IconButtonProps extends Omit<ButtonProps, "iconOnly" | "icon" |
 }
 
 export function IconButton({ icon, label, noTooltip, badge, size = "sm", className, ...rest }: IconButtonProps) {
+  const formattedBadge = typeof badge === "number" ? (badge > 99 ? "99+" : String(badge)) : badge;
+  const badgeTitle = typeof badge === "number" && badge > 99 ? String(badge) : undefined;
   return (
     <Button
       {...rest}
@@ -150,9 +166,12 @@ export function IconButton({ icon, label, noTooltip, badge, size = "sm", classNa
       tooltip={noTooltip ? undefined : rest.tooltip ?? label}
       className={cn("text-cx-fg-3 hover:text-cx-fg", className)}
     >
-      {badge !== undefined && badge !== null && badge !== false ? (
-        <span className="absolute -right-0.5 -top-0.5 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-cx-accent px-1 text-cx-2xs font-semibold leading-none text-cx-accent-fg ring-2 ring-[var(--cx-bg)]">
-          {badge}
+      {formattedBadge !== undefined && formattedBadge !== null && formattedBadge !== false ? (
+        <span
+          title={badgeTitle}
+          className="cx-tabular pointer-events-none absolute -right-1.5 -top-1.5 flex h-[14px] min-w-[14px] max-w-[30px] items-center justify-center truncate rounded-full bg-cx-accent px-1 text-[10px] font-semibold leading-none text-cx-accent-fg ring-2 ring-[var(--cx-bg)]"
+        >
+          {formattedBadge}
         </span>
       ) : null}
     </Button>

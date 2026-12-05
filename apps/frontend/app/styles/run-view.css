@@ -426,7 +426,7 @@ html[data-motion="reduce"] .run-composer-dock::before { transition: none; }
 .collab-shell { overflow: clip; }
 .collab-toolbar .collab-view-menu { margin-left: auto; }
 .collab-toolbar .collab-toolbar-panels { margin-left: 0; }
-.collab-view-menu-pop { width: 236px; max-height: min(560px, calc(100vh - 120px)); overflow-y: auto; }
+.collab-view-menu-pop { width: 236px; max-height: min(560px, calc(100dvh - 120px)); overflow-y: auto; }
 .collab-menu-label {
   display: block;
   padding: 8px 9px 3px;

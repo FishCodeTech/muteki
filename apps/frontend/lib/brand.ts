@@ -18,10 +18,21 @@ export function brandSurface(surface: string | null | undefined): string {
 
 export function updateBrandHead(palette: Record<string, string>): void {
   if (typeof document === "undefined") return;
+  const surface = brandSurface(palette["--bg"]);
   const manifest = document.getElementById("muteki-manifest");
   const params = new URLSearchParams({
     v: BRAND_VERSION,
-    surface: brandSurface(palette["--bg"]).slice(1),
+    surface: surface.slice(1),
   });
   manifest?.setAttribute("href", `/brand/manifest.webmanifest?${params}`);
+  const themeColor = document.getElementById("muteki-theme-color") ?? document.querySelector('meta[name="theme-color"]');
+  if (themeColor) {
+    themeColor.setAttribute("content", surface);
+  } else {
+    const meta = document.createElement("meta");
+    meta.id = "muteki-theme-color";
+    meta.name = "theme-color";
+    meta.content = surface;
+    document.head.appendChild(meta);
+  }
 }

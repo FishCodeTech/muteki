@@ -252,7 +252,7 @@ export function TodoList({
         className="group flex h-11 w-full items-center gap-2.5 rounded-[12px] px-3.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--cx-focus)]"
       >
         <TodoHeaderIcon complete={allComplete} />
-        <h3 className="min-w-0 flex-1 truncate text-cx-sm font-medium text-cx-fg/90">{title}</h3>
+        <h3 className="min-w-0 flex-1 truncate text-cx-sm font-medium text-cx-fg/90" title={typeof title === "string" ? title : undefined}>{title}</h3>
         <span className={cn("cx-tabular shrink-0 text-cx-xs font-medium text-cx-fg-3", allComplete && "text-cx-success")}>
           <span className="sr-only">已完成 {completed}/{items.length} 项</span>
           <span aria-hidden="true" className="inline-flex">
@@ -301,6 +301,7 @@ export function TodoList({
                       <TodoStatusIcon status={status} progress={item.progress} />
                       <span className="sr-only">{statusLabel(status)}: </span>
                       <span
+                        title={typeof item.title === "string" ? item.title : undefined}
                         className={cn(
                           "min-w-0 flex-1 truncate text-cx-sm leading-5",
                           status === "pending" && "text-cx-fg-3/65",
@@ -309,7 +310,7 @@ export function TodoList({
                           status === "cancelled" && "text-cx-fg-3/55",
                         )}
                       >
-                        <span className="relative inline-block max-w-full">
+                        <span className="relative inline-block max-w-full truncate align-bottom">
                           {item.title}
                           <motion.span
                             aria-hidden="true"
@@ -328,7 +329,12 @@ export function TodoList({
                         </span>
                       </span>
                       {item.detail ? (
-                        <span className="shrink-0 text-cx-xs text-cx-fg-4">{item.detail}</span>
+                        <span
+                          title={typeof item.detail === "string" ? item.detail : undefined}
+                          className="max-w-[42%] shrink-0 truncate text-cx-xs text-cx-fg-4"
+                        >
+                          {item.detail}
+                        </span>
                       ) : null}
                     </motion.li>
                   );

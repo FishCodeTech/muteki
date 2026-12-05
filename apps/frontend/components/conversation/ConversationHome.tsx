@@ -290,16 +290,19 @@ export function ConversationHome({
   const resolvedPlaceholder = placeholder ?? homePrompt.placeholder;
   const resolvedSuggestions = suggestions ?? homePrompt.suggestions;
 
-  const reveal = (delay: number) => (reduced
-    ? { initial: { opacity: 0 }, animate: { opacity: 1, transition: { duration: 0.14, ease: EASE_OUT } } }
-    : {
-      initial: { opacity: 0, transform: "translateY(10px)" },
-      animate: {
-        opacity: 1,
-        transform: "translateY(0px)",
-        transition: { duration: 0.42, delay, ease: EASE_OUT },
-      },
-    });
+  const skipReveal = typeof document !== "undefined" && document.hidden;
+  const reveal = (delay: number) => (skipReveal
+    ? { initial: false as const, animate: { opacity: 1, transform: "translateY(0px)" } }
+    : reduced
+      ? { initial: { opacity: 0 }, animate: { opacity: 1, transition: { duration: 0.14, ease: EASE_OUT } } }
+      : {
+        initial: { opacity: 0, transform: "translateY(8px)" },
+        animate: {
+          opacity: 1,
+          transform: "translateY(0px)",
+          transition: { duration: 0.24, delay, ease: EASE_OUT },
+        },
+      });
   const rootRef = useRef<HTMLDivElement | null>(null);
   const applySuggestion = (text: string) => {
     if (onPromptDocumentChange) onPromptDocumentChange(documentFromPromptAndRefs(text, []));
@@ -503,13 +506,13 @@ export function ConversationHome({
         <motion.div
           className={cn("mt-8 flex flex-wrap justify-center gap-2", !composerEmpty && "pointer-events-none")}
           aria-hidden={!composerEmpty || undefined}
-          initial={reduced ? { opacity: 0 } : { opacity: 0, transform: "translateY(10px)" }}
+          initial={skipReveal ? false : reduced ? { opacity: 0 } : { opacity: 0, transform: "translateY(8px)" }}
           animate={reduced
             ? { opacity: composerEmpty ? 1 : 0, transition: { duration: 0.14, ease: EASE_OUT } }
             : {
               opacity: composerEmpty ? 1 : 0,
               transform: "translateY(0px)",
-              transition: { duration: 0.2, delay: staggerChips ? 0.12 : 0, ease: EASE_OUT },
+              transition: { duration: 0.2, delay: staggerChips && !skipReveal ? 0.1 : 0, ease: EASE_OUT },
             }}
         >
           {resolvedSuggestions.map((item) => (

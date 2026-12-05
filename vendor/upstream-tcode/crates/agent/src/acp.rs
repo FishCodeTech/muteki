@@ -216,6 +216,29 @@ impl Dialect for Registry {
             Ok(json!({"action":"accept","content":content}))
         }
     }
+    async fn stop_background(&self, session: &Session, task_id: Option<String>) {
+        if self.agent.id != "devin" {
+            return;
+        }
+        let Some(session_id) = session.id() else { return };
+        let shells = match task_id {
+            Some(id) => vec![id],
+            None => session.with_state(|state| state.devin_shell_ids()),
+        };
+        for shell in shells {
+            if let Some(tasks) = session.with_state(|state| state.kill_host_terminal(&shell).then(|| state.devin_forget_shell(&shell))) {
+                session.emit(AgentEvent::BackgroundTaskList { tasks }).await;
+                continue;
+            }
+            let params = json!({"sessionId": session_id.0.to_string(), "shellId": shell});
+            if let Err(error) = session.raw("_cognition.ai/terminal/killBackgroundShell", params).await {
+                session.emit(AgentEvent::Warning {
+                    message: format!("Could not stop Devin background shell {shell}: {}", describe(&error)),
+                }).await;
+            }
+        }
+    }
+
     fn notification(&self, state: &mut State, method: &str, params: Value) -> Vec<AgentEvent> {
         if self.agent.id == "devin" && method == "_cognition.ai/compaction" {
             return state.devin_compaction(&params);

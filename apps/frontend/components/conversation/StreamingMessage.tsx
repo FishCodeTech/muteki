@@ -20,7 +20,7 @@ import {
   messageDeepLink,
 } from "@/components/chat/timeline/MessageActions";
 import type { ResourceLinkTarget } from "@/lib/resourcePreview";
-import { useEver, useSmoothText } from "@/components/chat/timeline/turnMotion";
+import { useEver, useRestoredLength, useSmoothText } from "@/components/chat/timeline/turnMotion";
 
 export interface Citation {
   id?: string;
@@ -172,6 +172,7 @@ export function StreamingText({
     setViewMode((current) => (current === "rendered" ? "source" : "rendered"));
   }, []);
   const shownText = useSmoothText(text, isStreaming, restoreKey);
+  const settledChars = useRestoredLength(text, restoreKey);
   const revealing = isStreaming || shownText.length < text.length;
   const streamed = useEver(isStreaming);
   const hasText = Boolean(text.trim());
@@ -195,7 +196,7 @@ export function StreamingText({
             {text}
           </pre>
         ) : (
-          <ChatMarkdown text={shownText} streaming={revealing} animateWords={!restoreKey} threadId={threadId} messageId={visualizationMessageId ?? messageId} visualizationSources={visualizationSources} onResourceLink={onResourceLink} />
+          <ChatMarkdown text={shownText} streaming={revealing} settledChars={settledChars} threadId={threadId} messageId={visualizationMessageId ?? messageId} visualizationSources={visualizationSources} onResourceLink={onResourceLink} />
         )}
       </div>
 

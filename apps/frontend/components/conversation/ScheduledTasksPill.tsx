@@ -1,10 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { cn } from "@/lib/cn";
 import { Icon } from "@muteki/ui";
 import { Popover } from "@muteki/ui";
 import type { ConversationScheduledTask } from "@/lib/useConversation";
+import { statusChipClass } from "./ComposerStatusChips";
 
 function scheduleLabel(task: ConversationScheduledTask): string {
   const raw = String(task.schedule || "").trim();
@@ -33,13 +33,13 @@ export function ScheduledTasksPill({
   const [open, setOpen] = useState(false);
   if (!tasks.length) return null;
   const unconfirmed = tasks.some((task) => task.unconfirmed);
-  const label = `${tasks.length === 1 ? `定时任务 · ${scheduleLabel(tasks[0])}` : `${tasks.length} 个定时任务`}${unconfirmed ? " · 待确认" : ""}`;
+  const label = tasks.length === 1 ? `定时 · ${scheduleLabel(tasks[0])}` : `定时 ${tasks.length}`;
+  const fullLabel = `${tasks.length === 1 ? `定时任务 · ${scheduleLabel(tasks[0])}` : `${tasks.length} 个定时任务`}${unconfirmed ? " · 待确认" : ""}`;
   return (
-    <div className="mb-2 flex">
       <Popover
         open={open}
         onOpenChange={setOpen}
-        placement="top-start"
+        placement="top-end"
         initialFocus="container"
         ariaLabel="Agent 定时任务"
         className="w-[min(420px,calc(100vw-24px))] p-1.5"
@@ -47,14 +47,12 @@ export function ScheduledTasksPill({
           <button
             type="button"
             data-testid="scheduled-tasks-pill"
-            className={cn(
-              "cx-press inline-flex h-7 max-w-full items-center gap-1.5 rounded-full ring-1 ring-cx-ring bg-cx-elevated pl-2 pr-1.5 text-cx-xs text-cx-fg-2 shadow-cx-xs outline-none",
-              "hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]",
-            )}
+            aria-label={`${fullLabel}，查看详情`}
+            className={statusChipClass()}
           >
-            <Icon name="timer" size={14} className="shrink-0 text-cx-accent" />
+            <Icon name="timer" size={12} className="shrink-0 text-cx-accent" />
             <span className="truncate">{label}</span>
-            <Icon name="chevronUp" size={14} className="shrink-0 text-cx-fg-4" />
+            {unconfirmed ? <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-cx-warning" /> : null}
           </button>
         )}
       >
@@ -105,6 +103,5 @@ export function ScheduledTasksPill({
           ))}
         </ul>
       </Popover>
-    </div>
   );
 }

@@ -782,7 +782,7 @@ function StandardModelPicker({
       data-testid="composer-model-trigger"
       data-service-tier={showEffort && activeTier ? activeTier : undefined}
       className={cn(
-        "cx-press inline-flex h-8 min-w-0 max-w-[300px] items-center gap-1.5 rounded-xl px-2.5 text-cx-sm font-medium text-cx-fg-2",
+        "cx-press inline-flex h-8 min-w-[84px] max-w-[300px] items-center gap-1.5 rounded-xl px-2.5 text-cx-sm font-medium text-cx-fg-2",
         "hover:bg-cx-hover hover:text-cx-fg data-[state=open]:bg-cx-active data-[state=open]:text-cx-fg",
         "outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]",
       )}
@@ -1103,7 +1103,7 @@ function StandardModelPicker({
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {favoriteStatus}
       </div>
-      <div className="flex h-[288px] min-h-[168px] flex-col">
+      <div className="flex h-[288px] min-h-[96px] shrink flex-col">
         <Collapse open={Boolean(endpoints)} stableGeometry enterDuration={0.2} exitDuration={0.16} className="shrink-0">
           {endpoints}
         </Collapse>
@@ -1114,7 +1114,7 @@ function StandardModelPicker({
           data-narrow-stacked={narrowStacked || undefined}
           aria-label={searching ? "搜索结果" : favoritesMode ? "收藏模型" : activeCredential ? `${engineLabel(activeCredential.engine)} · ${activeCredential.label} 的模型` : "可用模型"}
           aria-keyshortcuts="Alt+S"
-          className="cx-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5"
+          className="cx-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain p-1.5"
         >
           {visibleRows.length ? visibleRows.map(renderRow) : (
             <EmptyState
@@ -1320,7 +1320,7 @@ function StandardModelPicker({
       offset={8}
       initialFocus={effortFocus ? "none" : "first"}
       ariaLabel={showEffort && !separateEffortControl ? "选择 Agent、模型和思考强度" : "选择 Agent 和模型"}
-      className="cx-scroll w-[min(400px,calc(100vw-16px))] overflow-y-auto overscroll-contain p-0"
+      className="cx-scroll w-[min(400px,calc(100vw-16px))] overflow-x-hidden overflow-y-auto overscroll-contain p-0"
     >
       {body}
       {variantSection}

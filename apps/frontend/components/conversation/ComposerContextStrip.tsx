@@ -54,6 +54,7 @@ export interface ComposerContextStripProps {
   modeDisabled?: boolean;
   className?: string;
   trailing?: ReactNode;
+  projectAccessory?: ReactNode;
   onUnboundRecover?: () => void;
 }
 
@@ -108,6 +109,7 @@ export function ComposerContextStrip({
   modeDisabled = false,
   className = "",
   trailing,
+  projectAccessory,
   onUnboundRecover,
 }: ComposerContextStripProps) {
   const currentProject = projects.find((project) => project.project_id === selectedProjectId);
@@ -236,6 +238,7 @@ export function ComposerContextStrip({
           modeLabel={rootPath ? (modeLabel(workspaceMode, bound) || "本地检出") : undefined}
           onUnboundRecover={onUnboundRecover}
         />
+        {projectAccessory}
         {showModeControls ? (
           <>
             <Select<WorkspaceBindMode>

@@ -23,6 +23,7 @@ import {
 import {
   countPanes,
   findPaneLeaf,
+  MAX_PANES,
   paneDraftId,
   paneLayoutStoreFor,
   PRIMARY_PANE_ID,
@@ -30,6 +31,7 @@ import {
   type PaneLeaf,
   type PaneTarget,
 } from "@/lib/paneLayoutStore";
+import { buildPaneMap, canSplitLayoutAt, type PaneMapCell } from "@/lib/paneDrop";
 import {
   ConversationPaneWorkspace,
   focusPane,
@@ -154,6 +156,7 @@ import {
   type PromptDocument,
 } from "@/lib/composerContextDoc";
 import { ScheduledTasksPill } from "./ScheduledTasksPill";
+import { BackgroundTasksChip, ComposerStatusChips } from "./ComposerStatusChips";
 import { ComposerLaterDialog } from "./ComposerLaterDialog";
 import { ComposerGoalStrip } from "./ComposerGoalStrip";
 import { ComposerAsyncUserInput } from "./ComposerAsyncUserInput";
@@ -435,6 +438,7 @@ export interface ConversationExperience {
   sidebarLabels?: ConversationSidebarLabels;
   headerActions?: React.ReactNode;
   composerAccessory?: React.ReactNode;
+  composerProjectAccessory?: React.ReactNode;
   panelExtensions?: PanelExtensionConfig;
   turnAccessory?: (turnId: string) => React.ReactNode;
   composerRefs?: () => ComposerCapabilityRef[];
@@ -466,6 +470,8 @@ export interface ConversationComposerHandle {
   focus: () => void;
   showReplies: () => void;
 }
+
+const EMPTY_PANE_MAP: PaneMapCell[] = [];
 
 function defaultThreadHref(threadId: string): string {
   return `/chat/${encodeURIComponent(threadId)}`;
@@ -1268,6 +1274,18 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
   const effectiveMainLeft = mainLeft ?? (isolatedChrome || compactScreen || sidebarCollapsed ? 0 : sidebarWidth);
   const activePaneLeaf = paneCount > 1 && paneLayout.activePaneId !== PRIMARY_PANE_ID ? findPaneLeaf(paneLayout.root, paneLayout.activePaneId) : null;
   const sidebarActiveThreadId = activePaneLeaf ? activePaneLeaf.threadId : threadId;
+  const paneMapCacheRef = useRef<{ key: string; cells: PaneMapCell[] }>({ key: "", cells: EMPTY_PANE_MAP });
+  const paneMap = useMemo(() => {
+    if (isolatedChrome || paneCount <= 1 || paneLayout.zoomedPaneId) return EMPTY_PANE_MAP;
+    const cells = buildPaneMap(paneLayout);
+    if (cells.length <= 1) return EMPTY_PANE_MAP;
+    const key = cells
+      .map((cell) => `${cell.paneId}:${cell.threadId}:${cell.active ? 1 : 0}:${Math.round(cell.rect.x * 28)},${Math.round(cell.rect.y * 28)},${Math.round(cell.rect.w * 28)},${Math.round(cell.rect.h * 28)}`)
+      .join("|");
+    if (paneMapCacheRef.current.key === key) return paneMapCacheRef.current.cells;
+    paneMapCacheRef.current = { key, cells };
+    return cells;
+  }, [isolatedChrome, paneCount, paneLayout]);
   const headerPortaled = Boolean(headerSlot) && !isolatedChrome && paneCount <= 1;
   const renderHeader = (header: React.ReactNode) => (headerPortaled && headerSlot ? createPortal(header, headerSlot) : header);
   const openAgentPage = useCallback((id: string) => {
@@ -1563,6 +1581,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       }
       if (inTextField(e.target)) return;
       if (e.key === "Escape" && !mod && !e.altKey) {
+        if (e.defaultPrevented || escapeTarget?.closest("[role='dialog'][aria-modal='true']")) return;
         if (mobileSidebarOpen) {
           setMobileSidebarOpen(false);
           document.querySelector<HTMLButtonElement>(".workspace-rail-sidebar-toggle")?.focus();
@@ -4785,6 +4804,29 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       router.push(href);
     }
   });
+  const openThreadInSplit = useLatestCallback((targetThreadId: string) => {
+    setMobileSidebarOpen(false);
+    const existing = paneStore.paneShowing({ threadId: targetThreadId });
+    if (existing) {
+      paneStore.setActivePane(existing);
+      focusPane(paneStore.workspace, existing);
+      return;
+    }
+    const workspaceEl = typeof document !== "undefined"
+      ? document.querySelector<HTMLElement>(`[data-pane-workspace="${CSS.escape(paneStore.workspace)}"]`)
+      : null;
+    const rect = workspaceEl?.getBoundingClientRect();
+    const workspaceSize = rect ? { width: rect.width, height: rect.height } : { width: 0, height: 0 };
+    const snap = paneStore.getSnapshot();
+    const anchor = snap.activePaneId;
+    const placement = (["right", "bottom"] as const).find((side) => canSplitLayoutAt(snap.root, anchor, side, workspaceSize));
+    if (!placement) {
+      toast({ title: "当前窗口空间不足或已达最多 6 个分屏窗格", tone: "warning", duration: 2800 });
+      return;
+    }
+    const created = paneStore.splitPaneAt(anchor, placement, { threadId: targetThreadId, search: "" });
+    if (created) focusPane(paneStore.workspace, created);
+  });
   const sidebarNewChat = useLatestCallback(() => {
     const previousDraft = threadId ? latestNewComposerDraftId({ scope: draftScope }) : null;
     if (previousDraft !== null) {
@@ -5341,6 +5383,10 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
         width={sidebarWidth}
         onWidthChange={setSidebarWidth}
         onWidthPreview={previewSidebarWidth}
+        paneWorkspace={mobileSidebarOpen || compactScreen ? undefined : paneStore.workspace}
+        paneMap={paneMap}
+        onOpenThreadInSplit={compactScreen ? undefined : openThreadInSplit}
+        canOpenInSplit={paneCount < MAX_PANES}
         className={mobileSidebarOpen ? "open" : ""}
       /> : null}
 
@@ -5358,6 +5404,29 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
       ) : null}
 
       {(() => {
+        const composerStatusChips = (
+          <>
+            {!nativeMirror && !preview && threadId ? (
+              <BackgroundTasksChip
+                count={conversation.view?.state.background_tasks ?? 0}
+                tasks={conversation.view?.state.background_task_list || []}
+                onStop={(taskId) => sendConversationCommand(threadId, "conversation.background_task.stop", taskId ? { task_id: taskId } : {})}
+              />
+            ) : null}
+            {!agentsPanelShown ? (
+              <SubagentActivityPill active={subagentCounts.active} total={subagentCounts.total} onOpen={openAgentsPanel} />
+            ) : null}
+            <ScheduledTasksPill
+              tasks={conversation.view?.state.scheduled_tasks || []}
+              onAskCancel={threadArchived ? undefined : (task) => {
+                askAgentInComposer(`请删除你创建的定时任务 ${task.task_id}，不再自动唤醒。`);
+              }}
+              onAskList={threadArchived ? undefined : () => {
+                askAgentInComposer("请列出你当前仍然有效的定时任务。");
+              }}
+            />
+          </>
+        );
         const primaryMain = (
           <main
             ref={mainRef}
@@ -5818,11 +5887,20 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             turnAccessory={previewHost?.turnAccessory}
             footer={
               <div ref={composerDockRef} className={cn("relative w-full", dockFocus && "bg-cx-bg")}>
+                {!preview ? (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
+                    <ConversationReadinessBanner
+                      compactSlot
+                      readiness={readinessForBanner}
+                      probing={probing}
+                      onRetry={() => void reloadReadiness({ fresh: true })}
+                      onProbe={() => void handleProbeAgent()}
+                      onDismissGuide={handleDismissGuide}
+                    />
+                  </div>
+                ) : null}
                 {(providerSwitchNotice || moveNotice) && !nativeMirror ? (
-                  <div
-                    data-provider-switch-delta="true"
-                    className="absolute inset-x-0 bottom-full z-10 mb-2"
-                  >
+                  <div data-provider-switch-delta="true" className="mb-2">
                     <Callout
                       tone="accent"
                       role="status"
@@ -5840,18 +5918,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                     </Callout>
                   </div>
                 ) : null}
-                {!preview ? (
-                  <div className="mb-2 min-h-8">
-                    <ConversationReadinessBanner
-                      compactSlot
-                      readiness={readinessForBanner}
-                      probing={probing}
-                      onRetry={() => void reloadReadiness({ fresh: true })}
-                      onProbe={() => void handleProbeAgent()}
-                      onDismissGuide={handleDismissGuide}
-                    />
-                  </div>
-                ) : null}
             <ConversationStreamQuotaResume
               stream={conversation.stream}
               view={conversation.view}
@@ -5862,26 +5928,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                   enabled ? { enabled, turn_id: turnId, resets_at: resetsAt, kind } : { enabled });
               }}
             />
-            <ConversationQueue
-              key={commandScope}
-                  threadId={conversation.view.thread.thread_id}
-                  items={conversation.view.queue || []}
-                  paused={conversation.view.state.queue_paused}
-                  pauseReason={conversation.view.state.queue_pause_reason}
-                  busy={interactionBusy}
-                  canSteer={canSteer}
-                  runningTurnId={conversation.view.state.running_turn_id}
-                  onUpdate={handleQueueUpdate}
-                  onRebind={handleQueueRebind}
-                  onDelete={handleQueueDelete}
-                  onReorder={handleQueueReorder}
-                  onRestoreAsDraft={(text) => { const next = insertPlainTextAtMarkedRange(promptDocument, `${plainTextFromDocument(promptDocument) ? "\n" : ""}${text}`); handlePromptDocumentChange(next); }}
-                  onPause={handleQueuePause}
-                  onFinishEdit={handleQueueFinishEdit}
-                  onResume={handleQueueResume}
-                  onSteer={handleQueueSteer}
-                  onJumpToContext={handleJumpToContext}
-                />
                 {threadArchived ? (
                   <Callout
                     role="status"
@@ -5910,45 +5956,6 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                     action={<Button size="xs" variant="secondary" onClick={handleStop} disabled={interactionBusy}>停止后台任务</Button>}>
                     子任务仍在后台运行，完成后会自动续接回复。
                   </Callout>
-                ) : null}
-                <ScheduledTasksPill
-                  tasks={conversation.view.state.scheduled_tasks || []}
-                  onAskCancel={threadArchived ? undefined : (task) => {
-                    askAgentInComposer(`请删除你创建的定时任务 ${task.task_id}，不再自动唤醒。`);
-                  }}
-                  onAskList={threadArchived ? undefined : () => {
-                    askAgentInComposer("请列出你当前仍然有效的定时任务。");
-                  }}
-                />
-                {!agentsPanelShown ? (
-                  <SubagentActivityPill active={subagentCounts.active} total={subagentCounts.total} onOpen={openAgentsPanel} />
-                ) : null}
-                {!nativeMirror && !preview && threadId && ((conversation.view?.state.background_tasks ?? 0) > 0 || (conversation.view?.state.background_task_list?.length ?? 0) > 0) ? (
-                  <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-2" data-testid="background-tasks-strip">
-                    <span className="text-cx-xs font-medium text-cx-fg-3">
-                      后台任务 ({conversation.view?.state.background_task_list?.length || conversation.view?.state.background_tasks || 0})
-                    </span>
-                    {(conversation.view?.state.background_task_list || []).map((task) => (
-                      <span key={task.id} className="inline-flex items-center gap-1 rounded-full border border-cx-border bg-cx-bg-subtle px-2 py-0.5 text-cx-xs text-cx-fg-2">
-                        <span className="max-w-[160px] truncate">{task.name || task.id}</span>
-                        <button
-                          type="button"
-                          className="text-cx-fg-4 hover:text-cx-danger"
-                          title={`停止后台任务 ${task.name || task.id}`}
-                          onClick={() => void sendConversationCommand(threadId, "conversation.background_task.stop", { task_id: task.id })}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => void sendConversationCommand(threadId, "conversation.background_task.stop", {})}
-                    >
-                      全部停止
-                    </Button>
-                  </div>
                 ) : null}
                 {dockFocus ? (
                   <div className="mb-2 flex min-w-0 items-center gap-2" data-testid="composer-dock-bar">
@@ -5980,17 +5987,45 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                     onResolve={handleUserInputResolve}
                   />
                 ) : null}
-                {!nativeMirror && !preview && conversation.view?.state.goal ? (
-                  <ComposerGoalStrip
-                    goal={conversation.view.state.goal}
-                    busy={interactionBusy}
-                    onCommand={(cmdText) => void handleSend("queue", { text: cmdText })}
-                    onEdit={() => {
-                      const obj = conversation.view?.state.goal?.objective || "";
-                      setPromptDocument(documentFromPromptAndRefs(`/goal ${obj}`, []));
-                    }}
-                  />
+                {preview || nativeMirror ? (
+                  <ComposerStatusChips className="mb-2 flex-wrap px-2 after:hidden">{composerStatusChips}</ComposerStatusChips>
                 ) : null}
+                <div
+                  className="cx-composer-tray mx-2 mb-[-1px] divide-y divide-cx-border overflow-hidden rounded-t-2xl border border-b-0 border-cx-border bg-cx-bg-subtle empty:hidden"
+                  data-testid="composer-tray"
+                >
+                  {!nativeMirror && !preview && conversation.view?.state.goal ? (
+                    <ComposerGoalStrip
+                      goal={conversation.view.state.goal}
+                      busy={interactionBusy}
+                      onCommand={(cmdText) => void handleSend("queue", { text: cmdText })}
+                      onEdit={() => {
+                        const obj = conversation.view?.state.goal?.objective || "";
+                        setPromptDocument(documentFromPromptAndRefs(`/goal ${obj}`, []));
+                      }}
+                    />
+                  ) : null}
+                  <ConversationQueue
+                    key={commandScope}
+                    threadId={conversation.view.thread.thread_id}
+                    items={conversation.view.queue || []}
+                    paused={conversation.view.state.queue_paused}
+                    pauseReason={conversation.view.state.queue_pause_reason}
+                    busy={interactionBusy}
+                    canSteer={canSteer}
+                    runningTurnId={conversation.view.state.running_turn_id}
+                    onUpdate={handleQueueUpdate}
+                    onRebind={handleQueueRebind}
+                    onDelete={handleQueueDelete}
+                    onReorder={handleQueueReorder}
+                    onRestoreAsDraft={(text) => { const next = insertPlainTextAtMarkedRange(promptDocument, `${plainTextFromDocument(promptDocument) ? "\n" : ""}${text}`); handlePromptDocumentChange(next); }}
+                    onPause={handleQueuePause}
+                    onFinishEdit={handleQueueFinishEdit}
+                    onResume={handleQueueResume}
+                    onSteer={handleQueueSteer}
+                    onJumpToContext={handleJumpToContext}
+                  />
+                </div>
                 {nativeMirror ? <p className="px-4 py-3 text-cx-sm text-cx-fg-3" role="note">此处只读。</p> : <PromptBar
                   value={prompt}
                   onChange={handlePromptChange}
@@ -6135,8 +6170,10 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
                   projectDisabled={true}
                   modeDisabled={true}
                   onUnboundRecover={hasWorkspace ? undefined : () => startNewChat()}
+                  projectAccessory={experience?.composerProjectAccessory}
                   trailing={(
                     <>
+                      <ComposerStatusChips>{composerStatusChips}</ComposerStatusChips>
                       <ComposerPlanModeHint
                         interactionMode={interactionMode}
                         planModeAvailable={planModeSupport.available}
@@ -6190,6 +6227,7 @@ export function ConversationShell({ threadId = "", navigation, experience, mainC
             store={paneStore}
             primaryPane={primaryMain}
             threads={sidebarThreads}
+            onOpenInPrimary={openInPrimary}
             renderSecondaryPane={(leaf, ctx) => (
               <SecondaryPaneShell
                 key={leaf.id}

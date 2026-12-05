@@ -32,27 +32,27 @@ export function ThreadHoverCard({ item, anchor }: { item: NavItem | null; anchor
     <FloatingHoverPanel open={open} anchor={anchor} placement="right-start" offset={10} testAttr="thread-hover-card">
       {item && status ? (
         <div className="w-[288px] rounded-[12px] bg-cx-overlay p-3 text-cx-xs leading-5 shadow-cx-pop dark:shadow-[var(--ui-sheen),var(--cx-shadow-pop)]">
-          <p className="line-clamp-2 text-cx-sm font-medium leading-5 text-cx-fg">{displayThreadTitle(item.label)}</p>
+          <p className="line-clamp-2 text-cx-sm font-medium leading-5 text-cx-fg [overflow-wrap:anywhere]">{displayThreadTitle(item.label)}</p>
           {item.projectName ? (
             <p className="mt-1 flex min-w-0 items-center gap-1.5 text-cx-fg-3">
               <Icon name="folder" size={14} className="shrink-0" />
-              <span className="shrink-0 text-cx-fg-2">{item.projectName}</span>
-              {item.projectPath ? <span className="truncate font-cx-mono text-cx-xs text-cx-fg-4" title={item.projectPath}>{item.projectPath}</span> : null}
+              <span className="max-w-[55%] shrink-0 truncate text-cx-fg-2" title={item.projectName}>{item.projectName}</span>
+              {item.projectPath ? <span className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg-4" title={item.projectPath}>{item.projectPath}</span> : null}
             </p>
           ) : (
             <p className="mt-1 flex items-center gap-1.5 text-cx-fg-4">
-              <Icon name="messages" size={14} />
+              <Icon name="messages" size={14} className="shrink-0" />
               未归入项目
             </p>
           )}
-          <p className={cn("mt-2 flex items-center gap-1.5 font-medium", status.tone)}>
-            <span className="grid size-4 place-items-center">{status.icon}</span>
-            {status.text}
+          <p className={cn("mt-2 flex min-w-0 items-start gap-1.5 font-medium", status.tone)}>
+            <span className="mt-0.5 grid size-4 shrink-0 place-items-center">{status.icon}</span>
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{status.text}</span>
           </p>
           {item.failed && item.errorText ? (
-            <p className="mt-1 line-clamp-3 rounded-md bg-cx-danger-soft px-2 py-1 text-cx-xs text-cx-danger">{item.errorText}</p>
+            <p className="mt-1 line-clamp-3 rounded-md bg-cx-danger-soft px-2 py-1 text-cx-xs text-cx-danger [overflow-wrap:anywhere]">{item.errorText}</p>
           ) : null}
-          {item.summary ? <p className="mt-2 line-clamp-3 text-cx-fg-3">{item.summary}</p> : null}
+          {item.summary ? <p className="mt-2 line-clamp-3 text-cx-fg-3 [overflow-wrap:anywhere]">{item.summary}</p> : null}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-cx-xs text-cx-fg-4">
             {updated ? <span className="flex items-center gap-1"><Icon name="history" size={12} />{updated}</span> : null}
             {item.queueCount ? <span className="flex items-center gap-1"><Icon name="listTodo" size={12} />队列 {item.queueCount} 条</span> : null}

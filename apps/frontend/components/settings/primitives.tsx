@@ -10,7 +10,7 @@ import { usePrefersReducedMotion } from "@/lib/usePrefersReducedMotion";
 export function SettingsPage({ title, description, actions, wide = false, children }: {
   title: ReactNode; description?: ReactNode; actions?: ReactNode; wide?: boolean; children: ReactNode;
 }) {
-  return <div className={cn("cx-settings-page mx-auto flex w-full flex-col gap-8 px-8 pb-16 pt-10", wide ? "max-w-[1080px]" : "max-w-[960px]")}>
+  return <div className={cn("cx-settings-page mx-auto flex w-full flex-col gap-8 px-4 pb-16 pt-8 sm:px-8 sm:pt-10", wide ? "max-w-[1080px]" : "max-w-[960px]")}>
     <header className="flex items-start justify-between gap-4">
       <div className="min-w-0">
         <h1 className="text-cx-lg font-semibold leading-8 tracking-normal text-cx-fg">{title}</h1>
@@ -52,8 +52,8 @@ export function SettingsRow({ title, description, control, stacked = false, chil
       <div className="flex min-w-0 flex-1 items-start gap-3">
         {leading ? <div className="shrink-0">{leading}</div> : null}
         <div className="min-w-0 flex-1">
-          <div className="text-cx-sm font-medium leading-5 text-cx-fg">{title}</div>
-          {description ? <div className="mt-1 text-cx-xs leading-5 text-cx-fg-3">{description}</div> : null}
+          <div className="text-cx-sm font-medium leading-5 text-cx-fg [overflow-wrap:anywhere]">{title}</div>
+          {description ? <div className="mt-1 text-cx-xs leading-5 text-cx-fg-3 [overflow-wrap:anywhere]">{description}</div> : null}
         </div>
       </div>
       {control ? <div className={cn("min-w-0", stacked ? "w-full" : "shrink-0")}>{control}</div> : null}

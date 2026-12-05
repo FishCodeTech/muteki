@@ -4837,19 +4837,10 @@ async fn request_progress(
 
 fn open_control_db(state: &AppState, run_id: &str) -> Result<Connection, String> {
     let dir = control_dir(state, run_id);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
+    crate::private_files::ensure_dir_mode(&dir, 0o700).map_err(|e| e.to_string())?;
     let db_path = dir.join("control.db");
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
-    }
+    let _ = crate::private_files::ensure_file_mode(&db_path, 0o600);
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS control_commands (
             command_id TEXT PRIMARY KEY,
@@ -4890,13 +4881,7 @@ fn store_control_secret(
     secret_val: &str,
 ) -> Result<String, String> {
     let secrets_dir = control_dir(state, run_id).join("secrets");
-    fs::create_dir_all(&secrets_dir).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
+    crate::private_files::ensure_dir_mode(&secrets_dir, 0o700).map_err(|e| e.to_string())?;
     let secret_id = format!("sec-{}", uuid::Uuid::new_v4().simple());
     let path = secrets_dir.join(format!("{secret_id}.secret"));
     let mut options = fs::OpenOptions::new();

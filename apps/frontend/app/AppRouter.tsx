@@ -357,7 +357,7 @@ export function AppRouter() {
   return (
     <RouteErrorBoundary resetKey={`${pathname}?${search}`}>
       <RouteParamsContext.Provider value={matched.params}>
-        <Suspense fallback={null}>{matched.element}</Suspense>
+        <Suspense fallback={<div className="h-full w-full bg-cx-bg" aria-busy="true" />}>{matched.element}</Suspense>
       </RouteParamsContext.Provider>
     </RouteErrorBoundary>
   );

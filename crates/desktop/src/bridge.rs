@@ -2636,7 +2636,7 @@ impl Shell {
         let window=p["__windowId"].as_str().unwrap_or("main").to_owned();let document=p["__documentId"].as_str().unwrap_or("").to_owned();
         let (visible,scope)={let inner=self.0.inner.borrow();let Some(owner)=inner.windows.get(&window).filter(|owner|owner.document_id==document)else{return Some(Err(bad("desktop.document_stale","所属窗口页面已改变。")))};let visible=policy::collect_visible_threads(&owner.route,&owner.visible_threads);(visible,{let scope=crate::connections::scope(&window);json!([scope.origin,scope.service_id,scope.identity_id,scope.scope_version]).to_string()})};
         let expected=if method=="preview.open"{p["threadId"].as_str().map(str::to_owned)}else{None};
-        if visible.is_empty()||expected.as_ref().is_some_and(|thread|!visible.iter().any(|id|id==thread)){return Some(Err(bad("desktop.browser_thread_inactive","预览须属于发起操作窗口当前的聊天。")));}
+        if !preview_call_allowed(method,&visible,expected.as_deref()){return Some(Err(bad("desktop.browser_thread_inactive","预览须属于发起操作窗口当前的聊天。")));}
         let mut params=p.clone();params["__replyId"]=id.clone();let method=method.to_owned();let reply_id=id.clone();
         native::on_main(move||{if method=="preview.open"{let outcome=native::open_window_preview(&window,&document,&params,&scope);native::notify(Notice::Reply(reply_id,outcome));}else{native::invoke_window_preview(&window,&document,&method,params,move|outcome|native::notify(Notice::Reply(reply_id,outcome)));}});None
     }
@@ -2714,9 +2714,38 @@ impl Shell {
 
 }
 
+fn preview_call_allowed(method: &str, visible: &[String], expected_thread: Option<&str>) -> bool {
+    if method == "preview.close" {
+        return true;
+    }
+    !visible.is_empty() && expected_thread.is_none_or(|thread| visible.iter().any(|id| id == thread))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_close_remains_allowed_when_visible_threads_empty_or_changed() {
+        assert!(preview_call_allowed("preview.close", &[], None));
+        assert!(preview_call_allowed(
+            "preview.close",
+            &["other-thread".into()],
+            Some("old-thread")
+        ));
+        assert!(!preview_call_allowed("preview.open", &[], Some("thread-1")));
+        assert!(!preview_call_allowed(
+            "preview.open",
+            &["other-thread".into()],
+            Some("thread-1")
+        ));
+        assert!(!preview_call_allowed("preview.state", &[], None));
+        assert!(preview_call_allowed(
+            "preview.open",
+            &["thread-1".into()],
+            Some("thread-1")
+        ));
+    }
 
     #[test]
     fn page_key_comparison_is_exact() {

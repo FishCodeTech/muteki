@@ -54,8 +54,18 @@ struct Context {
     policy: Value,
     channel: &'static str,
 }
+fn existing_roots(s: &AppState, id: &str) -> Api<(Option<PathBuf>, Option<PathBuf>)> {
+    let worker = worker_gateway::existing_gateway_root(s, id)?;
+    let browser = browser_runtime::existing_root(s, id)?;
+    Ok((worker, browser))
+}
 fn context(s:&AppState,id:&str,request_id:&str)->Api<Context>{
-    for(root,channel)in [(worker_gateway::gateway_root(s,id)?,"worker"),(browser_runtime::root(s,id)?.join("gateway"),"browser")]{
+    let (worker_root, browser_root) = existing_roots(s, id)?;
+    let candidates = worker_root
+        .into_iter()
+        .map(|root| (root, "worker"))
+        .chain(browser_root.into_iter().map(|root| (root.join("gateway"), "browser")));
+    for(root,channel)in candidates{
         if root.join("inspection_requests").join(format!("{request_id}.json")).is_file(){
             let policy=read_json(&root.join("policy.json")).ok_or_else(||Error::invalid("inspection policy must be a bounded regular JSON file"))?;
             if policy["src_task_id"]!=id&&policy["task_id"]!=id{return Err(Error::conflict("inspection gateway belongs to another Task"));}
@@ -703,13 +713,18 @@ fn archive_gateway_traffic_root(
     Ok(archived_count)
 }
 
-fn archive_worker_proxy_traffic(s: &AppState, id: &str) -> Api<usize> {
+fn archive_worker_proxy_traffic_roots(
+    s: &AppState,
+    id: &str,
+    worker_root: Option<&Path>,
+    browser_root: Option<&Path>,
+) -> Api<usize> {
     let mut total = 0usize;
-    if let Ok(root) = worker_gateway::gateway_root(s, id) {
+    if let Some(root) = worker_root {
         total += archive_gateway_traffic_root(
             s,
             id,
-            &root,
+            root,
             "worker_proxy",
             "proxy",
             "worker-egress-gateway",
@@ -717,7 +732,7 @@ fn archive_worker_proxy_traffic(s: &AppState, id: &str) -> Api<usize> {
             Some("gateway"),
         )?;
     }
-    if let Ok(browser_root) = browser_runtime::root(s, id) {
+    if let Some(browser_root) = browser_root {
         let gateway_dir = browser_root.join("gateway");
         if gateway_dir.join("traffic").is_dir() {
             total += archive_gateway_traffic_root(
@@ -737,7 +752,9 @@ fn archive_worker_proxy_traffic(s: &AppState, id: &str) -> Api<usize> {
 
 pub(super) fn sync_task(s:&AppState,id:&str)->Api<Vec<String>>{
     let mut pending=Vec::new();
-    for root in [worker_gateway::gateway_root(s,id)?,browser_runtime::root(s,id)?.join("gateway")]{
+    let (worker_root, browser_root) = existing_roots(s, id)?;
+    let browser_gateway = browser_root.as_ref().map(|root| root.join("gateway"));
+    for root in worker_root.iter().chain(browser_gateway.iter()){
         let requests=root.join("inspection_requests");if requests.is_dir(){for entry in fs::read_dir(&requests).map_err(db)?{let entry=entry.map_err(db)?;let filename=entry.file_name();let Some(rid)=filename.to_str().and_then(|name|name.strip_suffix(".json")).filter(|rid|rid.len()==32&&rid.bytes().all(|byte|byte.is_ascii_hexdigit()))else{continue};
             if read_json(&root.join("inspection_decisions").join(format!("{rid}.json"))).is_some_and(|decision|decision["approved"]==false){continue}
             match read_request(s,id,rid).and_then(|(request,context)|bridge_request(s,id,rid,&request,&context)){
@@ -757,7 +774,7 @@ pub(super) fn sync_task(s:&AppState,id:&str)->Api<Vec<String>>{
             if settled.as_ref().is_some_and(|row|matches!(row["dispatch_state"].as_str(),Some("completed"|"failed"|"denied"))){remember_settled_traffic(&path,stamp);}
         }
     }
-    archive_worker_proxy_traffic(s, id)?;
+    archive_worker_proxy_traffic_roots(s, id, worker_root.as_deref(), browser_root.as_deref())?;
     project_inspection_cards(s,id,&pending)?;
     Ok(pending)
 }

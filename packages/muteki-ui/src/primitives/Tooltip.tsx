@@ -63,7 +63,7 @@ export function Tooltip({
         data-warm={openedWarm ? "true" : undefined}
         style={{ transformOrigin: "var(--transform-origin)" }}
         className={cn(
-          "cx-portal pointer-events-none z-(--z-tooltip) m-0 flex max-w-[280px] items-center gap-2 rounded-[8px] border border-white/10 dark:border-black/10 px-2.5 py-1 text-cx-xs font-medium leading-[18px]",
+          "cx-portal pointer-events-none z-(--z-tooltip) m-0 flex max-w-[280px] items-center gap-2 rounded-[8px] px-2.5 py-1 text-cx-xs font-medium leading-[18px] text-pretty ring-1 ring-white/12 dark:ring-black/12",
           "bg-[color-mix(in_srgb,var(--ink)_94%,var(--page))] text-[var(--page)] shadow-cx-md",
           "muteki-tooltip-anim",
           className,

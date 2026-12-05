@@ -5,7 +5,7 @@ import React, { useCallback, useRef, useEffect, useLayoutEffect, useMemo, useSta
 import { AnimatePresence, motion } from "motion/react";
 import { readChatPreferences } from "@/lib/chatPreferences";
 import { cn } from "@/lib/cn";
-import { Badge, Button, Callout, EASE_OUT, IconButton, Spinner, Tooltip, toast, useReducedMotion } from "@muteki/ui";
+import { ActionSwapLabel, Badge, Button, Callout, EASE_OUT, IconButton, Spinner, Tooltip, toast, useReducedMotion } from "@muteki/ui";
 import { MessageActionBar, MessageVersionSwitcher, formatMessageFullTime, formatMessageTime } from "@/components/chat/timeline/MessageActions";
 import { MessageCompletionTime } from "@/components/chat/timeline/MessageCompletionTime";
 import { ChangedFilesCard } from "@/components/chat/timeline/ChangedFilesCard";
@@ -268,7 +268,7 @@ function TurnErrorCard({
         <span className="text-cx-sm font-medium text-cx-danger">错误</span>
         <span className="flex-1" />
         <Button size="xs" variant="ghost" icon={copied ? "check" : "copy"} onClick={copy} className="text-cx-fg-3">
-          {copied ? "已复制！" : "复制"}
+          <ActionSwapLabel active={copied} idle="复制" activeLabel="已复制！" />
         </Button>
       </div>
       <p className="cx-scroll max-h-40 overflow-y-auto whitespace-pre-wrap break-words px-3 pb-2.5 pt-1.5 font-cx-mono text-cx-xs leading-5 text-cx-fg-2">
@@ -424,6 +424,7 @@ function presentationEvent(event: ConversationEvent): ConversationEvent {
 const COMPOSER_COMPACT_DISTANCE_PX = 200;
 const COMPOSER_EXPAND_DISTANCE_PX = 8;
 const USER_SCROLL_INPUT_WINDOW_MS = 400;
+const READER_OVERLAY_CLEARANCE_PX = 56;
 const HISTORY_OVERSCAN_BUDGET_PX = 560;
 const HISTORY_OVERSCAN_HEAVY_ROW_PX = 1600;
 
@@ -626,6 +627,7 @@ export function ConversationTimeline({
   const highlightedMessageIdRef = useRef(highlightedMessageId); highlightedMessageIdRef.current = highlightedMessageId;
   const virtualListRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const workGroupRevealRef = useRef<(() => void) | null>(null);
   const reducedMotion = useReducedMotion();
   const reducedMotionRef = useRef(reducedMotion); reducedMotionRef.current = reducedMotion;
   const followFrameRef = useRef(0);
@@ -635,6 +637,7 @@ export function ConversationTimeline({
     glidingRef.current = false;
   }, []);
   const followLiveEdge = useCallback((element: HTMLElement, instant = false) => {
+    if (workGroupRevealRef.current) return;
     const contentHeight = element.scrollHeight;
     const viewportHeight = element.clientHeight;
     const gap = contentHeight - viewportHeight - element.scrollTop;
@@ -791,7 +794,7 @@ export function ConversationTimeline({
   }, [persistCurrentAnchor]);
 
   const reapplySavedAnchor = useCallback(() => {
-    if (suppressRestore) return;
+    if (suppressRestore || workGroupRevealRef.current) return;
     if (restoringAnchorRef.current) return;
     if (stickToBottomRef.current) return;
     if (String(highlightedMessageId || "").trim()) return;
@@ -844,6 +847,7 @@ export function ConversationTimeline({
     if (Math.abs(drift) < 1) return;
     if (
       stickToBottomRef.current
+      || workGroupRevealRef.current
       || restoringAnchorRef.current
       || loadingOlderRef.current
       || pendingAnchorRef.current
@@ -919,14 +923,82 @@ export function ConversationTimeline({
     return nearBottom;
   }, []);
 
+  const prepareWorkGroupReveal = useCallback((group: HTMLElement, active: boolean) => {
+    workGroupRevealRef.current?.();
+    const element = streamRef.current;
+    if (!element) return;
+
+    const request = scrollRequestRef.current;
+    const anchorRequest = anchorRequestRef.current;
+    const startScroll = element.scrollTop;
+    const startBottom = group.getBoundingClientRect().bottom;
+    const getCollapse = () => group.querySelector<HTMLElement>(':scope > [data-slot="collapse"]');
+    const startHeight = getCollapse()?.getBoundingClientRect().height ?? 0;
+    let moved = false;
+    stopGlide();
+
+    const release = () => {
+      observer.disconnect();
+      workGroupRevealRef.current = null;
+    };
+    const settle = (completed: boolean) => {
+      release();
+      const nearBottom = updateReaderPosition(element.scrollHeight - element.clientHeight - element.scrollTop);
+      const follow = completed ? active || stickToBottomRef.current : stickToBottomRef.current && !moved;
+      stickToBottomRef.current = nearBottom && follow;
+      detachedFromLiveEdgeRef.current = !stickToBottomRef.current;
+      if (moved) {
+        lastAnchorRef.current = captureVisibleAnchor(element);
+        pickScrollAnchor();
+        schedulePersistCurrentAnchor();
+      }
+    };
+    const cancel = () => {
+      if (workGroupRevealRef.current === cancel) settle(false);
+    };
+    const sync = () => {
+      if (workGroupRevealRef.current !== cancel) return;
+      if (!element.contains(group) || request !== scrollRequestRef.current || anchorRequest !== anchorRequestRef.current) {
+        release();
+        return;
+      }
+      const collapse = getCollapse();
+      const content = collapse?.firstElementChild;
+      if (!collapse || !content) return;
+
+      const height = collapse.getBoundingClientRect().height;
+      const fullHeight = content.getBoundingClientRect().height;
+      const remainingHeight = Math.max(0, fullHeight - startHeight);
+      const progress = remainingHeight > 0 ? Math.max(0, Math.min(1, (height - startHeight) / remainingHeight)) : 1;
+      const visibleBottom = element.getBoundingClientRect().top + element.clientHeight - READER_OVERLAY_CLEARANCE_PX;
+      const distance = Math.max(0, startBottom + remainingHeight - visibleBottom);
+      const delta = startScroll + distance * progress - element.scrollTop;
+      if (Math.abs(delta) >= 0.5) {
+        scrollStreamBy(element, delta);
+        moved = true;
+      }
+    };
+    const observer = new ResizeObserver(sync);
+    workGroupRevealRef.current = cancel;
+    observer.observe(group);
+    return {
+      cancel,
+      finish: () => {
+        sync();
+        if (workGroupRevealRef.current === cancel) settle(true);
+      },
+    };
+  }, [pickScrollAnchor, schedulePersistCurrentAnchor, scrollStreamBy, stopGlide, updateReaderPosition]);
+
   const handleStreamScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
     const element = event.currentTarget;
     const scrollTop = element.scrollTop;
     const scrollHeight = element.scrollHeight;
     const distance = scrollHeight - scrollTop - element.clientHeight;
-    const nearBottom = updateReaderPosition(distance);
     const previousTop = lastScrollTopRef.current;
     lastScrollTopRef.current = scrollTop;
+    if (workGroupRevealRef.current) return;
+    const nearBottom = updateReaderPosition(distance);
     const pinned = prependAnchorRef.current;
     if (pinned?.settling) {
       const top = readPrependAnchorTop(pinned.anchor);
@@ -1124,6 +1196,11 @@ export function ConversationTimeline({
     let viewportReflowed = false;
     let viewportWidth = element.clientWidth;
     const update = () => {
+      if (workGroupRevealRef.current) {
+        viewportResized = false;
+        viewportReflowed = false;
+        return;
+      }
       const activelyScrolling = Boolean(isVirtualizerScrollingRef.current?.())
         || (performance.now() - lastUserScrollAtRef.current < 250);
       if (viewportReflowed || (!activelyScrolling && !pendingAnchorRef.current)) {
@@ -1167,6 +1244,7 @@ export function ConversationTimeline({
     const element = streamRef.current;
     if (!element) return;
     const handleWheel = (event: WheelEvent) => {
+      workGroupRevealRef.current?.();
       lastUserScrollAtRef.current = performance.now();
       lastUserInputAtRef.current = lastUserScrollAtRef.current;
       if (event.deltaY < 0) stopGlide();
@@ -1179,11 +1257,15 @@ export function ConversationTimeline({
       onComposerCompactChangeRef.current?.(false);
     };
     const handlePointerOrTouch = () => {
+      workGroupRevealRef.current?.();
       lastUserScrollAtRef.current = performance.now();
       lastUserInputAtRef.current = lastUserScrollAtRef.current;
       stopGlide();
     };
-    const handleInput = () => { lastUserInputAtRef.current = performance.now(); };
+    const handleInput = () => {
+      workGroupRevealRef.current?.();
+      lastUserInputAtRef.current = performance.now();
+    };
     element.addEventListener("wheel", handleWheel, { passive: true });
     element.addEventListener("touchstart", handlePointerOrTouch, { passive: true });
     element.addEventListener("pointerdown", handlePointerOrTouch, { passive: true });
@@ -1248,6 +1330,12 @@ export function ConversationTimeline({
 
   const foldEvents = useMemo(() => {
     const restored = new Map(persistedAssistantEvents);
+    const persistedIdBySeq = new Map<string, string>();
+    for (const [messageId, snapshot] of restored) {
+      if (Number.isSafeInteger(snapshot.seq) && snapshot.seq > 0) {
+        persistedIdBySeq.set(`${snapshot.payload.turn_id}:${snapshot.seq}`, messageId);
+      }
+    }
     const byKey = new Map<string, ConversationEvent>();
     const recordedToolCalls = new Set<string>();
     const admit = (raw: ConversationEvent) => {
@@ -1255,7 +1343,9 @@ export function ConversationTimeline({
       if (event.seq > 0 && event.event_type.startsWith("core.tool.") && event.payload.tool_call_id) {
         recordedToolCalls.add(JSON.stringify([event.payload.turn_id, event.payload.tool_call_id]));
       }
-      const messageId = String(event.payload.message_id || "");
+      const messageId = String(event.payload.message_id
+        || (event.event_type === "core.message.completed" ? persistedIdBySeq.get(`${event.payload.turn_id}:${event.seq}`) : "")
+        || "");
       const snapshot = restored.get(messageId);
       if (snapshot && (event.event_type === "core.message.delta" || event.event_type === "core.message.completed")
         && event.payload.thinking !== true) {
@@ -1917,18 +2007,19 @@ export function ConversationTimeline({
           turnId={turnId}
           status={turnStatus}
           segments={presentation.activity}
-          answerText={presentation.answerText}
+          answerText={presentation.answerProvisional ? "" : presentation.answerText}
           sourceMessages={sourceMessages}
           onCiteSelection={onCiteMessageSpan}
           onAskSideChat={onAskSideChat}
           running={isStreaming}
           restoreKey={restoreKey}
-          liveIndicator={!pendingApproval && !pendingInput}
+          liveIndicator={!pendingApproval && !pendingInput && !presentation.answerProvisional}
           processRecorded={Boolean(turnById.get(turnId)?.process_recorded || turnById.get(turnId)?.historical)}
           timing={timingByTurn[turnId]}
           turnCreatedAt={turnById.get(turnId)?.created_at}
           turnCompletedAt={turnById.get(turnId)?.completed_at}
           forceOpen={expandByTurn[turnId]?.processOpen ?? null}
+          prepareWorkGroupReveal={prepareWorkGroupReveal}
           onOpenChange={(nextOpen) => {
             setExpandByTurn((current) => {
               const next = {
@@ -1973,7 +2064,7 @@ export function ConversationTimeline({
             turnId={turnId}
             text={presentation.answerText}
             isStreaming={isStreaming && lastDisplay?.kind === "text"
-              && lastDisplay.phase === "final_answer"}
+              && lastDisplay.phase !== "commentary"}
             restoreKey={restoreKey}
             showIdentity={false}
             showActions={isSettled && !isStreaming}

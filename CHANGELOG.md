@@ -2,6 +2,38 @@
 
 All notable public release changes are tracked here.
 
+## 0.5.5 - 2026-12-05
+
+### Added
+
+- Replaced the Cursor ACP wrapper with a shared native `@cursor/sdk` worker (`packages/cursor-sdk-worker/`, `crates/server/src/agent_runtime/native_drivers/cursor_sdk.rs`) and REST model catalog probe, adding per-turn model options, compaction, context usage, subagents, MCP, plan mode, image input, outbound HTTP hardening, and `auto` / `full-access` access modes (`runtime/cursor-sdk-worker/` is bundled into Web and Desktop releases; requires host Node.js `>= 22.13`).
+- Added drag-and-drop split panes from the conversation sidebar (`apps/frontend/lib/paneDragChannel.ts`, `paneDrop.ts`, `ConversationPaneWorkspace.tsx`), supporting 35%/65% edge drop zones, spatial drop previews, and persisted split layouts.
+- Rebuilt the chat work process into a single event-ordered stream (`ConversationTurnProcess.tsx`, `WebSearchBlock.tsx`) with inline thinking blocks, web search query/source cards with hover previews and favicons, collapsed finished turn summaries with failure tags and hover stats, live bottom-follow with a jump-to-latest control, and detached scroll preservation.
+- Attached a unified goal and message queue tray directly to the composer (`ComposerGoalStrip.tsx`, `ConversationQueue.tsx`) and moved background tasks, delegated subagents, and scheduled tasks into compact footer status chips (`ComposerStatusChips.tsx`) with per-task stop and two-step stop-all controls.
+
+### Changed
+
+- Polished `@muteki/ui` primitives, layout stability, coarse-pointer touch targets, and motion across the workbench; gave the workspace card a uniform 1px hairline border with a transparent activity rail.
+- Streamed unmarked live assistant answers (such as Claude and GPT Rust adapters) directly into the answer area as provisional answers with blur-in word arrival and a six-word accent tail gradient, moving text back into work narration if a tool call follows (`StreamingMessage.tsx`, `rehypeStreamWords.ts`), protected by the `streaming-motion-preserved` lint rule.
+
+### Fixed
+
+- Eliminated unnecessary `chmod`/path churn on macOS that triggered `fseventsd` CPU spikes and guarded against Runner self-spawn loops (`crates/server/src/private_files.rs`, `runner.rs`, `runtime_guardian.rs`).
+- Enabled listing and stopping background shells for Devin ACP (`devin.acp`) sessions, fixing `409 runtime.background_stop_unsupported` errors and supporting stop-all across host-run terminals and `_cognition.ai/terminal/killBackgroundShell`.
+- Normalized priority service tiers and resolved model pricing aliases for Cursor, AGY, Droid, and Devin models (`crates/server/src/pricing_read.rs`, `apps/frontend/lib/modelPricing.ts`).
+- Prevented hidden or occluded native macOS browser previews from leaking across drawers/modals (`nativePreviewGeometry.ts`, `crates/desktop/src/native_preview.rs`).
+- Kept cascading submenus open along diagonal pointer paths (`packages/muteki-ui/src/primitives/menuPointer.ts`), kept streaming word motion active for newly arrived tokens on resumed turns, stopped duplicating the final answer when expanding a settled turn, prevented sidebar jumps when switching conversations, aligned the running header badge spinner, stopped model picker outer scroll while keeping its footer reachable on short viewports, removed the empty 40px readiness gap above the composer dock, moved SRC save status inline next to the project picker, and opened published images directly in the expanded image viewer.
+
+### Upgrade
+
+- Existing managed Web installations (`v0.4.7` / `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.5.3` / `v0.5.4`) can run `muteki upgrade v0.5.5` directly.
+- Docker Compose deployments: drain active Workers, then switch `MUTEKI_WEB_IMAGE` and `MUTEKI_WORKER_IMAGE` to `v0.5.5` (`ghcr.io/fishcodetech/muteki-web:v0.5.5` and `ghcr.io/fishcodetech/muteki-worker:v0.5.5`).
+
+### Validation
+
+- Custom lint (including `streaming-motion-preserved`), TypeScript, ESLint, `@muteki/cursor-sdk-worker` tests, frontend & Rust property tests, and Rust Clippy passed.
+- Public release workflows validate native macOS arm64 / Linux amd64 / Linux arm64 single-binary Web archives (verified free of legacy Node/Next artifacts), signed macOS desktop zip, multi-architecture Web and Worker container images, and direct `v0.4.7` → `v0.5.5` upgrade/rollback.
+
 ## 0.5.4 - 2026-12-04
 
 ### Added

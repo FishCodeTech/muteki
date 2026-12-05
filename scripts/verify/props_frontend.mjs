@@ -159,6 +159,41 @@ function runProp(name, arbitrary, predicate) {
   console.log(`PASS  [frontend-prop] ${name} (${numRuns} runs)`);
 }
 
+const { nextMenuAim } = loadTsModule(path.join(root, 'packages/muteki-ui/src/primitives/menuPointer.ts'));
+runProp('submenu_keeps_straight_paths_to_any_part_of_a_shifted_popup_and_releases_reversals',
+  fc.record({
+    x: fc.integer({ min: -500, max: 500 }), y: fc.integer({ min: -500, max: 500 }),
+    w: fc.integer({ min: 1, max: 400 }), h: fc.integer({ min: 1, max: 400 }),
+    gap: fc.integer({ min: 1, max: 400 }), offset: fc.integer({ min: -500, max: 500 }),
+    side: fc.constantFrom('top', 'bottom', 'left', 'right'),
+    u: fc.integer({ min: 0, max: 8 }), v: fc.integer({ min: 0, max: 8 }),
+    step: fc.integer({ min: 1, max: 7 }),
+  }), ({ x, y, w, h, gap, offset, side, u, v, step }) => {
+    const rect = { left: x, top: y, right: x + w, bottom: y + h };
+    const from = {
+      x: side === 'left' ? x - gap : side === 'right' ? rect.right + gap : x + offset,
+      y: side === 'top' ? y - gap : side === 'bottom' ? rect.bottom + gap : y + offset,
+    };
+    const point = {
+      x: from.x + (x + w * u / 8 - from.x) * step / 8,
+      y: from.y + (y + h * v / 8 - from.y) * step / 8,
+    };
+    const aim = nextMenuAim(from, point, rect);
+    const away = { x: from.x + (from.x - point.x) * 16, y: from.y + (from.y - point.y) * 16 };
+    if (!aim || nextMenuAim(from, away, rect)) return false;
+    let apex = from;
+    const target = { x: x + w * u / 8, y: y + h * v / 8 };
+    for (let i = 1; i <= 64; i++) {
+      const sample = {
+        x: Math.round(from.x + (target.x - from.x) * i / 64),
+        y: Math.round(from.y + (target.y - from.y) * i / 64),
+      };
+      apex = nextMenuAim(apex, sample, rect);
+      if (!apex) return false;
+    }
+    return true;
+  });
+
 const idArb = fc.stringMatching(/^[a-z0-9][a-z0-9-]{0,10}$/);
 const engineArb = fc.constantFrom('pi', 'codex', 'claude', 'cursor', 'kimi', 'agy');
 
@@ -2056,6 +2091,9 @@ const paneTargetArb = fc.oneof(
 );
 const paneOpArb = fc.oneof(
   fc.record({ op: fc.constant('split'), pick: fc.nat(8), axis: fc.constantFrom('horizontal', 'vertical'), target: fc.option(paneTargetArb, { nil: undefined }) }),
+  fc.record({ op: fc.constant('splitAt'), pick: fc.nat(8), placement: fc.constantFrom('left', 'right', 'top', 'bottom'), target: fc.option(paneTargetArb, { nil: undefined }) }),
+  fc.record({ op: fc.constant('move'), from: fc.nat(8), to: fc.nat(8), placement: fc.constantFrom('left', 'right', 'top', 'bottom') }),
+  fc.record({ op: fc.constant('swap'), a: fc.nat(8), b: fc.nat(8), follow: fc.boolean() }),
   fc.record({ op: fc.constant('open'), pick: fc.nat(8), target: paneTargetArb }),
   fc.record({ op: fc.constant('primary'), target: paneTargetArb }),
   fc.record({ op: fc.constant('close'), pick: fc.nat(8) }),
@@ -2094,6 +2132,9 @@ runProp(
     };
     for (const step of ops) {
       if (step.op === 'split') store.splitPane(pickLeaf(step.pick).id, step.axis, step.target);
+      else if (step.op === 'splitAt') store.splitPaneAt(pickLeaf(step.pick).id, step.placement, step.target);
+      else if (step.op === 'move') store.movePane(pickLeaf(step.from).id, pickLeaf(step.to).id, step.placement);
+      else if (step.op === 'swap') store.swapPaneTargets(pickLeaf(step.a).id, pickLeaf(step.b).id, { follow: step.follow });
       else if (step.op === 'open') store.openInPane(pickLeaf(step.pick).id, step.target);
       else if (step.op === 'primary') store.setPrimaryTarget(step.target.threadId, paneModule.paneDraftId(step.target.search));
       else if (step.op === 'close') store.closePane(pickLeaf(step.pick).id);
@@ -2137,6 +2178,9 @@ runProp(
       const leaves = paneModule.listPaneLeaves(store.getSnapshot().root);
       const leaf = leaves[(step.pick || 0) % leaves.length];
       if (step.op === 'split') store.splitPane(leaf.id, step.axis, step.target);
+      else if (step.op === 'splitAt') store.splitPaneAt(leaf.id, step.placement, step.target);
+      else if (step.op === 'move') store.movePane(leaves[step.from % leaves.length].id, leaves[step.to % leaves.length].id, step.placement);
+      else if (step.op === 'swap') store.swapPaneTargets(leaves[step.a % leaves.length].id, leaves[step.b % leaves.length].id, { follow: step.follow });
       else if (step.op === 'open') store.openInPane(leaf.id, step.target);
       else if (step.op === 'close') store.closePane(leaf.id);
       else if (step.op === 'preset') store.applyPreset(step.preset, step.agents);
@@ -2155,6 +2199,158 @@ runProp(
   (raw) => {
     const parsed = paneModule.parsePaneLayout(raw);
     if (parsed) assertPaneInvariants(parsed);
+  },
+);
+
+const paneDropModule = loadTsModule(
+  path.join(frontendRoot, 'lib/paneDrop.ts'),
+  { window: paneWindow, CustomEvent: class CustomEvent {}, setTimeout, clearTimeout },
+  paneCache,
+);
+
+runProp(
+  'paneDrop_placement_and_preview_match_35_65_zones',
+  fc.record({
+    left: fc.integer({ min: -200, max: 400 }),
+    top: fc.integer({ min: -200, max: 400 }),
+    width: fc.integer({ min: 40, max: 1200 }),
+    height: fc.integer({ min: 40, max: 900 }),
+    dx: fc.integer({ min: -40, max: 1240 }),
+    dy: fc.integer({ min: -40, max: 940 }),
+  }),
+  ({ left, top, width, height, dx, dy }) => {
+    const rect = { left, top, width, height };
+    const point = { x: left + dx, y: top + dy };
+    const placement = paneDropModule.resolvePaneDropPlacement(rect, point);
+    if (dx < 0 || dx > width || dy < 0 || dy > height) {
+      assert.equal(placement, null);
+      return;
+    }
+    const edge = paneDropModule.PANE_DROP_EDGE_RATIO;
+    const expected = point.x < left + width * edge
+      ? 'left'
+      : point.x > left + width * (1 - edge)
+        ? 'right'
+        : point.y < top + height * edge
+          ? 'top'
+          : point.y > top + height * (1 - edge)
+            ? 'bottom'
+            : 'center';
+    assert.equal(placement, expected);
+    const preview = paneDropModule.dropPreviewBox(rect, placement);
+    assert.ok(preview.left >= rect.left - 1e-6 && preview.top >= rect.top - 1e-6);
+    assert.ok(preview.left + preview.width <= rect.left + rect.width + 1e-6);
+    assert.ok(preview.top + preview.height <= rect.top + rect.height + 1e-6);
+    if (placement === 'left' || placement === 'right') {
+      assert.ok(Math.abs(preview.width - rect.width / 2) < 1e-6);
+      assert.equal(preview.height, rect.height);
+    } else if (placement === 'top' || placement === 'bottom') {
+      assert.equal(preview.width, rect.width);
+      assert.ok(Math.abs(preview.height - rect.height / 2) < 1e-6);
+    } else {
+      assert.equal(preview.left, rect.left);
+      assert.equal(preview.top, rect.top);
+      assert.equal(preview.width, rect.width);
+      assert.equal(preview.height, rect.height);
+    }
+    assert.equal(paneDropModule.resolvePaneDropPlacement(rect, { x: left + width * edge, y: top + height * 0.5 }), 'center');
+    assert.equal(paneDropModule.resolvePaneDropPlacement(rect, { x: left + width * (1 - edge), y: top + height * 0.5 }), 'center');
+  },
+);
+
+runProp(
+  'paneDrop_resolveWorkspaceDrop_enforces_room_zoom_and_no_self_drop',
+  fc.record({
+    ops: fc.array(paneOpArb.filter((step) => step.op !== 'zoom'), { minLength: 1, maxLength: 12 }),
+    width: fc.integer({ min: 240, max: 2200 }),
+    height: fc.integer({ min: 200, max: 1400 }),
+    zoom: fc.boolean(),
+    draggedThreadId: paneThreadArb,
+    nx: fc.double({ min: -0.05, max: 1.05, noNaN: true }),
+    ny: fc.double({ min: -0.05, max: 1.05, noNaN: true }),
+  }),
+  ({ ops, width, height, zoom, draggedThreadId, nx, ny }) => {
+    const store = paneModule.createPaneLayoutStore(`drop-${paneWorkspaceSeq += 1}`, { persist: false });
+    for (const step of ops) {
+      const leaves = paneModule.listPaneLeaves(store.getSnapshot().root);
+      const pick = leaves[(step.pick || 0) % leaves.length];
+      if (step.op === 'split') store.splitPane(pick.id, step.axis, step.target);
+      else if (step.op === 'splitAt') store.splitPaneAt(pick.id, step.placement, step.target);
+      else if (step.op === 'open') store.openInPane(pick.id, step.target);
+      else if (step.op === 'preset') store.applyPreset(step.preset, step.agents);
+    }
+    if (zoom) store.toggleZoomPane();
+    const state = store.getSnapshot();
+    const layout = paneDropModule.computePaneLayout(state.root, { width, height });
+    const workspaceRect = { left: 100, top: 60, width, height };
+    const point = { x: workspaceRect.left + nx * width, y: workspaceRect.top + ny * height };
+    const hit = paneDropModule.resolveWorkspaceDrop({
+      state,
+      workspaceRect,
+      leaves: layout.leaves,
+      draggedThreadId,
+      point,
+    });
+    const lx = point.x - workspaceRect.left;
+    const ly = point.y - workspaceRect.top;
+    if (!draggedThreadId || state.zoomedPaneId !== null || lx < 0 || lx > width || ly < 0 || ly > height) {
+      assert.equal(hit, null);
+      return;
+    }
+    if (!hit) return;
+    const leaves = paneModule.listPaneLeaves(state.root);
+    const existing = leaves.find((leaf) => leaf.threadId === draggedThreadId);
+    if (existing) {
+      assert.notEqual(hit.paneId, existing.id);
+      assert.ok(hit.kind === 'swap' || hit.kind === 'move');
+      if (hit.kind === 'move') {
+        assert.ok(paneDropModule.canMoveLayoutTo(state.root, existing.id, hit.paneId, hit.placement, { width, height }));
+      }
+    } else {
+      assert.ok(hit.kind === 'split' || hit.kind === 'replace');
+      if (hit.kind === 'split') {
+        assert.ok(leaves.length < paneModule.MAX_PANES);
+        assert.ok(paneDropModule.canSplitLayoutAt(state.root, hit.paneId, hit.placement, { width, height }));
+      }
+    }
+    assert.ok(hit.viewportRect.left >= workspaceRect.left - 1e-6);
+    assert.ok(hit.viewportRect.top >= workspaceRect.top - 1e-6);
+  },
+);
+
+runProp(
+  'paneDrop_spatial_neighbour_never_returns_self',
+  fc.record({
+    ops: fc.array(paneOpArb.filter((step) => step.op !== 'zoom'), { minLength: 1, maxLength: 12 }),
+    pick: fc.nat(8),
+    dir: fc.constantFrom('left', 'right', 'up', 'down'),
+    zoom: fc.boolean(),
+  }),
+  ({ ops, pick, dir, zoom }) => {
+    const store = paneModule.createPaneLayoutStore(`nav-${paneWorkspaceSeq += 1}`, { persist: false });
+    for (const step of ops) {
+      const leaves = paneModule.listPaneLeaves(store.getSnapshot().root);
+      const leaf = leaves[(step.pick || 0) % leaves.length];
+      if (step.op === 'split') store.splitPane(leaf.id, step.axis, step.target);
+      else if (step.op === 'splitAt') store.splitPaneAt(leaf.id, step.placement, step.target);
+      else if (step.op === 'preset') store.applyPreset(step.preset, step.agents);
+    }
+    if (zoom) store.toggleZoomPane();
+    const state = store.getSnapshot();
+    const layout = paneDropModule.computePaneLayout(state.root, { width: 1200, height: 800 });
+    const from = layout.leaves[pick % layout.leaves.length];
+    const neighbour = paneDropModule.findSpatialNeighbour(layout.leaves, from.leaf.id, dir);
+    if (neighbour !== null) {
+      assert.notEqual(neighbour, from.leaf.id);
+      assert.ok(layout.leaves.some((item) => item.leaf.id === neighbour));
+    }
+    assert.ok(paneDropModule.describePanePlace(from.rect).endsWith('窗格'));
+    const map = paneDropModule.buildPaneMap(state);
+    if (state.zoomedPaneId !== null || layout.leaves.length <= 1) {
+      assert.equal(map.length, 0);
+    } else {
+      assert.equal(map.length, layout.leaves.length);
+    }
   },
 );
 const visibleBridgeCalls = [];
@@ -2699,6 +2895,137 @@ runProp(
     assert.equal(typeof unreachable, 'boolean');
     const controls = modelThinkingControls(current, models, effort);
     assert.ok(Array.isArray(controls.choices));
+  },
+);
+
+const {
+  disjoint: disjointHoles,
+  intersectBoxes,
+  intersects: holesIntersect,
+  isFullyCoveredByHoles,
+} = loadTsModule(path.join(frontendRoot, 'components/chat/preview/nativePreviewGeometry.ts'));
+
+runProp(
+  'nativePreviewGeometry_disjoint_partitions_without_overlap_or_loss',
+  fc.array(
+    fc.record({
+      x: fc.integer({ min: 0, max: 300 }),
+      y: fc.integer({ min: 0, max: 300 }),
+      width: fc.integer({ min: 1, max: 120 }),
+      height: fc.integer({ min: 1, max: 120 }),
+      radius: fc.integer({ min: 0, max: 16 }),
+    }),
+    { maxLength: 10 },
+  ),
+  (holes) => {
+    const out = disjointHoles(holes);
+    for (let i = 0; i < out.length; i += 1) {
+      assert.ok(out[i].width > 0 && out[i].height > 0);
+      for (let j = i + 1; j < out.length; j += 1) {
+        assert.equal(holesIntersect(out[i], out[j]), false, 'disjoint outputs must not overlap');
+      }
+    }
+    const xs = [...new Set([...holes, ...out].flatMap((h) => [h.x, h.x + h.width]))].sort((a, b) => a - b);
+    const ys = [...new Set([...holes, ...out].flatMap((h) => [h.y, h.y + h.height]))].sort((a, b) => a - b);
+    const containsPoint = (list, px, py) =>
+      list.some((h) => px > h.x && px < h.x + h.width && py > h.y && py < h.y + h.height);
+    for (let xi = 0; xi + 1 < xs.length; xi += 1) {
+      for (let yi = 0; yi + 1 < ys.length; yi += 1) {
+        const cx = (xs[xi] + xs[xi + 1]) / 2;
+        const cy = (ys[yi] + ys[yi + 1]) / 2;
+        assert.equal(containsPoint(out, cx, cy), containsPoint(holes, cx, cy));
+      }
+    }
+  },
+);
+
+runProp(
+  'nativePreviewGeometry_isFullyCoveredByHoles_handles_full_and_partial_drawers',
+  fc.record({
+    left: fc.integer({ min: 0, max: 400 }),
+    top: fc.integer({ min: 0, max: 400 }),
+    width: fc.integer({ min: 20, max: 600 }),
+    height: fc.integer({ min: 20, max: 600 }),
+    padLeft: fc.integer({ min: 0, max: 40 }),
+    padTop: fc.integer({ min: 0, max: 40 }),
+    padRight: fc.integer({ min: 0, max: 40 }),
+    padBottom: fc.integer({ min: 0, max: 40 }),
+    uncoveredMargin: fc.integer({ min: 1, max: 19 }),
+    extra: fc.array(
+      fc.record({
+        dx: fc.integer({ min: 0, max: 200 }),
+        dy: fc.integer({ min: 0, max: 200 }),
+        w: fc.integer({ min: 1, max: 150 }),
+        h: fc.integer({ min: 1, max: 150 }),
+      }),
+      { maxLength: 4 },
+    ),
+  }),
+  ({ left, top, width, height, padLeft, padTop, padRight, padBottom, uncoveredMargin, extra }) => {
+    const area = { left, top, width, height };
+    const covering = {
+      x: left - padLeft,
+      y: top - padTop,
+      width: width + padLeft + padRight,
+      height: height + padTop + padBottom,
+      radius: 12,
+    };
+    const extras = extra.map((e) => ({
+      x: left + e.dx,
+      y: top + e.dy,
+      width: e.w,
+      height: e.h,
+      radius: 8,
+    }));
+    assert.equal(isFullyCoveredByHoles(area, disjointHoles([covering, ...extras])), true);
+
+    const partial = {
+      x: left + uncoveredMargin,
+      y: top,
+      width: Math.max(1, width - uncoveredMargin),
+      height,
+      radius: 8,
+    };
+    const cappedExtras = extras.map((e) => ({
+      ...e,
+      x: Math.max(e.x, left + uncoveredMargin),
+    }));
+    assert.equal(isFullyCoveredByHoles(area, disjointHoles([partial, ...cappedExtras])), false);
+  },
+);
+
+runProp(
+  'nativePreviewGeometry_intersectBoxes_enforces_min_size_and_containment',
+  fc.record({
+    a: fc.record({
+      left: fc.integer({ min: -200, max: 400 }),
+      top: fc.integer({ min: -200, max: 400 }),
+      width: fc.integer({ min: 0, max: 400 }),
+      height: fc.integer({ min: 0, max: 400 }),
+    }),
+    b: fc.record({
+      left: fc.integer({ min: -200, max: 400 }),
+      top: fc.integer({ min: -200, max: 400 }),
+      width: fc.integer({ min: 0, max: 400 }),
+      height: fc.integer({ min: 0, max: 400 }),
+    }),
+  }),
+  ({ a: rawA, b: rawB }) => {
+    const a = { left: rawA.left, top: rawA.top, right: rawA.left + rawA.width, bottom: rawA.top + rawA.height };
+    const b = { left: rawB.left, top: rawB.top, right: rawB.left + rawB.width, bottom: rawB.top + rawB.height };
+    const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    const box = intersectBoxes(a, b);
+    if (overlapW < 1 || overlapH < 1) {
+      assert.equal(box, null);
+    } else {
+      assert.ok(box !== null);
+      assert.ok(box.left >= a.left && box.left >= b.left);
+      assert.ok(box.top >= a.top && box.top >= b.top);
+      assert.ok(box.right <= a.right && box.right <= b.right);
+      assert.ok(box.bottom <= a.bottom && box.bottom <= b.bottom);
+      assert.ok(box.right - box.left >= 1 && box.bottom - box.top >= 1);
+    }
   },
 );
 

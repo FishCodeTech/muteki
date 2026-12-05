@@ -214,9 +214,9 @@ export function CapabilityMenu({
           key="capability-menu"
           className="absolute inset-x-0 bottom-[calc(100%+8px)] z-40 flex flex-col overflow-hidden rounded-2xl bg-cx-overlay text-cx-fg shadow-cx-pop"
           style={{ maxHeight, transformOrigin: "50% 100%" }}
-          initial={reduced ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.985 }}
-          animate={{ opacity: 1, y: 0, scale: 1, transition: { duration: 0.16, ease: EASE_OUT } }}
-          exit={reduced ? { opacity: 0, transition: { duration: 0.08 } } : { opacity: 0, y: 4, scale: 0.99, transition: { duration: 0.1, ease: EASE_OUT } }}
+          initial={reduced ? { opacity: 0 } : { opacity: 0, transform: "translateY(6px) scale(0.97)" }}
+          animate={{ opacity: 1, transform: "translateY(0px) scale(1)", transition: { duration: 0.16, ease: EASE_OUT } }}
+          exit={reduced ? { opacity: 0, transition: { duration: 0.08 } } : { opacity: 0, transform: "translateY(4px) scale(0.98)", transition: { duration: 0.1, ease: EASE_OUT } }}
           onMouseDown={(event) => event.preventDefault()}
         >
           <div className="flex h-9 shrink-0 items-center gap-2 border-b border-cx-border-subtle px-3">

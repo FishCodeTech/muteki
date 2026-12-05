@@ -178,7 +178,7 @@ function WorkspaceNav({ overview, sidebarToggle, onOpenSearch }: {
                   onPointerEnter={() => preloadRetainedWorkspace(item.route)} onFocus={() => preloadRetainedWorkspace(item.route)}>
                   <Icon name={item.icon} size={20} />
                   <strong className="sr-only">{item.title}</strong>
-                  {attention > 0 ? <b className="workspace-rail-badge" data-workspace-badge="" aria-label={`${attention} 项待处理`}>{attention}</b> : null}
+                  {attention > 0 ? <b className="workspace-rail-badge cx-tabular" data-workspace-badge="" aria-label={`${attention} 项待处理`}>{attention > 99 ? "99+" : attention}</b> : null}
                   <RailNavigationPending />
                 </Link>
               </Tooltip>
@@ -370,7 +370,7 @@ export function WorkspaceFrame({ children }: { children: ReactNode }) {
         <div id={frameContentId} tabIndex={frameContentId ? -1 : undefined} className="workspace-frame-content" data-workspace-path={pathname}>
           <RetainedWorkspaces />
           <WorkspaceBoundary name={pathname.startsWith("/pentest") ? "渗透" : pathname.startsWith("/ctf") || pathname.startsWith("/competitions") ? "CTF" : "工作区"} resetKey={pathname}>{isCtfWorkbenchPath(pathname) ? (
-            <Suspense fallback={null}><CtfWorkspace /></Suspense>
+            <Suspense fallback={<div className="h-full w-full bg-cx-bg" aria-busy="true" />}><CtfWorkspace /></Suspense>
           ) : children}</WorkspaceBoundary>
         </div>
         {searchOpen || searchLoaded ? <Suspense fallback={null}>

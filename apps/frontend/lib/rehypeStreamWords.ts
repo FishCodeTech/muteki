@@ -2,6 +2,7 @@
 interface HastText {
   type: "text";
   value: string;
+  position?: { start: { offset?: number } };
 }
 
 interface HastElement {
@@ -15,7 +16,8 @@ type HastNode = HastText | HastElement | { type: string; children?: HastNode[] }
 
 const SKIP_TAGS = new Set(["code", "pre", "svg", "math", "script", "style", "kbd"]);
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
-const STREAM_WORD_WINDOW = 24;
+const STREAM_WORD_WINDOW = 64;
+const STREAM_TAIL_WORDS = 6;
 
 let segmenter: Intl.Segmenter | null | undefined;
 
@@ -153,44 +155,53 @@ function skipped(element: HastElement): boolean {
   return SKIP_TAGS.has(element.tagName) || classList(element).some((name) => name.includes("math") || name.includes("katex"));
 }
 
-function wrapWords(value: string, remember: (word: HastElement) => void): HastNode[] {
+function wrapWords(text: HastText, settled: number, remember: (word: HastElement) => void): HastNode[] {
   const out: HastNode[] = [];
-  for (const segment of streamTokens(value)) {
+  let offset = text.position?.start.offset;
+  for (const segment of streamTokens(text.value)) {
     if (!segment) continue;
+    const at = offset;
+    if (offset !== undefined) offset += segment.length;
     if (!segment.trim()) {
       out.push({ type: "text", value: segment });
       continue;
     }
     const word: HastElement = { type: "element", tagName: "span", children: [{ type: "text", value: segment }] };
-    remember(word);
+    if (at === undefined || at >= settled) remember(word);
     out.push(word);
   }
   return out;
 }
 
-function walk(node: HastNode, remember: (word: HastElement) => void): void {
+function walk(node: HastNode, settled: number, remember: (word: HastElement) => void): void {
   const children = (node as { children?: HastNode[] }).children;
   if (!children) return;
   const next: HastNode[] = [];
   for (const child of children) {
     if (child.type === "text") {
-      next.push(...wrapWords((child as HastText).value, remember));
+      next.push(...wrapWords(child as HastText, settled, remember));
     } else {
-      if (child.type !== "element" || !skipped(child as HastElement)) walk(child, remember);
+      if (child.type !== "element" || !skipped(child as HastElement)) walk(child, settled, remember);
       next.push(child);
     }
   }
   (node as { children: HastNode[] }).children = next;
 }
 
-export function rehypeStreamWords() {
-  return (tree: HastNode) => {
+export const STREAM_SETTLED_DATA = "streamSettled";
+
+export function rehypeStreamWords(options: { tail?: boolean } = {}) {
+  return (tree: HastNode, file?: { data?: Record<string, unknown> }) => {
     const recent: HastElement[] = [];
     let index = 0;
-    walk(tree, word => {
+    walk(tree, Number(file?.data?.[STREAM_SETTLED_DATA]) || 0, word => {
       recent[index % STREAM_WORD_WINDOW] = word;
       index += 1;
     });
     for (const word of recent) word.properties = { className: ["cx-stream-word"] };
+    if (!options.tail) return;
+    for (let distance = 0; distance < Math.min(STREAM_TAIL_WORDS, index); distance += 1) {
+      recent[(index - 1 - distance) % STREAM_WORD_WINDOW].properties!.dataTail = distance;
+    }
   };
 }

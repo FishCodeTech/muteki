@@ -1,4 +1,5 @@
 import type { IconName } from "@muteki/ui";
+import type { PaneMapCell } from "@/lib/paneDrop";
 
 export type SidebarSortMode = "updated" | "priority" | "manual";
 export type SidebarGroupMode = "project" | "list";
@@ -162,4 +163,8 @@ export interface SidebarNavProps {
   collapsed?: boolean;
   className?: string;
   loading?: boolean;
+  paneWorkspace?: string;
+  paneMap?: PaneMapCell[];
+  onOpenInSplit?: (id: string) => void;
+  canOpenInSplit?: boolean;
 }

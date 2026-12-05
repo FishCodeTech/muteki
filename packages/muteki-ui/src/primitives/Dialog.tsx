@@ -24,7 +24,7 @@ import {
 } from "@ui-sdk/react/drawer";
 import { Icon, type IconName } from "../icons/Icon";
 import { cn } from "../utils/cn";
-import { OverlayVisibilityContext } from "./Portal";
+import { OverlayVisibilityContext, useOverlayContainer } from "./Portal";
 import { ensureImeCompositionTracking, guardOverlayDismiss } from "./_ime";
 
 type DialogSize = "sm" | "md" | "lg" | "xl" | "full";
@@ -34,7 +34,7 @@ const SIZE: Record<DialogSize, string> = {
   md: "w-[min(520px,calc(100vw-32px))]",
   lg: "w-[min(680px,calc(100vw-32px))]",
   xl: "w-[min(880px,calc(100vw-32px))]",
-  full: "w-[calc(100vw-48px)] h-[calc(100vh-48px)]",
+  full: "w-[calc(100vw-48px)] h-[calc(100dvh-48px)]",
 };
 
 const TONE_DEFAULT_ICON: Partial<Record<NonNullable<DialogProps["tone"]>, IconName>> = {
@@ -156,8 +156,8 @@ export function Dialog({
           "cx-portal pointer-events-auto fixed inset-0 z-(--z-modal) flex h-fit flex-col overflow-hidden rounded-[14px] bg-cx-overlay p-0 text-cx-fg shadow-cx-pop outline-none",
           "dark:shadow-[inset_0_1px_0_color-mix(in_srgb,white_8%,transparent),var(--cx-shadow-pop)]",
           placement === "top"
-            ? "mx-auto mt-[12vh] mb-auto max-h-[calc(100vh-12vh-24px)]"
-            : "m-auto max-h-[calc(100vh-48px)]",
+            ? "mx-auto mt-[12dvh] mb-auto max-h-[calc(100dvh-12dvh-24px)]"
+            : "m-auto max-h-[calc(100dvh-48px)]",
           SIZE[size],
           animate && "muteki-dialog-anim",
           className,
@@ -172,12 +172,12 @@ export function Dialog({
             ) : null}
             <div className={cn("min-w-0 flex-1", glyph && "pt-0.5")}>
               {title ? (
-                <DialogTitle className="text-cx-md font-semibold leading-6 tracking-[-0.012em] text-cx-fg">
+                <DialogTitle className="text-cx-md font-semibold leading-6 tracking-[-0.012em] text-cx-fg [overflow-wrap:anywhere]">
                   {title}
                 </DialogTitle>
               ) : null}
               {description ? (
-                <DialogDescription className="mt-1 text-cx-sm leading-5 text-cx-fg-3">
+                <DialogDescription className="mt-1 text-cx-sm leading-5 text-cx-fg-3 [overflow-wrap:anywhere]">
                   {description}
                 </DialogDescription>
               ) : null}
@@ -269,17 +269,22 @@ export function ConfirmDialog({
           <button
             type="button"
             disabled={confirmDisabled || loading}
+            aria-busy={loading || undefined}
             data-agent-confirm={agentConfirm === true ? "true" : agentConfirm || undefined}
             onClick={onConfirm}
             className={cn(
-              "cx-press inline-flex h-8 items-center justify-center gap-1.5 rounded-[8px] px-3 text-cx-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)] disabled:opacity-50",
+              "cx-press relative inline-flex h-8 items-center justify-center gap-1.5 rounded-[8px] px-3 text-cx-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)] disabled:opacity-50",
               tone === "danger"
                 ? "bg-[var(--cx-danger-solid)] text-white hover:bg-[color-mix(in_srgb,var(--cx-danger-solid)_86%,black)]"
                 : "bg-cx-accent text-cx-accent-fg shadow-[var(--ui-sheen)]",
             )}
           >
-            {loading ? <Icon name="loader" size={14} className="cx-spin" /> : null}
-            {confirmLabel}
+            <span className={cn(loading && "opacity-0")}>{confirmLabel}</span>
+            {loading ? (
+              <span aria-hidden="true" className="pointer-events-none absolute inset-0 grid place-items-center">
+                <Icon name="loader" size={14} className="cx-spin" />
+              </span>
+            ) : null}
           </button>
         </>
       }
@@ -299,6 +304,7 @@ export function ModalOverlay({
   ariaLabel,
   testId,
   className,
+  returnFocusRef,
   dismissable = false,
   children,
 }: {
@@ -307,11 +313,13 @@ export function ModalOverlay({
   ariaLabel: string;
   testId?: string;
   className?: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   dismissable?: boolean;
   children: ReactNode;
 }) {
   const visible = useContext(OverlayVisibilityContext);
-  const open = requestedOpen && visible;
+  const container = useOverlayContainer();
+  const open = requestedOpen && visible && Boolean(container);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -330,7 +338,9 @@ export function ModalOverlay({
     >
       <DialogContent
         ref={panelRef}
+        container={container ?? undefined}
         initialFocus={() => panelRef.current ?? undefined}
+        finalFocus={returnFocusRef ? () => returnFocusRef.current : undefined}
         aria-label={ariaLabel}
         data-cx-layer=""
         data-testid={testId}
@@ -395,14 +405,14 @@ export function Sheet({
 
   const positionClass =
     side === "right"
-      ? "ml-auto h-full border-l"
+      ? "ml-auto h-full border-l pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)]"
       : side === "left"
-        ? "mr-auto h-full border-r"
-        : "mt-auto w-full border-t rounded-t-2xl max-h-[85vh]";
+        ? "mr-auto h-full border-r pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)]"
+        : "mt-auto w-full border-t rounded-t-2xl max-h-[85dvh] pb-[env(safe-area-inset-bottom,0px)]";
   const sizeStyle =
     side === "bottom"
       ? undefined
-      : { width: typeof width === "number" ? `min(${width}px, 100vw)` : width };
+      : { width: typeof width === "number" ? `min(${width}px, 100%)` : width };
 
   return (
     <UiDrawer
@@ -448,12 +458,12 @@ export function Sheet({
           <div className="flex min-h-13 shrink-0 items-center gap-2 border-b border-cx-border-subtle px-4 py-2.5">
             <div className="min-w-0 flex-1">
               {title ? (
-                <DrawerTitle className="truncate text-cx-base font-semibold text-cx-fg">
+                <DrawerTitle className="truncate text-cx-base font-semibold text-cx-fg" title={typeof title === "string" ? title : undefined}>
                   {title}
                 </DrawerTitle>
               ) : null}
               {description ? (
-                <DrawerDescription className="truncate text-cx-xs text-cx-fg-3">
+                <DrawerDescription className="truncate text-cx-xs text-cx-fg-3" title={typeof description === "string" ? description : undefined}>
                   {description}
                 </DrawerDescription>
               ) : null}

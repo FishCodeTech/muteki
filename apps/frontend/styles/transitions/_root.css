@@ -39,8 +39,8 @@
   --badge-slide-dur: 260ms;
   --badge-pop-dur: 200ms;
   --badge-pop-close-dur: 180ms;
-  --badge-fade-dur: 400ms;
-  --badge-fade-close-dur: 180ms;
+  --badge-fade-dur: 220ms;
+  --badge-fade-close-dur: 140ms;
   --badge-blur: 0px;
   --badge-offset-x: -8.2px;
   --badge-offset-y: 12.4px;
@@ -120,7 +120,7 @@
   --acc-ease: var(--ease-smooth-out);
 
   --toast-open: var(--duration-slow);
-  --toast-close: var(--duration-medium);
+  --toast-close: 180ms;
   --toast-distance: var(--distance-medium);
   --toast-blur: 0px;
   --toast-scale: 0.97;
@@ -158,7 +158,7 @@
   --stack-depth-fade: 0.15;
   --stack-ease: var(--ease-smooth-out);
 
-  --flag-pulse-dur: 360ms;
+  --flag-pulse-dur: 260ms;
   --flag-pulse-scale: 1.018;
   --flag-pulse-ease: var(--ease-smooth-out);
 

@@ -4828,6 +4828,10 @@ mod tests {
     }
 }
 
+pub fn sync_inspection_for_task(s: &AppState, id: &str) -> Result<Vec<String>, String> {
+    domains::sync_inspection(s, id).map_err(|error| error.message)
+}
+
 pub fn spawn_inspection_bridge(state:Arc<AppState>){
     let weak=Arc::downgrade(&state);crate::business::spawn(state.clone(),crate::business::Module::Src,"src.inspections",async move{let mut interval=tokio::time::interval(std::time::Duration::from_secs(1));interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);loop{interval.tick().await;let Some(s)=weak.upgrade()else{break};if s.admission.draining() || crate::business::require(&s,crate::business::Module::Src).is_err(){continue}let tasks=match s.store.list(TASKS){Ok(rows)=>rows,Err(error)=>{tracing::error!(%error,"SRC inspection Task scan failed");continue}};for task in tasks{let Some(id)=task["task_id"].as_str()else{continue};if task["lifecycle"]["state"]!="active"{continue}match domains::sync_inspection(&s,id){Ok(invocations)=>for invocation in invocations{if let Err(error)=execution_runtime::publish(&s,id,&invocation).await{tracing::warn!(task_id=id,code=error.code,"SRC inspection approval projection failed");}},Err(error)=>tracing::error!(task_id=id,code=error.code,"SRC inspection bridge failed")}}}});
 }

@@ -89,7 +89,7 @@
 @media (min-width: 769px) {
   .workspace-frame {
     --workspace-card-radius: 12px;
-    --workspace-card-shadow: 0 0 0 1px var(--cx-ring), 0 1px 3px hsl(var(--cx-shadow-color, 220 40% 8%) / .07), 0 10px 30px -10px hsl(var(--cx-shadow-color, 220 40% 8%) / .2);
+    --workspace-card-shadow: 0 0 0 1px var(--cx-border-subtle, var(--line));
     background: var(--chrome, var(--rail));
   }
   .workspace-frame-content {
@@ -98,10 +98,7 @@
     background: var(--cx-bg, var(--bg));
     box-shadow: var(--workspace-card-shadow);
   }
-  .workspace-activity-rail { border-right: 0; }
-}
-:root[data-theme="dark"] .workspace-frame {
-  --workspace-card-shadow: 0 0 0 1px var(--cx-border-subtle, var(--line));
+  .workspace-activity-rail { border-right: 0; background: transparent; }
 }
 
 @container conversation (max-width: 760px) {

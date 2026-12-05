@@ -6,7 +6,8 @@ import { randomUuid } from "@/lib/browserCrypto";
 import { desktopChatBridge } from "@/lib/desktopChatBridge";
 import { visualizationSelectionText } from "@/lib/visualizationFollowup";
 import { conversationStorageKey, conversationStorageScope } from "@/lib/conversationStorageScope";
-import { Button, Checkbox, Dialog, Input, Label, Select, Slider, useCopy } from "@muteki/ui";
+import { ActionSwapLabel, Button, Checkbox, Dialog, Input, Label, Select, Slider, useCopy } from "@muteki/ui";
+import { downloadImage, ExpandableImage, ImageLightbox } from "../media/ImageViewer";
 import { buildVisualizationDocument } from "./visualizationDocument";
 import { useVisualizationTheme } from "./useVisualizationTheme";
 
@@ -60,8 +61,16 @@ export function splitVisualizationMarkers(block: string): VisualizationSegment[]
 
 type VisualizationProps = { threadId: string; messageId?: string; path: string; title?: string; inlineHtml?: string; streaming: boolean; expanded?: boolean };
 
+function imageFromPublishedSnapshot(html: string | null, path: string) {
+  const name = path.split("/").pop() || "";
+  if (!html || !/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(name)) return null;
+  const match = /<\/head><body><img src="(data:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon);base64,[A-Za-z0-9+/]+=*)" alt="[^"]*"><\/body><\/html>$/.exec(html);
+  return match ? { src: match[1], name } : null;
+}
+
 export function ChatVisualization({ threadId, messageId, path, title, inlineHtml, streaming, expanded = false }: VisualizationProps) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const expandTrigger = useRef<HTMLButtonElement>(null);
   const [documentNonce, setDocumentNonce] = useState("");
   const [contentRevision, setContentRevision] = useState("");
   const [nativeUrl, setNativeUrl] = useState("");
@@ -72,8 +81,13 @@ export function ChatVisualization({ threadId, messageId, path, title, inlineHtml
   currentDocument.current = { documentNonce, threadId, path, scope };
   const theme = useVisualizationTheme();
   const [html, setHtml] = useState<string | null>(null);
+  const image = useMemo(() => imageFromPublishedSnapshot(html, path), [html, path]);
   const [documentTitle, setDocumentTitle] = useState(title || "交互图");
   const [expandedOpen, setExpandedOpen] = useState(false);
+  const openExpanded = (trigger: HTMLButtonElement) => {
+    expandTrigger.current = trigger;
+    setExpandedOpen(true);
+  };
   const [sourceOpen, setSourceOpen] = useState(false);
   const [downloadUrl, setDownloadUrl] = useState("");
   const { copy, copied } = useCopy();
@@ -168,11 +182,11 @@ export function ChatVisualization({ threadId, messageId, path, title, inlineHtml
   }, [key, legacyKey, documentNonce, threadId, path, scope, reply]);
   const themeReady = theme !== null;
   const srcDocument = useMemo(() => {
-    if (html === null || theme === null) return "";
+    if (html === null || theme === null || image) return "";
     return buildVisualizationDocument(html, assets, theme, documentNonce);
   // Theme changes update the existing frame, preserving scripts and selections.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, assets, documentNonce, themeReady]);
+  }, [html, assets, documentNonce, themeReady, image]);
   const postTheme = useCallback(() => {
     if (theme) frame.current?.contentWindow?.postMessage({ type: "muteki:viz:theme", documentNonce, value: theme.appearance, variables: theme.variables }, "*");
   }, [theme, documentNonce]);
@@ -215,12 +229,12 @@ export function ChatVisualization({ threadId, messageId, path, title, inlineHtml
     finally { setSending(false); }
   };
   useEffect(() => {
-    if (html === null || !theme) { setDownloadUrl(""); return; }
+    if (html === null || !theme || image) { setDownloadUrl(""); return; }
     const document = buildVisualizationDocument(html, assets, theme, contentRevision, true);
     const url = URL.createObjectURL(new Blob([document], { type: "text/html;charset=utf-8" }));
     setDownloadUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [html, assets, theme, contentRevision]);
+  }, [html, assets, theme, contentRevision, image]);
   if (error && html === null) return <p role="alert" className="whitespace-pre-wrap break-words text-cx-xs text-cx-fg-3">{error}</p>;
   if (html === null) {
     return (
@@ -235,15 +249,17 @@ export function ChatVisualization({ threadId, messageId, path, title, inlineHtml
   return <div className={expanded ? "flex min-h-0 flex-1 flex-col" : "my-3 min-w-0"} data-testid="chat-visualization-document">
     <div className="mb-2 flex flex-wrap items-center justify-end gap-1 not-prose" role="toolbar" aria-label="图形操作">
       {controls.length > 0 && <Button variant="ghost" size="sm" onClick={() => setTweakOpen(true)}>调整设计</Button>}
-      <Button variant="ghost" size="sm" onClick={() => setSourceOpen(!sourceOpen)}>{sourceOpen ? "预览" : "源码"}</Button>
-      {sourceOpen && <Button variant="ghost" size="sm" onClick={() => void copy(html)}>{copied ? "已复制" : "复制源码"}</Button>}
-      {downloadUrl && <a href={downloadUrl} download={(documentTitle.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").trim() || "visualization") + ".html"} className="cx-press inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-cx-xs font-medium text-cx-fg-2 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]">下载</a>}
-      {!expanded && <Button variant="ghost" size="sm" onClick={() => setExpandedOpen(true)}>展开</Button>}
+      <Button variant="ghost" size="sm" onClick={() => setSourceOpen(!sourceOpen)}><ActionSwapLabel active={sourceOpen} idle="源码" activeLabel="预览" /></Button>
+      {sourceOpen && <Button variant="ghost" size="sm" onClick={() => void copy(html)}><ActionSwapLabel active={copied} idle="复制源码" activeLabel="已复制" /></Button>}
+      {image ? <Button variant="ghost" size="sm" onClick={() => downloadImage(image)}>下载</Button> : downloadUrl && <a href={downloadUrl} download={(documentTitle.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").trim() || "visualization") + ".html"} className="cx-press inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-cx-xs font-medium text-cx-fg-2 outline-none hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cx-focus)]">下载</a>}
+      {!expanded && <Button variant="ghost" size="sm" onClick={(event) => openExpanded(event.currentTarget)}>展开</Button>}
     </div>
     {error || nativeError ? <p role="alert" className="mb-2 whitespace-pre-wrap break-words text-cx-xs text-cx-warning">{error || nativeError}</p> : null}
-    {sourceOpen && <pre tabIndex={0} aria-label="图形源码" className="min-h-0 max-h-[65vh] overflow-auto rounded-lg bg-cx-sunken p-3 font-cx-mono text-cx-xs text-cx-fg">{html}</pre>}
-    {native && !nativeUrl ? <p className="text-cx-xs text-cx-fg-3">正在准备隔离的桌面图形文档…</p> : <iframe key={documentNonce} ref={frame} title={documentTitle} sandbox="allow-scripts" referrerPolicy="no-referrer" loading="lazy" onLoad={postTheme} src={native ? nativeUrl : undefined} srcDoc={native ? undefined : srcDocument} className={sourceOpen ? "hidden" : "w-full min-h-0 border-0"} style={{ height: expanded ? "100%" : height, flex: expanded ? 1 : undefined, colorScheme: theme?.appearance }} data-testid="chat-visualization" />}
-    {!expanded && <Dialog open={expandedOpen} onOpenChange={setExpandedOpen} title={documentTitle} size="full" bodyClassName="flex min-h-0 flex-1 flex-col !p-3" testId="visualization-expanded">
+    {sourceOpen && <pre tabIndex={0} aria-label="图形源码" className="min-h-0 max-h-[65dvh] overflow-auto rounded-lg bg-cx-sunken p-3 font-cx-mono text-cx-xs text-cx-fg">{html}</pre>}
+    {image ? (
+      !sourceOpen && <ExpandableImage src={image.src} name={image.name} alt={documentTitle} onExpand={(_src, _name, trigger) => openExpanded(trigger)} />
+    ) : native && !nativeUrl ? <p className="text-cx-xs text-cx-fg-3">正在准备隔离的桌面图形文档…</p> : <iframe key={documentNonce} ref={frame} title={documentTitle} sandbox="allow-scripts" referrerPolicy="no-referrer" loading="lazy" onLoad={postTheme} src={native ? nativeUrl : undefined} srcDoc={native ? undefined : srcDocument} className={sourceOpen ? "hidden" : "w-full min-h-0 border-0"} style={{ height: expanded ? "100%" : height, flex: expanded ? 1 : undefined, colorScheme: theme?.appearance }} data-testid="chat-visualization" />}
+    {image ? <ImageLightbox images={[image]} index={0} open={expandedOpen} onOpenChange={setExpandedOpen} solidBackground returnFocusRef={expandTrigger} /> : !expanded && <Dialog open={expandedOpen} onOpenChange={setExpandedOpen} title={documentTitle} size="full" bodyClassName="flex min-h-0 flex-1 flex-col !p-3" testId="visualization-expanded">
       <ChatVisualization threadId={threadId} messageId={messageId} path={path} title={title} inlineHtml={inlineHtml} streaming={false} expanded />
     </Dialog>}
     <Dialog open={tweakOpen} onOpenChange={(open) => { if (!open && originalPreview) previewOriginal(false); setTweakOpen(open); }} title="调整设计" footer={<>

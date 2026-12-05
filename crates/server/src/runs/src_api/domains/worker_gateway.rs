@@ -24,17 +24,25 @@ fn name(id: &str) -> String {
     let hash = format!("{:x}", Sha256::digest(format!("{id}:worker").as_bytes()));
     format!("muteki-src-egress-{}", &hash[..24])
 }
-pub(super) fn gateway_root(s: &AppState, id: &str) -> Api<PathBuf> {
-    let state = s
-        .store
+fn state_root(s: &AppState) -> Api<PathBuf> {
+    s.store
         .get("system", "state_dir")
         .map_err(crate::runs::src_api::db)?
         .and_then(|v| v.as_str().map(PathBuf::from))
-        .ok_or_else(|| unavailable("managed state_dir unavailable"))?;
-    let root = state.join("src-worker-egress").join(name(id));
-    std::fs::create_dir_all(&root).map_err(crate::runs::src_api::db)?;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2770))
-        .map_err(crate::runs::src_api::db)?;
+        .ok_or_else(|| unavailable("managed state_dir unavailable"))
+}
+pub(super) fn existing_gateway_root(s: &AppState, id: &str) -> Api<Option<PathBuf>> {
+    let root = state_root(s)?.join("src-worker-egress").join(name(id));
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(Some(root)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(crate::runs::src_api::db(err)),
+    }
+}
+pub(super) fn gateway_root(s: &AppState, id: &str) -> Api<PathBuf> {
+    let root = state_root(s)?.join("src-worker-egress").join(name(id));
+    crate::private_files::ensure_dir_mode(&root, 0o2770).map_err(crate::runs::src_api::db)?;
     for sub in [
         "traffic",
         "inspection_requests",
@@ -42,9 +50,7 @@ pub(super) fn gateway_root(s: &AppState, id: &str) -> Api<PathBuf> {
         "inspection_grants",
     ] {
         let path = root.join(sub);
-        std::fs::create_dir_all(&path).map_err(crate::runs::src_api::db)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2770))
-            .map_err(crate::runs::src_api::db)?;
+        crate::private_files::ensure_dir_mode(&path, 0o2770).map_err(crate::runs::src_api::db)?;
     }
     Ok(root)
 }
@@ -214,7 +220,10 @@ pub(super) fn status(s: &AppState, id: &str) -> Api<Value> {
             json!({"state":"latest_image_pending_activation","network_enforced":false,"content_enforced":false}),
         );
     }
-    let Some(health) = read_health(&gateway_root(s, id)?) else {
+    let Some(root) = existing_gateway_root(s, id)? else {
+        return Ok(json!({"state":"unverified","network_enforced":false,"content_enforced":false}));
+    };
+    let Some(health) = read_health(&root) else {
         return Ok(json!({"state":"unverified","network_enforced":false,"content_enforced":false}));
     };
     if verified(

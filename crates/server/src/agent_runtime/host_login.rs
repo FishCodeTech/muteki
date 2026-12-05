@@ -163,7 +163,10 @@ async fn claude() -> &'static str {
 }
 
 async fn cursor() -> &'static str {
-    if var("CURSOR_API_KEY").is_some() || var("CURSOR_AUTH_TOKEN").is_some() {
+    if var("CURSOR_API_KEY").is_some()
+        || var("CURSOR_AUTH_TOKEN").is_some()
+        || super::native_drivers::read_sdk_auth_json_key(&[], None).is_some()
+    {
         return PRESENT;
     }
     let token = keychain("cursor-access-token").await;

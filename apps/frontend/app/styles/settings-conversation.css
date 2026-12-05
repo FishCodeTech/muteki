@@ -180,7 +180,7 @@ html, body {
   overscroll-behavior: none;
 }
 
-button, a, [role="button"] {
+button, a, summary, [role="button"], [role="tab"], [role="menuitem"], [role="option"] {
   touch-action: manipulation;
 }
 
@@ -215,13 +215,14 @@ button, a, [role="button"] {
 }
 
 @media (pointer: coarse) {
-  button, [role="button"] {
+  button, [role="button"], [role="tab"], [role="menuitem"], summary {
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
   [data-testid="plan-approval-card"] button,
   [data-approval-keyboard="true"] button {
-    min-height: 36px;
+    min-height: 40px;
   }
 }
 

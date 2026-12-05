@@ -625,20 +625,18 @@
      "plan": true,
      "plan_mode": true,
      "plan_mode_per_turn": true,
-     "model_options_per_turn": false,
+     "model_options_per_turn": true,
      "image_input": true,
      "supported_models": [],
      "supported_efforts": [],
      "access_modes": [
-      "supervised",
-      "auto-accept-edits",
       "auto",
       "full-access"
      ],
      "permission_modes": [],
      "sandbox_modes": [],
-     "compaction": false,
-     "context_usage": false,
+     "compaction": true,
+     "context_usage": true,
      "transport_kind": "sdk",
      "protocol_version": "",
      "runtime_version": "",
@@ -647,8 +645,8 @@
     "native_rewind": false,
     "capability_gateway": true,
     "access_mode_notes": {
-     "supervised": "supervised: mapped to autoReview=true plus sandbox; weaker than interactive approval",
-     "auto-accept-edits": "auto-accept-edits: mapped to autoReview=true plus sandbox, the same as supervised; weaker than interactive approval"
+     "auto": "auto: mapped to Cursor SDK autoReview=true with sandbox enabled",
+     "full-access": "full-access: mapped to Cursor SDK autoReview=false with sandbox disabled"
     },
     "binary_resolution": "adapter_owned",
     "scoped_model_catalog_probe": true,

@@ -48,7 +48,7 @@ export function CardHeader({ className, children, ...rest }: ComponentPropsWithR
 
 export function CardTitle({ className, children, ...rest }: ComponentPropsWithRef<"h3">) {
   return (
-    <h3 data-slot="card-title" className={cn("text-cx-sm font-semibold leading-5 text-cx-fg", className)} {...rest}>
+    <h3 data-slot="card-title" className={cn("min-w-0 text-cx-sm font-semibold leading-5 text-cx-fg [overflow-wrap:anywhere]", className)} {...rest}>
       {children}
     </h3>
   );
@@ -56,7 +56,7 @@ export function CardTitle({ className, children, ...rest }: ComponentPropsWithRe
 
 export function CardDescription({ className, children, ...rest }: ComponentPropsWithRef<"p">) {
   return (
-    <p data-slot="card-description" className={cn("text-cx-xs leading-5 text-cx-fg-3", className)} {...rest}>
+    <p data-slot="card-description" className={cn("min-w-0 text-cx-xs leading-5 text-cx-fg-3 [overflow-wrap:anywhere]", className)} {...rest}>
       {children}
     </p>
   );

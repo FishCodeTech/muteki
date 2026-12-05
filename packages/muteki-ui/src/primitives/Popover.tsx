@@ -154,7 +154,6 @@ export function Popover({
   }, [anchorPoint, externalAnchor]);
 
   const resolvedInitialFocus = useCallback((): HTMLElement | null | undefined => {
-    if (initialFocus === "none") return null;
     if (typeof initialFocus === "object" && "current" in initialFocus) {
       return initialFocus.current ?? contentRef.current ?? undefined;
     }
@@ -200,7 +199,7 @@ export function Popover({
         side={side}
         align={align}
         sideOffset={offset}
-        initialFocus={resolvedInitialFocus}
+        initialFocus={initialFocus === "none" ? "none" : resolvedInitialFocus}
         finalFocus={resolvedFinalFocus}
         role={role}
         render={role === "menu" ? <div role="menu" /> : undefined}

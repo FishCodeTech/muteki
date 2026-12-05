@@ -37,6 +37,8 @@ function descriptionOf(workspace: WorkspaceKindEntry): string {
   return workspace.description;
 }
 
+const COUNT_FORMAT = new Intl.NumberFormat();
+
 function HomeContent() {
   const overview = useSharedWorkspaceOverview();
   const solveOnly = useSolveOnlyMode();
@@ -76,12 +78,12 @@ function HomeContent() {
           const pending = (activity?.unread ?? 0) + (activity?.approvals ?? 0);
           return (
             <Link href={workspace.createEntry} className={`workspace-home-card${workspace.ready ? "" : " pending"}`} key={workspace.id}>
-              <h2><Icon name={iconOf(workspace)} size={20} />{workspace.title}</h2>
+              <h2><Icon name={iconOf(workspace)} size={20} /><span className="min-w-0 [overflow-wrap:anywhere]">{workspace.title}</span></h2>
               <p>{descriptionOf(workspace)}</p>
               {running > 0 || pending > 0 ? (
                 <div className="workspace-home-points">
-                  {running > 0 ? <span className="workspace-home-running">{running} 个运行中</span> : null}
-                  {pending > 0 ? <span className="workspace-home-attention">{pending} 个待处理</span> : null}
+                  {running > 0 ? <span className="workspace-home-running cx-tabular">{COUNT_FORMAT.format(running)} 个运行中</span> : null}
+                  {pending > 0 ? <span className="workspace-home-attention cx-tabular">{COUNT_FORMAT.format(pending)} 个待处理</span> : null}
                 </div>
               ) : null}
               <strong className="workspace-home-action">{actionOf(workspace)}<Icon name="chevronRight" size={16} /></strong>
@@ -96,14 +98,24 @@ function HomeContent() {
           <div className="workspace-home-recent-list">
             {visibleRecent.slice(0, 8).map((item) => (
               <Link href={item.href} key={`${item.kindId}:${item.id}`}>
-                <span><strong>{item.title}</strong><small>{recentStateLabel(item.status, item.kindId, item.running)}</small></span>
+                <span><strong title={item.title}>{item.title}</strong><small>{recentStateLabel(item.status, item.kindId, item.running)}</small></span>
                 <span className="workspace-home-recent-state">
-                  {item.running ? <b>运行中</b> : null}{item.unread ? <b>未读</b> : null}{item.approval ? <b>待审批</b> : null}<Icon name="chevronRight" size={14} />
+                  {item.running ? <b className="whitespace-nowrap">运行中</b> : null}{item.unread ? <b className="whitespace-nowrap">未读</b> : null}{item.approval ? <b className="whitespace-nowrap">待审批</b> : null}<Icon name="chevronRight" size={14} />
                 </span>
               </Link>
             ))}
           </div>
-        ) : overview.loading ? <div className="workspace-home-empty" role="status">正在读取最近工作区…</div>
+        ) : overview.loading ? (
+          <div className="workspace-home-recent-list" role="status" aria-label="正在读取最近工作区">
+            <span className="sr-only">正在读取最近工作区…</span>
+            {[0, 1, 2, 3].map((slot) => (
+              <div className="workspace-home-recent-placeholder" key={slot} aria-hidden="true">
+                <div className="t-skeleton ux-skeleton-line short" />
+                <div className="t-skeleton ux-skeleton-line" />
+              </div>
+            ))}
+          </div>
+        )
           : !overview.error ? <div className="workspace-home-empty">还没有工作记录。从上方选择一个工作区开始，之后可在这里继续。</div> : null}
       </section>
 

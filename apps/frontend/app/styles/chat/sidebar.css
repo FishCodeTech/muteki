@@ -179,8 +179,8 @@ html[data-motion="reduce"] .cx-panel-aside::before {
   flex: 1 1 0%;
   height: 32px;
   align-items: center;
-  gap: 8px;
-  padding: 0 8px 0 10px;
+  gap: 5px;
+  padding: 0 6px 0 8px;
   border: 1px solid var(--cx-border);
   border-radius: 0.75rem;
   background: transparent;
@@ -275,6 +275,10 @@ html[data-motion="reduce"] .cx-panel-aside::before {
 html[data-cx-sidebar-dragging],
 html[data-cx-sidebar-dragging] * {
   cursor: grabbing !important;
+}
+
+html[data-cx-sidebar-dragging] iframe {
+  pointer-events: none !important;
 }
 
 @media (hover: none) {

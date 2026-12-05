@@ -31,7 +31,7 @@ import { visit } from "unist-util-visit";
 import { VFile } from "vfile";
 import { remarkChatMath } from "@/lib/chatMath";
 import { remarkSpacedImagePaths } from "@/lib/remarkSpacedImagePaths";
-import { closeOpenLink, closeOpenTable, rehypeStreamWords } from "@/lib/rehypeStreamWords";
+import { closeOpenLink, closeOpenTable, rehypeStreamWords, STREAM_SETTLED_DATA } from "@/lib/rehypeStreamWords";
 import { ChatMath } from "./ChatMath";
 import { ChatVisualization, parseVisualization, splitVisualizationMarkers } from "./ChatVisualization";
 import { cn } from "@/lib/cn";
@@ -56,7 +56,7 @@ import { ExpandableImage } from "@/components/chat/media/ImageViewer";
 export interface ChatMarkdownProps {
   text: string;
   streaming?: boolean;
-  animateWords?: boolean;
+  settledChars?: number;
   threadId?: string;
   messageId?: string;
   visualizationSources?: VisualizationSources;
@@ -96,8 +96,10 @@ const CHAT_REMARK_PLUGINS_NO_MATH: PluggableList = [remarkGfm, remarkSpacedImage
 const EMPTY_PLUGINS: PluggableList = [];
 const SOURCE_PLUGINS: PluggableList = [rehypeMessageSource];
 const STREAM_WORD_PLUGINS: PluggableList = [rehypeMessageSource, rehypeStreamWords];
+const STREAM_TAIL_PLUGINS: PluggableList = [rehypeMessageSource, [rehypeStreamWords, { tail: true }]];
 const WORD_PLUGINS: PluggableList = [rehypeStreamWords];
-const WORD_REVEAL_LINGER_MS = 400;
+const TAIL_PLUGINS: PluggableList = [[rehypeStreamWords, { tail: true }]];
+const WORD_REVEAL_LINGER_MS = 1000;
 
 function useLinger(value: boolean, ms: number): boolean {
   const [held, setHeld] = useState(value);
@@ -305,11 +307,13 @@ import { createBoundedTextCache, HAST_CACHE_LIMITS } from "./hastCache";
 
 const REMARK_REHYPE_OPTIONS = { allowDangerousHtml: true } as const;
 
-function buildMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: boolean) {
+type WordMode = false | "fade" | "tail";
+
+function buildMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: WordMode) {
   const remarkPlugins = hasMath ? CHAT_REMARK_PLUGINS : CHAT_REMARK_PLUGINS_NO_MATH;
   const rehypePlugins = annotateSourceOffsets
-    ? (words ? STREAM_WORD_PLUGINS : SOURCE_PLUGINS)
-    : (words ? WORD_PLUGINS : EMPTY_PLUGINS);
+    ? (words === "tail" ? STREAM_TAIL_PLUGINS : words ? STREAM_WORD_PLUGINS : SOURCE_PLUGINS)
+    : (words === "tail" ? TAIL_PLUGINS : words ? WORD_PLUGINS : EMPTY_PLUGINS);
   return unified()
     .use(remarkParse)
     .use(remarkPlugins)
@@ -323,8 +327,8 @@ type MarkdownProcessor = ReturnType<typeof buildMarkdownProcessor>;
 const processorCache = new Map<string, MarkdownProcessor>();
 const hastCache = createBoundedTextCache<HastRoot>(HAST_CACHE_LIMITS);
 
-function getMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: boolean): MarkdownProcessor {
-  const key = `${hasMath ? 1 : 0}:${annotateSourceOffsets ? 1 : 0}:${words ? 1 : 0}`;
+function getMarkdownProcessor(hasMath: boolean, annotateSourceOffsets: boolean, words: WordMode): MarkdownProcessor {
+  const key = `${hasMath ? 1 : 0}:${annotateSourceOffsets ? 1 : 0}:${words || 0}`;
   let processor = processorCache.get(key);
   if (!processor) {
     processor = buildMarkdownProcessor(hasMath, annotateSourceOffsets, words);
@@ -360,7 +364,7 @@ function sanitizeHastTree(tree: HastRoot, urlTransform: UrlTransform): void {
 
 function parseMarkdownToHast(
   text: string,
-  options: { annotateSourceOffsets: boolean; words: boolean; inlineImages: boolean; cache: boolean },
+  options: { annotateSourceOffsets: boolean; words: WordMode; settled: number; inlineImages: boolean; cache: boolean },
 ): HastRoot {
   const { annotateSourceOffsets, words, inlineImages } = options;
   const cacheable = options.cache && !words && text.length <= HAST_CACHE_LIMITS.maxEntryChars;
@@ -371,6 +375,7 @@ function parseMarkdownToHast(
   }
   const processor = getMarkdownProcessor(text.includes("$"), annotateSourceOffsets, words);
   const file = new VFile(text);
+  if (words && options.settled > 0) file.data[STREAM_SETTLED_DATA] = options.settled;
   const tree = processor.runSync(processor.parse(file), file) as HastRoot;
   sanitizeHastTree(tree, inlineImages ? inlineImageUrlTransform : safeMarkdownUrlTransform);
   if (cacheable) {
@@ -453,12 +458,13 @@ function estimateMarkdownBlockHeightPx(text: string): number {
 }
 
 const MarkdownBlock = memo(function MarkdownBlock({
-  text, components, sourceStart, words, inlineImages, annotateSourceOffsets, cache, deferOffscreen = false,
+  text, components, sourceStart, words, settled, inlineImages, annotateSourceOffsets, cache, deferOffscreen = false,
 }: {
   text: string;
   components: Components;
   sourceStart: number;
-  words: boolean;
+  words: WordMode;
+  settled: number;
   inlineImages: boolean;
   annotateSourceOffsets: boolean;
   cache: boolean;
@@ -466,7 +472,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
 }) {
   const rendered = useMemo(
     () => toJsxRuntime(
-      parseMarkdownToHast(text, { annotateSourceOffsets, words, inlineImages, cache }),
+      parseMarkdownToHast(text, { annotateSourceOffsets, words, settled, inlineImages, cache }),
       {
         Fragment,
         components: components as Parameters<typeof toJsxRuntime>[1]["components"],
@@ -477,7 +483,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
         passNode: true,
       },
     ),
-    [text, annotateSourceOffsets, words, inlineImages, cache, components],
+    [text, annotateSourceOffsets, words, settled, inlineImages, cache, components],
   );
   const intrinsicHeight = useMemo(
     () => (deferOffscreen ? estimateMarkdownBlockHeightPx(text) : 0),
@@ -495,7 +501,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false, animateWords = true, threadId, messageId, visualizationSources, onResourceLink, size = "md", className, inlineImages = false, onExpandImage, annotateSourceOffsets = true }: ChatMarkdownProps) {
+export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false, settledChars = 0, threadId, messageId, visualizationSources, onResourceLink, size = "md", className, inlineImages = false, onExpandImage, annotateSourceOffsets = true }: ChatMarkdownProps) {
   const { lang } = useLang();
   const resourceLinkRef = useRef(onResourceLink);
   resourceLinkRef.current = onResourceLink;
@@ -513,7 +519,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false
   const blocks = useMemo(() => splitMarkdownBlocks(source, !streaming), [source, streaming]);
   const sourceStarts = useMemo(() => { let offset = 0; return blocks.map(block => { const start = source.indexOf(block, offset); offset = start + block.length; return start; }); }, [blocks, source]);
   const tailOpenFence = streaming && blocks.length > 0 && endsInOpenFence(blocks[blocks.length - 1]);
-  const words = useLinger(streaming && animateWords, WORD_REVEAL_LINGER_MS);
+  const words = useLinger(streaming, WORD_REVEAL_LINGER_MS);
   const deferOffscreenBlocks = !streaming && blocks.length >= 6 && source.length >= 3000;
   const inlineOrdinals = new Map<string | undefined, number>();
   const sourceAt = (offset: number) => visualizationSources?.spans.find(span => span.start <= offset && offset < span.end);
@@ -549,21 +555,28 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text, streaming = false
         }
         const blockComponents = tailOpenFence && index === blocks.length - 1 ? tailComponents : components;
         const segments = threadId ? splitVisualizationMarkers(block) : [{ text: block, offset: 0 }];
-        return segments.map((segment, part) => "visual" in segment
-          ? <ChatVisualization key={`${index}:${part}`} threadId={threadId!} messageId={sourceAt(sourceStarts[index] + segment.offset)?.messageId ?? messageId} {...segment.visual} streaming={streaming} />
-          : (
+        return segments.map((segment, part) => {
+          if ("visual" in segment) {
+            return <ChatVisualization key={`${index}:${part}`} threadId={threadId!} messageId={sourceAt(sourceStarts[index] + segment.offset)?.messageId ?? messageId} {...segment.visual} streaming={streaming} />;
+          }
+          const blockStart = sourceStarts[index] + segment.offset;
+          const wordMode: WordMode = words && index >= blocks.length - 2 && part === segments.length - 1
+            && (streaming && index === blocks.length - 1 ? "tail" : "fade");
+          return (
             <MarkdownBlock
               key={`${index}:${part}`}
               text={segment.text}
-              sourceStart={sourceStarts[index] + segment.offset}
-              words={words && index >= blocks.length - 2 && part === segments.length - 1}
+              sourceStart={blockStart}
+              words={wordMode}
+              settled={wordMode ? Math.max(0, settledChars - blockStart) : 0}
               inlineImages={inlineImages}
               cache={!streaming}
               annotateSourceOffsets={annotateSourceOffsets}
               deferOffscreen={deferOffscreenBlocks}
               components={blockComponents}
             />
-          ));
+          );
+        });
       })}
     </div>
   );

@@ -71,7 +71,8 @@ pub(crate) fn configured_state_dir(state: &AppState) -> Option<PathBuf> {
         .get("system", "state_dir")
         .ok()
         .flatten()
-        .and_then(|value| value.as_str().map(PathBuf::from))
+        .and_then(|value| value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| state.store.root_dir().map(std::path::Path::to_path_buf))
 }
 
 pub async fn refresh_shell_env(state_dir: Option<&Path>, min_ttl: Duration) -> RefreshOutcome {

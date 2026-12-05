@@ -9,12 +9,20 @@ const WIDTH = 920;
 const HEIGHT = 260;
 const DASHES = [undefined, "7 3", "2 3", "10 3 2 3", "5 2 2 2"];
 
+function axisMoneyValue(value: number) {
+  if (value === 0) return "$0";
+  if (value >= 1_000_000) return `$${Number((value / 1_000_000).toFixed(2))}M`;
+  if (value >= 1_000) return `$${Number((value / 1_000).toFixed(1))}K`;
+  return moneyValue(value);
+}
+
 export function ProviderUsageChart({ series, metric, engines }: { series: UsageSeries[]; metric: "cost" | "tokens"; engines: string[] }) {
   const id = useId();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
   const field = metric === "cost" ? "cost" : "total_tokens";
   const format = metric === "cost" ? moneyValue : tokenValue;
+  const formatAxis = metric === "cost" ? axisMoneyValue : tokenValue;
   const chart = useMemo(() => {
     const peak = Math.max(0, ...series.map(row => row[field] ?? 0));
     const scale = niceScale(peak, 4);
@@ -104,7 +112,7 @@ export function ProviderUsageChart({ series, metric, engines }: { series: UsageS
     </div>
     {!known ? <div className={styles.chartEmpty}>这个范围暂无已知{metric === "cost" ? "费用" : " Token"}趋势</div> : <>
       <div className={styles.chartFrame}>
-        <div className={styles.chartAxis} aria-hidden="true">{chart.ticks.map(tick => <span key={tick} style={{ top: `${chart.y(tick) / HEIGHT * 100}%` }}>{format(tick)}</span>)}</div>
+        <div className={styles.chartAxis} aria-hidden="true">{chart.ticks.map(tick => <span key={tick} style={{ top: `${chart.y(tick) / HEIGHT * 100}%` }}>{formatAxis(tick)}</span>)}</div>
         <div className={styles.chartPlot} tabIndex={0} role="group" aria-label={`${metric === "cost" ? "费用" : "Token"}趋势。使用左右方向键查看相邻时间，Home 和 End 跳至首尾。`} aria-describedby={id}
           onKeyDown={navigate} onFocus={() => { setFocused(true); setActiveIndex(series.length - 1); }} onBlur={() => { setFocused(false); setActiveIndex(null); }}
           onPointerMove={track} onPointerLeave={() => { if (!focused) setActiveIndex(null); }}>

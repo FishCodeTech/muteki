@@ -106,12 +106,8 @@ pub async fn ensure_local(root:&Path)->Result<(),String>{
         return Ok(());
     }
     if explicit.is_some(){return Err("Configured Runner is unavailable or incompatible".into());}
-    let directory=root.join("runner");std::fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::symlink_metadata(&directory).map_err(|e|e.to_string())?.file_type().is_symlink(){return Err("Runner directory cannot be a symlink".into());}
-        std::fs::set_permissions(&directory,std::fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?;
-    }
+    let directory=root.join("runner");
+    crate::private_files::ensure_dir_mode(&directory,0o700).map_err(|e|e.to_string())?;
     let log_path = directory.join("runner.log");
     crate::host_process::rotate_log_if_over(&log_path, 16 * 1024 * 1024);
     let log=std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e|e.to_string())?;
@@ -123,6 +119,11 @@ pub async fn ensure_local(root:&Path)->Result<(),String>{
     tokio::spawn(async move {if let Err(error)=child.wait().await{tracing::error!(%error,"Runner child wait failed");}});
     let deadline=tokio::time::Instant::now()+Duration::from_secs(20);
     loop {
+        if LOCAL_STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+            #[cfg(unix)]
+            unsafe { libc::kill(child_pid as i32, libc::SIGTERM); }
+            return Err("Local Runner supervision was stopped by its owning app".into());
+        }
         if let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(2),request(&socket,"/v1/health")).await {
             if value["protocol_version"]!=PROTOCOL||value["service"]!="muteki-runner"{return Err("Runner protocol is incompatible".into());}
             remember_local(socket)?;
@@ -132,7 +133,11 @@ pub async fn ensure_local(root:&Path)->Result<(),String>{
             }else{*owner=None;}
             return Ok(());
         }
-        if tokio::time::Instant::now()>=deadline{return Err("Runner did not become ready; inspect runner/runner.log".into());}
+        if tokio::time::Instant::now()>=deadline{
+            #[cfg(unix)]
+            unsafe { libc::kill(child_pid as i32, libc::SIGTERM); }
+            return Err("Runner did not become ready; inspect runner/runner.log".into());
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -257,14 +262,10 @@ fn router() -> Router {
 
 #[cfg(unix)]
 pub async fn serve(root: &Path, stop: impl std::future::Future<Output=()> + Send + 'static) -> anyhow::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt,PermissionsExt,FileTypeExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use fs2::FileExt;
     let directory = root.join("runner");
-    std::fs::create_dir_all(&directory)?;
-    if std::fs::symlink_metadata(&directory)?.file_type().is_symlink() {
-        anyhow::bail!("Runner state directory must not be a symlink");
-    }
-    std::fs::set_permissions(&directory,std::fs::Permissions::from_mode(0o700))?;
+    crate::private_files::ensure_dir_mode(&directory, 0o700)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(directory.join("runner.lock"))?;
     lock.try_lock_exclusive().map_err(|e| anyhow::anyhow!("Runner already owns this state directory: {e}"))?;
@@ -274,7 +275,25 @@ pub async fn serve(root: &Path, stop: impl std::future::Future<Output=()> + Send
     }
     match std::fs::remove_file(&socket) { Ok(()) => {}, Err(e) if e.kind()==std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
     let listener = tokio::net::UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket,std::fs::Permissions::from_mode(0o600))?;
+    crate::private_files::ensure_file_mode(&socket, 0o600)?;
+    let socket_meta = std::fs::symlink_metadata(&socket)?;
+    let socket_identity = (socket_meta.dev(), socket_meta.ino());
+    let watched_socket = socket.clone();
+    let socket_watch = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let intact = std::fs::symlink_metadata(&watched_socket)
+                .ok()
+                .is_some_and(|meta| (meta.dev(), meta.ino()) == socket_identity);
+            if !intact {
+                tracing::info!(socket=%watched_socket.display(), "Runner control socket removed or replaced; exiting");
+                SHUTDOWN.notify_one();
+                break;
+            }
+        }
+    });
     tracing::info!(socket=%socket.display(),"Runner listening");
     crate::shell_env::init_from_cache(root);
     crate::host_process::sync_runtime_caches();
@@ -284,7 +303,11 @@ pub async fn serve(root: &Path, stop: impl std::future::Future<Output=()> + Send
     crate::runner_execution::Execution::spawn_reconciliation(&execution);
     let stop=async move {tokio::select!{_=stop=>{},_=SHUTDOWN.notified()=>{}}};
     let result = axum::serve(listener,router().merge(crate::runner_execution::router(execution))).with_graceful_shutdown(stop).await;
-    let cleanup = std::fs::remove_file(&socket);
+    socket_watch.abort();
+    let cleanup = match std::fs::symlink_metadata(&socket) {
+        Ok(meta) if (meta.dev(), meta.ino()) == socket_identity => std::fs::remove_file(&socket),
+        _ => Ok(()),
+    };
     result?;
     cleanup?;
     Ok(())

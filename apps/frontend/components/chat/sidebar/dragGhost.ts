@@ -2,7 +2,9 @@ import { resolveEaseOutWaapi } from "@muteki/ui";
 
 export interface DragGhost {
   move: (x: number, y: number) => void;
+  setBadge: (label: string | null) => void;
   drop: () => void;
+  dropInto: (rect: { left: number; top: number; width: number; height: number } | null) => void;
   cancel: () => void;
 }
 
@@ -88,6 +90,10 @@ export function createDragGhost(source: HTMLElement, pointerX: number, pointerY:
     window.setTimeout(remove, duration + 100);
   };
 
+  let badgeEl: HTMLSpanElement | null = null;
+  let lastBadge: string | null = null;
+  const ghostHeight = Math.min(rect.height, GHOST_MAX_HEIGHT);
+
   return {
     move: (nextX, nextY) => {
       if (finished) return;
@@ -95,7 +101,41 @@ export function createDragGhost(source: HTMLElement, pointerX: number, pointerY:
       y = nextY - offsetY;
       place();
     },
+    setBadge: (label) => {
+      if (finished || label === lastBadge) return;
+      lastBadge = label;
+      if (!label) {
+        if (badgeEl) {
+          badgeEl.style.opacity = "0";
+          badgeEl.textContent = "";
+        }
+        return;
+      }
+      if (!badgeEl) {
+        badgeEl = document.createElement("span");
+        badgeEl.className = [
+          "pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded-md",
+          "bg-cx-elevated/95 px-1.5 py-0.5 text-cx-2xs font-medium text-cx-accent",
+          "ring-1 ring-cx-accent/45 whitespace-nowrap transition-opacity duration-100",
+        ].join(" ");
+        ghost.appendChild(badgeEl);
+      }
+      badgeEl.textContent = label;
+      badgeEl.style.opacity = "1";
+    },
     drop: () => finish([{ opacity: 1, scale: "1.02" }, { opacity: 0, scale: "1" }], 120),
+    dropInto: (targetRect) => {
+      if (!targetRect || reduced) {
+        finish([{ opacity: 1, scale: "1.02" }, { opacity: 0, scale: "1" }], 120);
+        return;
+      }
+      const tx = targetRect.left + targetRect.width / 2 - rect.width / 2;
+      const ty = targetRect.top + targetRect.height / 2 - ghostHeight / 2;
+      finish([
+        { transform: `translate3d(${x}px, ${y}px, 0)`, scale: "1.02", opacity: 1 },
+        { transform: `translate3d(${tx}px, ${ty}px, 0)`, scale: "0.94", opacity: 0 },
+      ], 180);
+    },
     cancel: () => {
       const home = source.isConnected ? source.getBoundingClientRect() : null;
       if (!home) {

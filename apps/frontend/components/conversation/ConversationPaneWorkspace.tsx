@@ -1,8 +1,28 @@
 "use client";
 
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { cn } from "@/lib/cn";
 import { setPaneResizing } from "@/lib/paneResize";
+import {
+  registerPaneDropController,
+  useHoveredSidebarThread,
+  type PaneDragSession,
+  type PaneDropCommitResult,
+  type PaneDropHit,
+} from "@/lib/paneDragChannel";
+import {
+  computePaneLayout,
+  findSpatialNeighbour,
+  PANE_MIN_HEIGHT,
+  PANE_MIN_WIDTH,
+  PANE_SEPARATOR_PX,
+  resolveWorkspaceDrop,
+  type PaneEdges,
+  type PaneRect,
+  type PaneSeparatorBox,
+  type ResolvedPaneDrop,
+} from "@/lib/paneDrop";
 import {
   countPanes,
   listPaneLeaves,
@@ -10,24 +30,30 @@ import {
   paneContentKey,
   PRIMARY_PANE_ID,
   usePaneLayout,
+  type PaneDirection,
   type PaneLayoutStore,
   type PaneLeaf,
   type PaneLayoutPreset,
-  type PaneNode,
-  type PaneSplit,
+  type PanePlacement,
   type PaneTarget,
 } from "@/lib/paneLayoutStore";
 import {
   Button,
+  EASE_OUT,
+  Icon,
   IconButton,
   Input,
   Menu,
   MenuItem,
   MenuSeparator,
   MenuSub,
+  resolveEaseOutWaapi,
   Tooltip,
+  useReducedMotion,
+  type IconName,
 } from "@muteki/ui";
-import { Icon } from "@muteki/ui";
+
+export { PANE_MIN_HEIGHT, PANE_MIN_WIDTH };
 
 export interface PaneThreadOption {
   thread_id: string;
@@ -49,10 +75,7 @@ export interface PaneChildContext {
   onSelectThread: (threadId: string) => void;
 }
 
-export const PANE_MIN_WIDTH = 340;
-export const PANE_MIN_HEIGHT = 220;
-const SEPARATOR = 3;
-const HALF = SEPARATOR / 2;
+const HALF = PANE_SEPARATOR_PX / 2;
 
 export function focusPane(workspace: string, paneId: string) {
   if (typeof window === "undefined") return;
@@ -94,6 +117,23 @@ function usePaneLayoutItems({
     if (created) focusPane(store.workspace, created);
   };
 
+  const swapNeighbors = useMemo(() => {
+    if (paneCount <= 1 || isZoomed) return [];
+    const { leaves } = computePaneLayout(layout.root, { width: 0, height: 0 });
+    const dirs: { dir: PaneDirection; label: string; icon: IconName }[] = [
+      { dir: "left", label: "向左交换", icon: "arrowLeft" },
+      { dir: "right", label: "向右交换", icon: "arrowRight" },
+      { dir: "up", label: "向上交换", icon: "arrowUp" },
+      { dir: "down", label: "向下交换", icon: "arrowDown" },
+    ];
+    return dirs
+      .map((entry) => {
+        const targetId = findSpatialNeighbour(leaves, paneId, entry.dir);
+        return targetId ? { ...entry, targetId } : null;
+      })
+      .filter((item): item is { dir: PaneDirection; label: string; icon: IconName; targetId: string } => item !== null);
+  }, [paneCount, isZoomed, layout.root, paneId]);
+
   const items = (
     <>
       <MenuItem icon="split" shortcut={"⌘\\"} disabled={!canSplit} onSelect={() => splitHere("horizontal")}>
@@ -111,6 +151,23 @@ function usePaneLayoutItems({
           >
             {isZoomed ? "还原窗格" : "放大当前窗格"}
           </MenuItem>
+          {swapNeighbors.length > 0 ? (
+            <MenuSub icon="columns" label="交换窗格位置">
+              {swapNeighbors.map((neighbor) => (
+                <MenuItem
+                  key={neighbor.dir}
+                  icon={neighbor.icon}
+                  onSelect={() => {
+                    const result = store.swapPaneTargets(paneId, neighbor.targetId);
+                    if (result?.promotedPrimary) onPromote?.(result.promotedPrimary);
+                    focusPane(store.workspace, paneId);
+                  }}
+                >
+                  {neighbor.label}
+                </MenuItem>
+              ))}
+            </MenuSub>
+          ) : null}
           {!isPrimary ? (
             <MenuItem
               icon="x"
@@ -288,7 +345,7 @@ function WaitingPanePicker({
                 choose(selected);
               }
             }}
-            placeholder="搜索对话标题或 ID，或在左侧栏点击任意对话…"
+            placeholder="搜索对话标题或 ID，或在左侧栏点击/拖拽对话到此…"
             aria-label="搜索对话"
             role="combobox"
             aria-expanded="true"
@@ -348,57 +405,9 @@ function WaitingPanePicker({
   );
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
-type Edges = { left: boolean; right: boolean; top: boolean; bottom: boolean };
-type LeafBox = { leaf: PaneLeaf; rect: Rect; edges: Edges };
-type SeparatorBox = { split: PaneSplit; rect: Rect; ratio: number; min: number; max: number };
-
-function minExtent(node: PaneNode, axis: "horizontal" | "vertical"): number {
-  if (node.kind === "leaf") return axis === "horizontal" ? PANE_MIN_WIDTH : PANE_MIN_HEIGHT;
-  const first = minExtent(node.first, axis);
-  const second = minExtent(node.second, axis);
-  return node.axis === axis ? first + second + SEPARATOR : Math.max(first, second);
-}
-
-function ratioBounds(split: PaneSplit, totalPx: number): { min: number; max: number } {
-  const first = minExtent(split.first, split.axis);
-  const second = minExtent(split.second, split.axis);
-  if (totalPx <= 0) return { min: 0.05, max: 0.95 };
-  if (totalPx < first + second) {
-    const fixed = first / (first + second);
-    return { min: fixed, max: fixed };
-  }
-  return { min: first / totalPx, max: 1 - second / totalPx };
-}
-
-function computeLayout(root: PaneNode, size: { width: number; height: number }) {
-  const leaves: LeafBox[] = [];
-  const separators: SeparatorBox[] = [];
-  const visit = (node: PaneNode, rect: Rect, edges: Edges) => {
-    if (node.kind === "leaf") {
-      leaves.push({ leaf: node, rect, edges });
-      return;
-    }
-    const horizontal = node.axis === "horizontal";
-    const total = horizontal ? rect.w * size.width : rect.h * size.height;
-    const bounds = ratioBounds(node, total);
-    const ratio = Math.min(bounds.max, Math.max(bounds.min, node.ratio));
-    separators.push({ split: node, rect, ratio, ...bounds });
-    if (horizontal) {
-      visit(node.first, { ...rect, w: rect.w * ratio }, { ...edges, right: true });
-      visit(node.second, { ...rect, x: rect.x + rect.w * ratio, w: rect.w * (1 - ratio) }, { ...edges, left: true });
-    } else {
-      visit(node.first, { ...rect, h: rect.h * ratio }, { ...edges, bottom: true });
-      visit(node.second, { ...rect, y: rect.y + rect.h * ratio, h: rect.h * (1 - ratio) }, { ...edges, top: true });
-    }
-  };
-  visit(root, { x: 0, y: 0, w: 1, h: 1 }, { left: false, right: false, top: false, bottom: false });
-  return { leaves, separators };
-}
-
 const pct = (value: number) => `${(value * 100).toFixed(4)}%`;
 
-function boxStyle(rect: Rect, edges: Edges): React.CSSProperties {
+function boxStyle(rect: PaneRect, edges: PaneEdges): React.CSSProperties {
   const l = edges.left ? HALF : 0;
   const r = edges.right ? HALF : 0;
   const t = edges.top ? HALF : 0;
@@ -423,7 +432,7 @@ function PaneSeparator({
   workspaceRef,
   size,
 }: {
-  box: SeparatorBox;
+  box: PaneSeparatorBox;
   store: PaneLayoutStore;
   workspaceRef: React.RefObject<HTMLDivElement | null>;
   size: { width: number; height: number };
@@ -473,8 +482,8 @@ function PaneSeparator({
   };
 
   const position = horizontal
-    ? { left: `calc(${pct(rect.x + rect.w * ratio)} - ${HALF}px)`, top: pct(rect.y), width: SEPARATOR, height: pct(rect.h) }
-    : { top: `calc(${pct(rect.y + rect.h * ratio)} - ${HALF}px)`, left: pct(rect.x), height: SEPARATOR, width: pct(rect.w) };
+    ? { left: `calc(${pct(rect.x + rect.w * ratio)} - ${HALF}px)`, top: pct(rect.y), width: PANE_SEPARATOR_PX, height: pct(rect.h) }
+    : { top: `calc(${pct(rect.y + rect.h * ratio)} - ${HALF}px)`, left: pct(rect.x), height: PANE_SEPARATOR_PX, width: pct(rect.w) };
   const now = Math.round(ratio * 100);
   const fixed = min === max;
   return (
@@ -503,21 +512,96 @@ function PaneSeparator({
   );
 }
 
+const DROP_SPRING = { type: "spring" as const, stiffness: 520, damping: 38, mass: 0.7 };
+const DROP_OVERLAY_INSET = 8;
+
+function dropOverlayIcon(preview: ResolvedPaneDrop): IconName {
+  if (preview.kind === "swap") return "rows";
+  if (preview.placement === "center") return "layers";
+  if (preview.placement === "top" || preview.placement === "bottom") return "panelBottom";
+  return "columns";
+}
+
+function sameDropPreview(a: ResolvedPaneDrop | null, b: ResolvedPaneDrop | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.paneId === b.paneId
+    && a.placement === b.placement
+    && a.kind === b.kind
+    && a.label === b.label
+    && Math.round(a.preview.left) === Math.round(b.preview.left)
+    && Math.round(a.preview.top) === Math.round(b.preview.top)
+    && Math.round(a.preview.width) === Math.round(b.preview.width)
+    && Math.round(a.preview.height) === Math.round(b.preview.height)
+  );
+}
+
+function PaneDropOverlay({ preview, reduced }: { preview: ResolvedPaneDrop | null; reduced: boolean }) {
+  const x = preview ? preview.preview.left + DROP_OVERLAY_INSET : 0;
+  const y = preview ? preview.preview.top + DROP_OVERLAY_INSET : 0;
+  const width = preview ? Math.max(0, preview.preview.width - DROP_OVERLAY_INSET * 2) : 0;
+  const height = preview ? Math.max(0, preview.preview.height - DROP_OVERLAY_INSET * 2) : 0;
+  return (
+    <AnimatePresence>
+      {preview ? (
+        <motion.div
+          key="pane-drop-overlay"
+          aria-hidden="true"
+          data-testid="pane-drop-overlay"
+          data-drop-pane-id={preview.paneId}
+          data-drop-placement={preview.placement}
+          data-drop-kind={preview.kind}
+          initial={{ x, y, width, height, opacity: 0, scale: reduced ? 1 : 0.97 }}
+          animate={{ x, y, width, height, opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: reduced ? 1 : 0.98, transition: { duration: reduced ? 0.06 : 0.12, ease: EASE_OUT } }}
+          transition={
+            reduced
+              ? { duration: 0.08 }
+              : {
+                  x: DROP_SPRING,
+                  y: DROP_SPRING,
+                  width: DROP_SPRING,
+                  height: DROP_SPRING,
+                  opacity: { duration: 0.14, ease: EASE_OUT },
+                  scale: { duration: 0.16, ease: EASE_OUT },
+                }
+          }
+          className="pointer-events-none absolute left-0 top-0 z-40 flex items-center justify-center rounded-xl bg-cx-accent/[0.12] ring-2 ring-inset ring-cx-accent/60 backdrop-blur-[1px]"
+        >
+          <span className="flex items-center gap-1.5 rounded-lg bg-cx-elevated/95 px-2.5 py-1 text-cx-xs font-medium text-cx-fg ring-1 ring-cx-ring shadow-cx-sm">
+            <Icon name={dropOverlayIcon(preview)} size={14} className="shrink-0 text-cx-accent" />
+            <span>{preview.label}</span>
+          </span>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
+  );
+}
+
 export function ConversationPaneWorkspace({
   store,
   primaryPane,
   threads,
   renderSecondaryPane,
+  onOpenInPrimary,
 }: {
   store: PaneLayoutStore;
   primaryPane: ReactNode;
   threads: PaneThreadOption[];
   renderSecondaryPane: (leaf: PaneLeaf, ctx: PaneChildContext) => ReactNode;
+  onOpenInPrimary?: (target: PaneTarget) => void;
 }) {
   const layout = usePaneLayout(store);
   const paneCount = countPanes(layout.root);
+  const reduced = useReducedMotion();
+  const hoveredSidebarThread = useHoveredSidebarThread(store.workspace);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const onOpenInPrimaryRef = useRef(onOpenInPrimary);
+  onOpenInPrimaryRef.current = onOpenInPrimary;
+  const activeDropRef = useRef<ResolvedPaneDrop | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
+  const [dropPreview, setDropPreview] = useState<ResolvedPaneDrop | null>(null);
 
   useLayoutEffect(() => {
     const node = workspaceRef.current;
@@ -533,7 +617,7 @@ export function ConversationPaneWorkspace({
     return () => observer.disconnect();
   }, []);
 
-  const { leaves, separators } = useMemo(() => computeLayout(layout.root, size), [layout.root, size]);
+  const { leaves, separators } = useMemo(() => computePaneLayout(layout.root, size), [layout.root, size]);
   const ordered = useMemo(() => [...leaves].sort((a, b) => leafOrder(a.leaf.id) - leafOrder(b.leaf.id)), [leaves]);
   const contentPanes = useMemo(() => {
     const map = new Map<string, string>();
@@ -544,6 +628,102 @@ export function ConversationPaneWorkspace({
     return map;
   }, [layout.root]);
   const zoomed = layout.zoomedPaneId;
+
+  const mountedOnceRef = useRef(false);
+  const knownPaneIdsRef = useRef<Set<string>>(new Set());
+  const orderedIdsKey = ordered.map((item) => item.leaf.id).join("|");
+  useLayoutEffect(() => {
+    const scope = workspaceRef.current;
+    const nextIds = new Set(orderedIdsKey ? orderedIdsKey.split("|") : []);
+    if (mountedOnceRef.current && scope && typeof Element !== "undefined") {
+      for (const id of nextIds) {
+        if (id === PRIMARY_PANE_ID || knownPaneIdsRef.current.has(id)) continue;
+        const paneEl = scope.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(id)}"]`);
+        if (!paneEl || typeof paneEl.animate !== "function") continue;
+        paneEl.animate(
+          reduced
+            ? [{ opacity: 0 }, { opacity: 1 }]
+            : [{ opacity: 0, transform: "scale(0.985)" }, { opacity: 1, transform: "scale(1)" }],
+          { duration: reduced ? 90 : 160, easing: resolveEaseOutWaapi() },
+        );
+      }
+    }
+    mountedOnceRef.current = true;
+    knownPaneIdsRef.current = nextIds;
+  }, [orderedIdsKey, reduced]);
+
+  useEffect(() => {
+    const resolveSession = (session: PaneDragSession): ResolvedPaneDrop | null => {
+      const workspaceEl = workspaceRef.current;
+      if (!workspaceEl) return null;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return null;
+      const domRect = workspaceEl.getBoundingClientRect();
+      const snapshot = store.getSnapshot();
+      const liveLeaves = computePaneLayout(snapshot.root, { width: domRect.width, height: domRect.height }).leaves;
+      return resolveWorkspaceDrop({
+        state: snapshot,
+        workspaceRect: { left: domRect.left, top: domRect.top, width: domRect.width, height: domRect.height },
+        leaves: liveLeaves,
+        draggedThreadId: session.threadId,
+        point: { x: session.x, y: session.y },
+      });
+    };
+    const clearPreview = () => {
+      if (activeDropRef.current === null) return;
+      activeDropRef.current = null;
+      setDropPreview(null);
+    };
+    return registerPaneDropController(store.workspace, {
+      update: (session): PaneDropHit | null => {
+        const hit = resolveSession(session);
+        if (!sameDropPreview(activeDropRef.current, hit)) {
+          activeDropRef.current = hit;
+          setDropPreview(hit);
+        }
+        return hit
+          ? { paneId: hit.paneId, placement: hit.placement, kind: hit.kind, label: hit.label, viewportRect: hit.viewportRect }
+          : null;
+      },
+      commit: (session): PaneDropCommitResult | null => {
+        const hit = resolveSession(session);
+        clearPreview();
+        if (!hit) return null;
+        if (hit.kind === "split") {
+          const created = store.splitPaneAt(hit.paneId, hit.placement as PanePlacement, { threadId: session.threadId, search: "" });
+          if (!created) return null;
+          focusPane(store.workspace, created);
+        } else if (hit.kind === "replace") {
+          if (hit.paneId === PRIMARY_PANE_ID) {
+            store.setActivePane(PRIMARY_PANE_ID);
+            onOpenInPrimaryRef.current?.({ threadId: session.threadId, search: "" });
+            focusPane(store.workspace, PRIMARY_PANE_ID);
+          } else {
+            store.recordNavigation(() => {
+              const shown = store.openInPane(hit.paneId, { threadId: session.threadId, search: "" });
+              if (shown) focusPane(store.workspace, shown);
+            });
+          }
+        } else if (hit.kind === "move") {
+          const sourceId = store.paneShowing({ threadId: session.threadId });
+          if (!sourceId || !store.movePane(sourceId, hit.paneId, hit.placement as PanePlacement)) return null;
+          focusPane(store.workspace, sourceId);
+        } else {
+          const sourceId = store.paneShowing({ threadId: session.threadId });
+          if (!sourceId) return null;
+          const swapped = store.swapPaneTargets(sourceId, hit.paneId, { follow: true });
+          if (!swapped) return null;
+          if (swapped.promotedPrimary) onOpenInPrimaryRef.current?.(swapped.promotedPrimary);
+          focusPane(store.workspace, hit.paneId);
+        }
+        return {
+          applied: true,
+          landingRect: hit.viewportRect,
+          announcement: `已将「${session.title}」${hit.label}`,
+        };
+      },
+      cancel: clearPreview,
+    });
+  }, [store]);
 
   useEffect(() => {
     if (!zoomed) return;
@@ -558,6 +738,7 @@ export function ConversationPaneWorkspace({
       data-testid="conversation-pane-workspace"
       data-pane-workspace={store.workspace}
       data-pane-count={paneCount}
+      data-pane-drop-active={dropPreview ? "true" : undefined}
     >
       {ordered.map(({ leaf, rect, edges }) => {
         const isPrimary = leaf.id === PRIMARY_PANE_ID;
@@ -565,6 +746,7 @@ export function ConversationPaneWorkspace({
         const isZoomed = zoomed === leaf.id;
         const hidden = Boolean(zoomed && !isZoomed);
         const split = paneCount > 1;
+        const rowHovered = Boolean(split && !zoomed && leaf.threadId && leaf.threadId === hoveredSidebarThread);
         const close = () => {
           const next = store.closePane(leaf.id);
           if (next) focusPane(store.workspace, next);
@@ -606,6 +788,7 @@ export function ConversationPaneWorkspace({
             key={leaf.id}
             data-pane-id={leaf.id}
             data-pane-active={isActive ? "true" : "false"}
+            data-pane-row-hovered={rowHovered ? "true" : undefined}
             aria-label={split ? (isPrimary ? "主窗格" : "分屏窗格") : undefined}
             aria-current={split && isActive ? "true" : undefined}
             aria-hidden={hidden || undefined}
@@ -623,6 +806,15 @@ export function ConversationPaneWorkspace({
           >
             {split && isActive && !isZoomed ? (
               <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 z-40 h-0.5 bg-cx-accent/70" />
+            ) : null}
+            {split && !zoomed ? (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "pointer-events-none absolute inset-0 z-30 bg-cx-accent/[0.06] ring-1 ring-inset ring-cx-accent/35 transition-opacity duration-150",
+                  rowHovered ? "opacity-100" : "opacity-0",
+                )}
+              />
             ) : null}
             {isZoomed ? (
               <div className="flex h-8 shrink-0 items-center justify-between border-b border-cx-border bg-cx-elevated px-3 text-cx-xs text-cx-fg-2">
@@ -645,6 +837,7 @@ export function ConversationPaneWorkspace({
       {!zoomed ? separators.map((box) => (
         <PaneSeparator key={box.split.id} box={box} store={store} workspaceRef={workspaceRef} size={size} />
       )) : null}
+      <PaneDropOverlay preview={dropPreview} reduced={reduced} />
     </div>
   );
 }

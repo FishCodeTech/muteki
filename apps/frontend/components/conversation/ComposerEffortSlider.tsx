@@ -396,15 +396,15 @@ export function ComposerEffortSlider({
             <motion.span
               className="cx-effort-bloom"
               style={{ left: burst.x - 70, top: burst.y - 70 }}
-              initial={{ scale: 0.2, opacity: 0.95 }}
-              animate={{ scale: 1.7, opacity: 0 }}
+              initial={{ transform: "scale(0.2)", opacity: 0.95 }}
+              animate={{ transform: "scale(1.7)", opacity: 0 }}
               transition={{ duration: 0.65, ease: EASE_OUT }}
             />
             <motion.span
               className="cx-effort-shock"
               style={{ left: burst.x - burst.r, top: burst.y - burst.r, width: burst.r * 2, height: burst.r * 2 }}
-              initial={{ scale: 0.04, opacity: 1 }}
-              animate={{ scale: 1, opacity: [1, 1, 0] }}
+              initial={{ transform: "scale(0.04)", opacity: 1 }}
+              animate={{ transform: "scale(1)", opacity: [1, 1, 0] }}
               transition={{ duration: 1.05, ease: SHOCK_EASE, opacity: { duration: 1.05, times: [0, 0.6, 1] } }}
               onAnimationComplete={() => setBursts((list) => list.filter((row) => row.id !== burst.id))}
             />

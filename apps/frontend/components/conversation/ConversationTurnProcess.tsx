@@ -1,20 +1,22 @@
 "use client";
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { cn } from "@/lib/cn";
 import { Icon } from "@muteki/ui";
-import { Button, Collapse, ShimmerText, Spinner } from "@muteki/ui";
+import { Collapse, ScrollArea, ShimmerText, Spinner } from "@muteki/ui";
 import { ChatMarkdown } from "@/components/chat/markdown/ChatMarkdown";
 import { ElapsedTimer } from "@/components/chat/timeline/ElapsedTimer";
-import { ToolActivityGroup } from "@/components/chat/timeline/ToolActivityGroup";
+import { ToolStreamRow, toolEntries, type ToolEntry } from "@/components/chat/timeline/ToolActivityGroup";
+import { WebSearchBlock } from "@/components/chat/timeline/WebSearchBlock";
 import { DisclosureChevron, DisclosureRow } from "@/components/chat/timeline/Disclosure";
-import { SwapText, useEver, useFreshKeys, WorkingGlyph } from "@/components/chat/timeline/turnMotion";
+import { SwapText, useEver, useFollowBottom, useFreshKeys, WorkingGlyph } from "@/components/chat/timeline/turnMotion";
 import {
   countActivity,
   countFailedTools,
   formatTurnDuration,
   formatTurnHeader,
   isWebResearchTool,
+  isWebSearchTool,
   reasoningSummaryTitle,
   summarizeToolActivity,
   toolActivityRows,
@@ -23,7 +25,7 @@ import {
 } from "@/components/chat/timeline/toolPresentation";
 import { ConversationMessage, type ConversationMessageProps } from "./ConversationMessage";
 import { toolDrawerPayload } from "./toolDrawerPayload";
-import { appendWorkParts, groupWork, liveThoughtLine, type ReasoningSegment, type WorkUnit } from "./turnWorkGroups";
+import { groupWork, type ReasoningSegment, type WorkPart, type WorkUnit } from "./turnWorkGroups";
 import { ConversationSubagentGroup } from "./ConversationSubagentGroup";
 import { compactNumber } from "../chat/composer/format";
 import { isDelegationTool, type ConversationAgentNodeView } from "./conversationAgentTree";
@@ -38,84 +40,286 @@ import {
 
 type CompactionSegment = Extract<ConversationTurnSegment, { kind: "compaction" }>;
 
-function ThinkingRow({ summaries, live, label, threadId }: { summaries: ReasoningSegment[]; live: boolean; label: string; threadId?: string }) {
-  const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
-  const page = Math.min(selected ?? summaries.length - 1, summaries.length - 1);
-  const thinkingMs = summaries.reduce((sum, summary) => sum + (summary.durationMs ?? 0), 0);
-  const text = live ? label : thinkingMs > 0 ? `已思考 ${formatTurnDuration(thinkingMs)}` : "思考过程";
-  const title = live ? (
-    <SwapText value={text} className="min-w-0"><ShimmerText className="inline">{text}</ShimmerText></SwapText>
-  ) : <span>{text}</span>;
-  if (!summaries.length) {
-    return (
-      <div className="cx-enter flex h-7 items-center text-cx-sm text-cx-fg-3" data-testid="turn-process-live">
-        {title}
-      </div>
-    );
-  }
+const STREAM_WINDOW = 60;
+const STREAM_GROW_EDGE_PX = 120;
+const formatThinkingClock = (ms: number) => formatTurnDuration(Math.max(1000, ms));
+
+function isActiveTool(tool: PresentableTool): boolean {
+  return tool.status === "running" || tool.status === "pending";
+}
+
+function FailedCount({ count }: { count: number }) {
+  return <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-cx-danger/10 px-1.5 text-cx-xs leading-5 text-cx-danger">{count} 条失败</span>;
+}
+
+function LiveThinkingLine({ label }: { label: string }) {
   return (
-    <div className={cn("min-w-0", live && "cx-enter")} data-testid={live ? "turn-process-live" : "turn-process-thinking"}>
-      <DisclosureRow open={open} onToggle={() => setOpen((value) => !value)} testId="turn-process-thinking-toggle">
-        {title}
-      </DisclosureRow>
-      <Collapse open={open} enterDuration={0.26} exitDuration={0.18}>
-        <div className="min-w-0 pb-1 pt-1 text-cx-sm text-cx-fg-3">
-          {summaries.length > 1 ? (
-            <div className="mb-2 flex items-center gap-1 text-cx-xs">
-              <Button size="xs" variant="ghost" disabled={page === 0} onClick={() => setSelected(page - 1)}>上一条摘要</Button>
-              <span>{page + 1}/{summaries.length}</span>
-              <Button size="xs" variant="ghost" disabled={page === summaries.length - 1} onClick={() => setSelected(page + 1)}>下一条摘要</Button>
-            </div>
-          ) : null}
-          <ChatMarkdown text={summaries[page].text} threadId={threadId} />
-        </div>
-      </Collapse>
+    <div className="cx-enter flex h-7 items-center text-cx-sm text-cx-fg-3" data-testid="turn-process-live">
+      <SwapText value={label} className="min-w-0"><ShimmerText className="inline">{label}</ShimmerText></SwapText>
     </div>
   );
 }
 
-function WorkGroupRow({ unit, active, liveFallback, threadId, onSelectTool, onOpenDiff }: {
-  unit: WorkUnit;
-  active: boolean;
-  liveFallback: string;
+function ThinkingBlock({ segment, live, fresh, threadId }: { segment: ReasoningSegment; live: boolean; fresh: boolean; threadId?: string }) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const [startedAt] = useState(() => Date.now());
+  const [observedMs, setObservedMs] = useState<number | null>(null);
+  const sawLive = useEver(live);
+  useEffect(() => {
+    if (!live && sawLive && observedMs == null) setObservedMs(Date.now() - startedAt);
+  }, [live, sawLive, observedMs, startedAt]);
+  const hasText = Boolean(segment.text.trim());
+  const open = hasText && (live || (manualOpen ?? true));
+  const ms = segment.durationMs ?? observedMs;
+  const doneLabel = ms ? `已思考 ${formatThinkingClock(ms)}` : "已思考";
+  return (
+    <div className={cn("min-w-0 pb-1 pt-0.5", fresh && "cx-enter")} data-fresh={fresh || undefined} data-testid="turn-process-thinking" data-live={live || undefined}>
+      <button
+        type="button"
+        onClick={() => setManualOpen(!open)}
+        disabled={!hasText || live}
+        aria-expanded={hasText ? open : undefined}
+        data-testid="turn-process-thinking-toggle"
+        className="cx-row-hit group/think flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus disabled:cursor-default disabled:hover:text-cx-fg-3"
+      >
+        <SwapText value={live ? "live" : doneLabel} className="min-w-0">
+          {live ? <ShimmerText className="inline">思考中 · <ElapsedTimer startMs={startedAt} format={formatThinkingClock} /></ShimmerText> : doneLabel}
+        </SwapText>
+        {hasText ? <DisclosureChevron open={open} /> : null}
+      </button>
+      {hasText ? (
+        <Collapse open={open} enterDuration={0.26} exitDuration={0.2}>
+          <div className="min-w-0 pb-1.5 pl-[18px] text-cx-fg-2">
+            <ChatMarkdown text={segment.text} streaming={live} size="sm" threadId={threadId} />
+          </div>
+        </Collapse>
+      ) : null}
+    </div>
+  );
+}
+
+type StreamItem =
+  | { kind: "thinking"; key: string; segment: ReasoningSegment; live: boolean }
+  | { kind: "search"; key: string; tool: ConversationToolRecord }
+  | { kind: "tool"; key: string; entry: ToolEntry };
+
+function streamItems(parts: readonly WorkPart[], live: boolean): StreamItem[] {
+  const items: StreamItem[] = [];
+  parts.forEach((part, index) => {
+    if (part.kind === "thinking") {
+      const streaming = live && index === parts.length - 1 && part.segment.durationMs == null;
+      items.push({ kind: "thinking", key: `thinking-${index}`, segment: part.segment, live: streaming });
+      return;
+    }
+    let run: ConversationToolRecord[] = [];
+    const flush = () => {
+      for (const entry of toolEntries(run)) items.push({ kind: "tool", key: `tool-${entry.row.key}`, entry });
+      run = [];
+    };
+    for (const tool of part.tools) {
+      if (isWebSearchTool(tool) && !tool.resources?.length) {
+        flush();
+        items.push({ kind: "search", key: `search-${tool.id}`, tool });
+      } else {
+        run.push(tool);
+      }
+    }
+    flush();
+  });
+  return items;
+}
+
+function WorkStream({ parts, live, startAtLatest, threadId, onSelectTool, onOpenDiff }: {
+  parts: WorkPart[];
+  live: boolean;
+  startAtLatest: boolean;
   threadId?: string;
   onSelectTool: (tool: PresentableTool) => void;
   onOpenDiff?: (filePath?: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const items = useMemo(() => streamItems(parts, live), [parts, live]);
+  const anyActive = items.some((item) => (item.kind === "tool" ? isActiveTool(item.entry.tool) : item.kind === "search" ? isActiveTool(item.tool) : item.live));
+  const isFresh = useFreshKeys(items.map((item) => item.key), live || anyActive);
+  const follow = useFollowBottom(live);
+  const [limit, setLimit] = useState(STREAM_WINDOW);
+  const [detachedAnchor, setDetachedAnchor] = useState<{ start: number; key: string | null } | null>(null);
+  const [prevState, setPrevState] = useState(() => ({
+    detached: follow.detached,
+    live,
+    start: Math.max(0, items.length - STREAM_WINDOW),
+    firstKey: items[Math.max(0, items.length - STREAM_WINDOW)]?.key ?? null,
+  }));
+  const resolveStart = (anchor: { start: number; key: string | null } | null, currentLimit: number) => {
+    if (!anchor) return Math.max(0, items.length - currentLimit);
+    if (anchor.key) {
+      const index = items.findIndex((item) => item.key === anchor.key);
+      if (index >= 0) return index;
+    }
+    return Math.min(anchor.start, items.length);
+  };
+  let effectiveAnchor = detachedAnchor;
+  let effectiveLimit = limit;
+  if (follow.detached && !prevState.detached) {
+    effectiveAnchor = { start: prevState.start, key: prevState.firstKey };
+    setDetachedAnchor(effectiveAnchor);
+  } else if (!follow.detached && prevState.detached) {
+    if (!live && detachedAnchor) {
+      const preservedStart = resolveStart(detachedAnchor, limit);
+      effectiveLimit = Math.max(limit, items.length - preservedStart);
+      setLimit(effectiveLimit);
+    } else if (live) {
+      effectiveLimit = STREAM_WINDOW;
+      setLimit(effectiveLimit);
+    }
+    effectiveAnchor = null;
+    setDetachedAnchor(null);
+  }
+  const start = resolveStart(effectiveAnchor, effectiveLimit);
+  const firstKey = items[start]?.key ?? null;
+  if (
+    follow.detached !== prevState.detached ||
+    live !== prevState.live ||
+    start !== prevState.start ||
+    firstKey !== prevState.firstKey
+  ) {
+    setPrevState({ detached: follow.detached, live, start, firstKey });
+  }
+  const shown = start > 0 ? items.slice(start) : items;
+  const followRef = follow.ref;
+  const node = useRef<HTMLDivElement | null>(null);
+  const heightBeforeGrow = useRef<number | null>(null);
+  const setNode = useCallback((el: HTMLDivElement | null) => {
+    node.current = el;
+    followRef(el);
+  }, [followRef]);
+  useLayoutEffect(() => {
+    const el = node.current;
+    if (el && startAtLatest) el.scrollTop = el.scrollHeight;
+  }, [startAtLatest]);
+  useLayoutEffect(() => {
+    const el = node.current;
+    if (!el || heightBeforeGrow.current == null) return;
+    el.scrollTop += el.scrollHeight - heightBeforeGrow.current;
+    heightBeforeGrow.current = null;
+  }, [start]);
+  const onScroll = (event: UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    if (el.scrollTop > STREAM_GROW_EDGE_PX || start <= 0 || heightBeforeGrow.current != null) return;
+    heightBeforeGrow.current = el.scrollHeight;
+    if (effectiveAnchor) {
+      const nextStart = Math.max(0, start - STREAM_WINDOW);
+      setDetachedAnchor({ start: nextStart, key: items[nextStart]?.key ?? null });
+    } else {
+      setLimit((value) => value + STREAM_WINDOW);
+    }
+  };
+  const lastPart = parts.at(-1);
+  const waiting = live && lastPart?.kind === "tools" && !lastPart.tools.some(isActiveTool);
+  return (
+    <div className="relative min-w-0" data-testid="turn-process-work-body">
+      <ScrollArea
+        ref={setNode}
+        onScroll={onScroll}
+        data-live={live || undefined}
+        className={cn("cx-work-stream pl-3 pr-2", live ? "cx-no-scrollbar max-h-52" : "max-h-[min(26rem,55dvh)]")}
+      >
+        <div className="flex min-w-0 flex-col">
+          {shown.map((item) => {
+            const fresh = isFresh(item.key);
+            if (item.kind === "thinking") return <ThinkingBlock key={item.key} segment={item.segment} live={item.live} fresh={fresh} threadId={threadId} />;
+            if (item.kind === "search") return <WebSearchBlock key={item.key} tool={item.tool} fresh={fresh} onSelect={onSelectTool} />;
+            return (
+              <ToolStreamRow
+                key={item.key}
+                row={item.entry.row}
+                tool={item.entry.tool}
+                tools={item.entry.tools}
+                threadId={threadId}
+                onSelectTool={onSelectTool}
+                onOpenDiff={onOpenDiff}
+                fresh={fresh}
+                peek={live && isActiveTool(item.entry.tool)}
+              />
+            );
+          })}
+          {waiting ? <LiveThinkingLine label="正在思考" /> : null}
+        </div>
+      </ScrollArea>
+      <button
+        type="button"
+        onClick={follow.jump}
+        tabIndex={follow.detached ? undefined : -1}
+        aria-hidden={follow.detached ? undefined : true}
+        data-on={follow.detached || undefined}
+        className="cx-jump cx-press inline-flex h-[26px] items-center gap-1 whitespace-nowrap rounded-full bg-cx-elevated px-2.5 text-cx-xs text-cx-fg-3 shadow-cx-pop outline-none hover:text-cx-fg focus-visible:ring-2 focus-visible:ring-cx-focus"
+        data-testid="turn-process-jump-latest"
+      >
+        <Icon name="arrowDown" size={12} />
+        回到最新
+      </button>
+    </div>
+  );
+}
+
+type PrepareWorkGroupReveal = (group: HTMLElement, active: boolean) => {
+  finish: () => void;
+  cancel: () => void;
+} | undefined;
+
+const WORK_GROUP_ENTER_EASE = [0.25, 0.2, 0.2, 1] as const;
+
+function WorkGroupRow({ unit, active, threadId, prepareWorkGroupReveal, onSelectTool, onOpenDiff }: {
+  unit: WorkUnit;
+  active: boolean;
+  threadId?: string;
+  prepareWorkGroupReveal?: PrepareWorkGroupReveal;
+  onSelectTool: (tool: PresentableTool) => void;
+  onOpenDiff?: (filePath?: string) => void;
+}) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const groupRef = useRef<HTMLDivElement>(null);
+  const revealRef = useRef<ReturnType<PrepareWorkGroupReveal>>(undefined);
+  useEffect(() => () => revealRef.current?.cancel(), []);
+  const open = manualOpen ?? active;
   const allTools = useMemo(() => unit.parts.flatMap((part) => (part.kind === "tools" ? part.tools : [])), [unit.parts]);
   const rows = useMemo(() => allTools.flatMap(toolActivityRows), [allTools]);
   const thoughts = unit.parts.flatMap((part) => (part.kind === "thinking" ? [part.segment] : []));
+  const title = thoughts.reduce((latest, segment) => reasoningSummaryTitle(segment.text) || latest, "");
   const thinkingMs = thoughts.reduce((sum, segment) => sum + (segment.durationMs ?? 0), 0);
   const failed = countFailedTools(allTools);
-  const summary = summarizeToolActivity(rows, active);
-  const label = active
-    ? summary || liveFallback
-    : summary || (thinkingMs > 0 ? `已思考 ${formatTurnDuration(thinkingMs)}` : "思考过程");
-  const thoughtLine = active && !open ? liveThoughtLine(thoughts.at(-1)?.text ?? "") : "";
-  const lastTools = unit.parts.findLast((part) => part.kind === "tools");
+  const counts = summarizeToolActivity(rows, active);
+  const thinkingLabel = thinkingMs > 0 ? `已思考 ${formatTurnDuration(thinkingMs)}` : "已思考";
+  const label = title || counts || (active ? "正在思考" : thinkingLabel);
+  const hint = [label, counts && counts !== label ? counts : "", !active && thinkingMs > 0 && label !== thinkingLabel ? `思考 ${formatTurnDuration(thinkingMs)}` : ""]
+    .filter(Boolean).join("\n");
   return (
-    <div className="min-w-0" data-testid="turn-process-work" data-active={active || undefined}>
-      <DisclosureRow open={open} onToggle={() => setOpen((value) => !value)} className="w-full" testId="turn-process-work-toggle">
-        <span className={cn("min-w-0 truncate", !active && "text-cx-fg-2")}>
+    <div ref={groupRef} className="min-w-0" data-testid="turn-process-work" data-active={active || undefined}>
+      <button
+        type="button"
+        onClick={() => {
+          revealRef.current?.cancel();
+          revealRef.current = !open && groupRef.current ? prepareWorkGroupReveal?.(groupRef.current, active) : undefined;
+          setManualOpen(!open);
+        }}
+        aria-expanded={open}
+        title={hint}
+        data-testid="turn-process-work-toggle"
+        className="cx-row-hit group/work flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-md text-left text-cx-sm text-cx-fg-3 outline-none transition-colors hover:text-cx-fg-2 focus-visible:ring-2 focus-visible:ring-cx-focus"
+      >
+        <SwapText value={`${active ? "live" : "done"}:${label}`} className="min-w-0">
           {active ? <ShimmerText className="inline">{label}</ShimmerText> : label}
-        </span>
-        {!active && summary && thinkingMs > 0 ? <span className="cx-tabular shrink-0 text-cx-fg-4">· 思考 {formatTurnDuration(thinkingMs)}</span> : null}
-        {failed ? <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-cx-danger/10 px-1.5 text-cx-xs leading-5 text-cx-danger">{failed} 条失败</span> : null}
-      </DisclosureRow>
-      {thoughtLine ? <p className="cx-enter -mt-0.5 truncate pb-1 text-cx-xs text-cx-fg-4" data-testid="turn-process-thought-line">{thoughtLine}</p> : null}
-      {active && !open && lastTools?.kind === "tools" ? (
-        <ToolActivityGroup bare live tools={lastTools.tools} liveFallback={liveFallback} threadId={threadId} onSelectTool={onSelectTool} onOpenDiff={onOpenDiff} />
-      ) : null}
-      <Collapse open={open} enterDuration={0.26} exitDuration={0.18}>
-        <div className="ml-2 mt-0.5 mb-1 flex max-h-[min(22rem,45vh)] min-w-0 flex-col overflow-y-auto overscroll-contain border-l border-cx-border-subtle pl-3" data-testid="turn-process-work-body">
-          {unit.parts.map((part, index) => (
-            part.kind === "thinking"
-              ? <ThinkingRow key={index} summaries={[part.segment]} live={false} label={liveFallback} threadId={threadId} />
-              : <ToolActivityGroup key={index} bare tools={part.tools} threadId={threadId} onSelectTool={onSelectTool} onOpenDiff={onOpenDiff} />
-          ))}
-        </div>
+        </SwapText>
+        {failed ? <FailedCount count={failed} /> : null}
+        <DisclosureChevron
+          open={open}
+          className={cn(!open && "opacity-0 group-hover/work:opacity-100 group-focus-visible/work:opacity-100 [@media(hover:none)]:opacity-100")}
+        />
+      </button>
+      <Collapse open={open} stableGeometry enterDuration={0.32} enterEase={WORK_GROUP_ENTER_EASE} exitDuration={0.2} onOpened={() => {
+        revealRef.current?.finish();
+        revealRef.current = undefined;
+      }}>
+        <WorkStream parts={unit.parts} live={active} startAtLatest={manualOpen === true} threadId={threadId} onSelectTool={onSelectTool} onOpenDiff={onOpenDiff} />
       </Collapse>
     </div>
   );
@@ -157,20 +361,6 @@ function CompactionEntry({ segment, active }: { segment: CompactionSegment; acti
 
 type CitationActions = Pick<ConversationMessageProps, "onCiteSelection" | "onAskSideChat">;
 
-function NarrationHistory({ count, children }: { count: number; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="min-w-0" data-testid="turn-process-history">
-      <DisclosureRow leading open={open} onToggle={() => setOpen((value) => !value)} className="h-6" testId="turn-process-history-toggle">
-        较早的 {count} 条进度
-      </DisclosureRow>
-      <Collapse open={open} enterDuration={0.26} exitDuration={0.18}>
-        <div className="flex min-w-0 flex-col gap-3 pb-1 pt-1">{children}</div>
-      </Collapse>
-    </div>
-  );
-}
-
 const Narration = memo(function Narration({ text, streaming, restoreKey, threadId, turnId, spans, sourceMessages, onCiteSelection, onAskSideChat }: CitationActions & { text: string; streaming: boolean; restoreKey?: object | true; threadId?: string; turnId: string; spans?: ConversationTextSpan[]; sourceMessages?: ConversationMessageProps["sourceMessages"] }) {
   return (
     <ConversationMessage
@@ -191,6 +381,7 @@ const Narration = memo(function Narration({ text, streaming, restoreKey, threadI
 });
 
 export interface ConversationTurnProcessProps extends CitationActions {
+  prepareWorkGroupReveal?: PrepareWorkGroupReveal;
   turnId: string;
   status: string;
   segments: ConversationTurnSegment[];
@@ -229,7 +420,6 @@ type RawTurnUnit =
 
 type TurnUnit =
   | NarrationUnit
-  | { kind: "history"; key: string; items: NarrationUnit[] }
   | { kind: "subagents"; key: string; agentIds: string[] }
   | { kind: "compaction"; key: string; segment: CompactionSegment; active: boolean }
   | WorkUnit;
@@ -405,34 +595,7 @@ function buildTurnUnits(
     const extra = byPin.get(index);
     if (extra?.length) appendTurnUnit(units, subagentUnit(extra));
   });
-  return { units: foldEarlierNarration(groupWork(units)), reasoningTitle, reasoningSummaries };
-}
-
-function foldEarlierNarration(units: TurnUnit[]): TurnUnit[] {
-  let latest = -1;
-  let count = 0;
-  units.forEach((unit, index) => {
-    if (unit.kind !== "narration") return;
-    latest = index;
-    count += 1;
-  });
-  if (count < 2) return units;
-  const items = units.filter((unit, index): unit is NarrationUnit => unit.kind === "narration" && index !== latest);
-  const folded: TurnUnit[] = [];
-  units.forEach((unit, index) => {
-    if (index === latest) folded.push({ kind: "history", key: "narration-history", items });
-    if (unit.kind === "narration" && index !== latest) return;
-    const previous = folded[folded.length - 1];
-    if (unit.kind === "work" && previous?.kind === "work") {
-      const merged: WorkUnit = { kind: "work", key: previous.key, parts: [] };
-      appendWorkParts(merged, previous.parts);
-      appendWorkParts(merged, unit.parts);
-      folded[folded.length - 1] = merged;
-      return;
-    }
-    folded.push(unit);
-  });
-  return folded;
+  return { units: groupWork(units), reasoningTitle, reasoningSummaries };
 }
 
 function parseStart(value?: string): number | null {
@@ -442,6 +605,7 @@ function parseStart(value?: string): number | null {
 }
 
 interface TurnBodyProps extends CitationActions {
+  prepareWorkGroupReveal?: PrepareWorkGroupReveal;
   units: TurnUnit[];
   running: boolean;
   restoreKey?: object | true;
@@ -460,6 +624,7 @@ interface TurnBodyProps extends CitationActions {
 }
 
 function TurnBody({
+  prepareWorkGroupReveal,
   units,
   running,
   restoreKey,
@@ -486,16 +651,8 @@ function TurnBody({
         let content: ReactNode;
         if (unit.kind === "narration") {
           content = <Narration text={unit.text} streaming={unit.streaming} restoreKey={restoreKey} threadId={threadId} turnId={unit.turnId} spans={unit.spans} sourceMessages={sourceMessages} onCiteSelection={onCiteSelection} onAskSideChat={onAskSideChat} />;
-        } else if (unit.kind === "history") {
-          content = (
-            <NarrationHistory count={unit.items.length}>
-              {unit.items.map((item) => (
-                <Narration key={item.key} text={item.text} streaming={false} restoreKey={restoreKey} threadId={threadId} turnId={item.turnId} spans={item.spans} sourceMessages={sourceMessages} onCiteSelection={onCiteSelection} onAskSideChat={onAskSideChat} />
-              ))}
-            </NarrationHistory>
-          );
         } else if (unit.kind === "work") {
-          content = <WorkGroupRow unit={unit} active={live && index === units.length - 1} liveFallback={liveFallback} threadId={threadId} onSelectTool={onSelectTool} onOpenDiff={onOpenDiff} />;
+          content = <WorkGroupRow unit={unit} active={live && index === units.length - 1} threadId={threadId} prepareWorkGroupReveal={prepareWorkGroupReveal} onSelectTool={onSelectTool} onOpenDiff={onOpenDiff} />;
         } else if (unit.kind === "compaction") {
           content = <CompactionEntry segment={unit.segment} active={unit.active} />;
         } else if (unit.kind === "subagents") {
@@ -517,9 +674,7 @@ function TurnBody({
         const fresh = isFresh(unit.key);
         return <div key={unit.key} className={cn("min-w-0", fresh && "cx-enter")} data-fresh={(fresh && unit.kind !== "work") || undefined}>{content}</div>;
       })}
-      {trailingLive ? (
-        <ThinkingRow summaries={[]} live label={liveFallback} threadId={threadId} />
-      ) : null}
+      {trailingLive ? <LiveThinkingLine label={liveFallback} /> : null}
     </div>
   );
 }
@@ -538,6 +693,7 @@ function rememberTurnStats(key: string, stats: typeof EMPTY_TURN_STATS) {
 }
 
 export function ConversationTurnProcess({
+  prepareWorkGroupReveal,
   turnId,
   status,
   segments,
@@ -610,6 +766,11 @@ export function ConversationTurnProcess({
     return next;
   }, [units, agentRoots, running, threadId, turnId]);
 
+  const failedTools = useMemo(
+    () => countFailedTools(units.flatMap((unit) => (unit.kind === "work" ? unit.parts.flatMap((part) => (part.kind === "tools" ? part.tools : [])) : []))),
+    [units],
+  );
+
   const handlersRef = useRef({ onOpenDrawer, onOpenToolDiff, turnId });
   useLayoutEffect(() => {
     handlersRef.current = { onOpenDrawer, onOpenToolDiff, turnId };
@@ -642,7 +803,10 @@ export function ConversationTurnProcess({
     ? `模型思考与回答 ${formatTurnDuration(Math.max(0, settledDurationMs - timing.toolMs))} · 工具调用 ${formatTurnDuration(timing.toolMs)}`
     : "";
   const frozenMs = answerStartedAt != null && liveStart != null ? Math.max(0, answerStartedAt - liveStart) : undefined;
-  const collapsedLabel = formatTurnHeader(running ? "completed" : status, running ? frozenMs : settledDurationMs, stats);
+  const headerStatus = running ? "completed" : status;
+  const headerMs = running ? frozenMs : settledDurationMs;
+  const collapsedLabel = formatTurnHeader(headerStatus, headerMs, EMPTY_TURN_STATS);
+  const headerHint = collapsible ? [formatTurnHeader(headerStatus, headerMs, stats), timeSplit].filter(Boolean).join("\n") : undefined;
 
   const toggle = () => {
     const next = !open;
@@ -666,6 +830,7 @@ export function ConversationTurnProcess({
           onClick={collapsible ? toggle : undefined}
           disabled={!collapsible}
           aria-expanded={collapsible ? open : undefined}
+          title={headerHint}
           className={cn(
             "cx-press -ml-1 inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md px-1 py-0.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-cx-focus",
             collapsible ? "hover:bg-cx-hover hover:text-cx-fg-2" : "cursor-default",
@@ -686,11 +851,12 @@ export function ConversationTurnProcess({
             等待 {waitingAgents} 个委派线程
           </span>
         ) : null}
-        {timeSplit ? <span className="shrink-0 text-cx-xs text-cx-fg-4">{timeSplit}</span> : null}
+        {collapsible && failedTools ? <FailedCount count={failedTools} /> : null}
       </div>
-      {running && !collapsible ? <div className="cx-work-rule my-1" data-live={live || undefined} /> : null}
-      <Collapse open={open} enterDuration={0.3} exitDuration={0.26}>
+      {sawRunning ? <div className="cx-work-rule" data-on={(running && !collapsible) || undefined} data-live={live || undefined} /> : null}
+      <Collapse open={open} enterDuration={0.26} exitDuration={0.2}>
         <TurnBody
+          prepareWorkGroupReveal={prepareWorkGroupReveal}
           units={units}
           running={running}
           restoreKey={restoreKey}

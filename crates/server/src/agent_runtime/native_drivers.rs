@@ -19,6 +19,12 @@ mod droid_events;
 mod agy;
 pub use agy::start_agy_acp;
 
+mod cursor_sdk;
+pub use cursor_sdk::{
+    CursorSdkProbe, probe_cursor_sdk, read_sdk_auth_json_key, resolve_sdk_api_key,
+    shutdown_cursor_sdk_workers, start_cursor_sdk,
+};
+
 use super::{
     RuntimeError,
     access::{self, AccessPlan},

@@ -232,9 +232,31 @@ export function ToolResult({
           {icon ?? <KindIcon kind={kind} />}
         </span>
         <span className="flex min-w-0 flex-1 items-baseline gap-2">
-          <span className="max-w-[45%] shrink-0 truncate font-medium text-cx-fg/90">{title}</span>
-          {meta ? <span className="shrink-0 text-cx-xs text-cx-fg-3/65">{meta}</span> : null}
-          <span className="min-w-0 truncate font-cx-mono text-cx-xs text-cx-fg-3/55">{tool}</span>
+          <span
+            title={typeof title === "string" ? title : undefined}
+            className={cn(
+              "min-w-0 truncate font-medium text-cx-fg/90",
+              tool || meta ? "max-w-[55%] shrink-0" : "flex-1",
+            )}
+          >
+            {title}
+          </span>
+          {meta ? (
+            <span
+              title={typeof meta === "string" ? meta : undefined}
+              className="max-w-[28%] shrink-0 truncate text-cx-xs text-cx-fg-3/65"
+            >
+              {meta}
+            </span>
+          ) : null}
+          {tool ? (
+            <span
+              title={typeof tool === "string" ? tool : undefined}
+              className="min-w-0 flex-1 truncate font-cx-mono text-cx-xs text-cx-fg-3/55"
+            >
+              {tool}
+            </span>
+          ) : null}
         </span>
         <span className={cn("inline-flex shrink-0 items-center gap-1 text-cx-xs font-medium", getStatusClass(status))}>
           <ActionSwapIcon value={status}>

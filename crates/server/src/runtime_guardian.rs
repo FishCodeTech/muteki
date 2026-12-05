@@ -101,7 +101,7 @@ pub(crate) fn owns_tcp_listener(leader: u32, port: u16) -> std::io::Result<bool>
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     { let _ = (leader, port); Ok(false) }
 }
-fn private_dir(path:&Path)->std::io::Result<()>{std::fs::create_dir_all(path)?;if std::fs::symlink_metadata(path)?.file_type().is_symlink(){return Err(std::io::Error::other("Process ledger directory is a link"));}#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700))?;}Ok(())}
+fn private_dir(path:&Path)->std::io::Result<()>{crate::private_files::ensure_dir_mode(path,0o700)}
 fn write(path:&Path,record:&Record)->std::io::Result<()>{
     use std::io::Write;let mut temp=tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;temp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;}
@@ -118,7 +118,7 @@ fn terminate(record:&Record)->std::io::Result<bool>{
 #[cfg(not(unix))]
 fn terminate(_: &Record)->std::io::Result<bool>{Ok(false)}
 
-pub(crate) fn server_executable() -> std::io::Result<PathBuf> {
+pub fn server_executable() -> std::io::Result<PathBuf> {
     let current = std::env::current_exe()?;
     let sibling_name = if cfg!(windows) {
         "muteki-server.exe"
@@ -131,7 +131,23 @@ pub(crate) fn server_executable() -> std::io::Result<PathBuf> {
             return Ok(sibling);
         }
     }
-    Ok(current)
+    if matches!(
+        current.file_name().and_then(|name| name.to_str()),
+        Some(
+            "muteki-server"
+                | "muteki-server.exe"
+                | "muteki-desktop"
+                | "muteki-desktop.exe"
+                | "Muteki"
+                | "Muteki.exe"
+        )
+    ) {
+        return Ok(current);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("{sibling_name} executable not found alongside {}", current.display()),
+    ))
 }
 
 pub fn configure(root:&Path)->anyhow::Result<()> {

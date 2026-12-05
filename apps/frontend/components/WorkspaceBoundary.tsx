@@ -1,7 +1,7 @@
 "use client";
 
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { Button } from "@muteki/ui";
+import { ActionSwapLabel, Button } from "@muteki/ui";
 
 export function errorLogFields(error: unknown, info?: ErrorInfo) {
   if (error instanceof Error) {
@@ -62,7 +62,7 @@ export function CopyErrorDetailButton({ detail }: { detail: string }) {
 
   return (
     <Button variant="ghost" onClick={copy}>
-      {copied ? "已复制" : "复制错误详情"}
+      <ActionSwapLabel active={copied} idle="复制错误详情" activeLabel="已复制" />
     </Button>
   );
 }

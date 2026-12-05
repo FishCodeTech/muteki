@@ -115,6 +115,8 @@
   [class*="pressed=true]:scale-"][data-pressed="true"],
   .workspace-home-card:hover,
   .workspace-home-card:hover .workspace-home-action svg,
+  .workspace-home-card:active,
+  .workspace-home-recent-list > a:active,
   .suggest button:hover,
   .suggest-card:hover,
   .cx-stack-mark:hover {
@@ -247,6 +249,8 @@ html[data-motion="reduce"] [class*="active:scale-"]:active,
 html[data-motion="reduce"] [class*="pressed=true]:scale-"][data-pressed="true"],
 html[data-motion="reduce"] .workspace-home-card:hover,
 html[data-motion="reduce"] .workspace-home-card:hover .workspace-home-action svg,
+html[data-motion="reduce"] .workspace-home-card:active,
+html[data-motion="reduce"] .workspace-home-recent-list > a:active,
 html[data-motion="reduce"] .suggest button:hover,
 html[data-motion="reduce"] .suggest-card:hover,
 html[data-motion="reduce"] .cx-stack-mark:hover {
@@ -286,28 +290,47 @@ html[data-instant="true"] *::after {
   animation: none !important;
 }
 
-html[data-page-hidden="true"] *,
-html[data-page-hidden="true"] *::before,
-html[data-page-hidden="true"] *::after,
+html[data-page-hidden="true"] :is(
+  .workspace-home-hero,
+  .workspace-home-grid,
+  .workspace-home-recent,
+  .welcome,
+  .welcome-hero,
+  .welcome-examples,
+  .cx-enter,
+  .cx-enter-soft,
+  .cx-animate-in,
+  .t-texts-reveal,
+  .t-page-slide,
+  .t-skeleton-reveal
+) {
+  animation: none !important;
+}
+
+html[data-page-hidden="true"] :is(
+  .cx-spin,
+  .spinner,
+  .src-spin,
+  .rt-spin,
+  .pentest-spin,
+  .animate-spin,
+  .animate-pulse,
+  .t-skeleton,
+  .cx-pulse-dot,
+  .cx-shimmer-text,
+  .muteki-text-shimmer,
+  .cx-caret,
+  .cx-effort-glow,
+  .cx-effort-sheen,
+  .cx-effort-spark
+),
+html[data-page-hidden="true"] .cx-skeleton::after,
+html[data-page-hidden="true"] .pentest-skeleton::after,
 [data-offscreen="true"],
 [data-offscreen="true"] *,
 [data-offscreen="true"] *::before,
 [data-offscreen="true"] *::after {
   animation-play-state: paused !important;
-}
-
-html[data-page-hidden="true"] :is(
-  [data-slot="dialog-backdrop"],
-  [data-slot="dialog-content"],
-  [data-slot="drawer-backdrop"],
-  [data-slot="drawer-content"],
-  [data-slot="popover-content"],
-  [data-slot="menu-content"],
-  [data-slot="select-content"],
-  [data-slot="tooltip-content"],
-  [data-slot="hover-card-content"]
-) {
-  animation-play-state: running !important;
 }
 
 html.theme-switching,
@@ -341,6 +364,19 @@ html.theme-switching *::after {
   :where([aria-current="page"], [aria-selected="true"]) { outline: 1px solid Highlight; }
 }
 @media (pointer: coarse) {
-  :where(input, textarea, select) { font-size: max(16px, 1em); }
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  textarea,
+  select {
+    font-size: max(16px, 1em) !important;
+  }
   :where(.workspace-nav-tools button, .workspace-mobile-links a, .workspace-mobile-utilities a, .workspace-mobile-utilities button, .settings-hub-menu) { min-height: 44px; min-width: 44px; }
+  [data-slot="menu-item"],
+  [data-slot="select-item"],
+  [data-slot="option-item"] {
+    min-height: 40px;
+  }
+  [data-dialog-close] {
+    min-height: 36px;
+    min-width: 36px;
+  }
 }

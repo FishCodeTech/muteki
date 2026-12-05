@@ -1,8 +1,10 @@
 export { Button, IconButton, ButtonGroup, type ButtonProps, type ButtonVariant, type ButtonSize, type IconButtonProps } from "./primitives/Button";
 export {
   ActionSwapIcon,
+  ActionSwapLabel,
   ActionSwapRollText,
   type ActionSwapIconProps,
+  type ActionSwapLabelProps,
   type ActionSwapRollTextProps,
 } from "./primitives/ActionSwap";
 export { Tooltip, type TooltipProps } from "./primitives/Tooltip";

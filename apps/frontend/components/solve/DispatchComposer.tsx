@@ -1002,7 +1002,7 @@ export function DispatchComposer({
         {pentest && reportGoalMode === "count" && expectedFindings ? (
           <p className="font-medium text-cx-fg-2">{t("composer.reportCountHint", { count: expectedFindings })}</p>
         ) : null}
-        <ul className={cn("flex flex-wrap items-center justify-center gap-y-1", pentest ? "gap-x-4" : "gap-x-3")}>
+        <ul className={cn("flex flex-wrap items-center justify-center gap-y-1 [@media(hover:none)]:hidden", pentest ? "gap-x-4" : "gap-x-3")}>
           <li className="inline-flex items-center gap-1"><Shortcut keys="mod+enter" tone="subtle" />{submitLabel}</li>
           <li className="inline-flex items-center gap-1"><Shortcut keys={t("composer.focusKey")} tone="subtle" />{t("composer.focusHint")}</li>
           <li className="inline-flex items-center gap-1"><Shortcut keys="mod+k" tone="subtle" />{t("palette.hint")}</li>

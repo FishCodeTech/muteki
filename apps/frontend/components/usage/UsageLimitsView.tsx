@@ -24,7 +24,7 @@ function LimitWindow({ window, now }: { window: UsageLimitWindow; now: number })
     <div className={styles.limitLabel}>{window.label || "额度窗口"}</div>
     <div className={styles.limitMeterRow}>
       <div className={styles.limitMeter} role={remaining === null ? "img" : "meter"} aria-label={`${window.label}剩余额度${remaining === null ? "未知" : ""}`} aria-valuemin={remaining === null ? undefined : 0} aria-valuemax={remaining === null ? undefined : 100} aria-valuenow={remaining ?? undefined} aria-valuetext={remaining === null ? "未知" : `${remaining.toFixed(0)}% 剩余`} data-low={remaining !== null && remaining <= 10}>
-        {remaining !== null ? <span style={{ width: `${remaining}%` }} /> : null}
+        {remaining !== null ? <span style={{ transform: `scaleX(${remaining / 100})` }} /> : null}
       </div>
       <span className={styles.limitAmount}>{remaining === null ? "未知" : `${remaining.toFixed(0)}%`}<small>{remaining === null ? "" : " 剩余"}</small></span>
     </div>

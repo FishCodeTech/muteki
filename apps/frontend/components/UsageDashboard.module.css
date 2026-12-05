@@ -33,9 +33,9 @@
 .filters input { width: 200px; }
 .skeleton { display: flex; flex-direction: column; gap: 24px; padding: 32px 0; }
 .costOverview { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); gap: clamp(24px, 3.5vw, 54px); padding-top: 8px; }
-.costSidebar { min-width: 0; border-right: 1px solid var(--cx-border-subtle); padding-right: 24px; }
+.costSidebar { min-width: 0; border-right: 1px solid var(--cx-border-subtle); padding-right: 24px; container-type: inline-size; }
 .summaryLabel { display: block; font-size: 14px; font-weight: 500; }
-.heroValue { display: block; margin: 10px 0 4px; font-size: clamp(34px, 3.6vw, 52px); font-weight: 600; line-height: 1.2; letter-spacing: -.04em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.heroValue { display: block; margin: 10px 0 4px; font-size: clamp(22px, 10.5cqi, 40px); font-weight: 600; line-height: 1.2; letter-spacing: -.035em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .summaryNote { color: var(--cx-fg-3); font-size: 12px; }
 .warningNote { margin-top: 10px !important; color: var(--cx-warning); font-size: 12px; }
 .providerList { display: flex; flex-direction: column; margin-top: 20px; }
@@ -44,7 +44,7 @@
 .providerTop, .providerMeta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .providerTop strong { flex: none; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .providerMeta { color: var(--cx-fg-3); font-size: 11px; padding-top: 5px; padding-left: 27px; }
-.providerMessage { display: block; margin: 4px 0 0 27px; color: var(--cx-fg-3); font-size: 11px; line-height: 1.5; }
+.providerMessage { display: block; margin: 4px 0 0 27px; color: var(--cx-fg-3); font-size: 11px; line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
 .engineName { display: inline-flex; align-items: center; gap: 8px; min-width: 0; vertical-align: middle; }
 .engineName > svg { flex: none; }
 .engineName > span:last-child { min-width: 0; overflow-wrap: anywhere; }
@@ -57,19 +57,19 @@
 .chartLegend span { display: inline-flex; align-items: center; gap: 5px; }
 .chartLegend svg { flex: none; }
 .chartFrame { display: flex; height: clamp(200px, 30vh, 320px); }
-.chartAxis { position: relative; flex: 0 0 65px; font-size: 11px; color: var(--cx-fg-3); font-variant-numeric: tabular-nums; }
+.chartAxis { position: relative; flex: 0 0 68px; font-size: 11px; color: var(--cx-fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chartAxis > span { position: absolute; right: 12px; transform: translateY(-50%); }
 .chartPlot { position: relative; min-width: 0; flex: 1; outline: none; border-radius: 3px; }
 .chartPlot:focus-visible { outline: 2px solid var(--cx-focus, var(--cx-accent)); outline-offset: 6px; }
 .chartSvg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.chartLabels { display: flex; justify-content: space-between; gap: 6px; margin-top: 10px; padding-left: 65px; color: var(--cx-fg-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chartLabels { display: flex; justify-content: space-between; gap: 6px; margin-top: 10px; padding-left: 68px; color: var(--cx-fg-3); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chartTooltip { position: absolute; z-index: var(--z-raised); pointer-events: none; top: 8px; width: max-content; min-width: 160px; max-width: 230px; padding: 10px 12px; border-radius: 9px; background: var(--cx-elevated); color: var(--cx-fg); font-size: 11px; box-shadow: 0 0 0 1px var(--cx-ring), var(--cx-shadow-md); }
 .chartTooltip > strong { display: block; margin-bottom: 6px; font-size: 12px; }
 .chartTooltip > div { display: flex; justify-content: space-between; align-items: baseline; gap: 15px; padding: 2px 0; }
 .chartTooltip b { font-variant-numeric: tabular-nums; font-weight: 500; }
 .tooltipTotal { margin-bottom: 5px; padding-bottom: 6px !important; border-bottom: 1px solid var(--cx-border-subtle); }
 .chartEmpty { display: grid; place-items: center; height: 280px; border: 1px dashed var(--cx-border); border-radius: 10px; color: var(--cx-fg-3); font-size: 12px; }
-.chartData { margin: 15px 0 0 65px; color: var(--cx-fg-3); font-size: 11px; }
+.chartData { margin: 15px 0 0 68px; color: var(--cx-fg-3); font-size: 11px; }
 .chartData .tableScroll { max-height: 280px; margin-top: 10px; }
 .coverage { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 22px; padding: 12px 0; color: var(--cx-fg-3); font-size: 11px; border-bottom: 1px solid var(--cx-border-subtle); }
 .coverage [data-warning="true"] { color: var(--cx-warning); }
@@ -145,7 +145,7 @@
 .limitLabel { margin-bottom: 7px; font-size: 11px; color: var(--cx-fg-3); }
 .limitMeterRow { display: flex; align-items: center; gap: 10px; }
 .limitMeter { height: 9px; min-width: 24px; flex: 1; border-radius: 5px; overflow: hidden; background: var(--cx-hover); }
-.limitMeter span { display: block; height: 100%; border-radius: inherit; background: var(--cx-accent); opacity: .8; }
+.limitMeter span { display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--cx-accent); opacity: .8; transform-origin: left center; }
 .limitMeter[data-low="true"] span { background: var(--cx-warning); }
 .limitAmount { flex: none; min-width: 66px; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .limitAmount small { font-size: 11px; font-weight: 400; color: var(--cx-fg-3); }
@@ -157,7 +157,8 @@
 .limitError { grid-column: 1 / -1; }
 .otherWindows { padding-top: 24px; }
 .otherWindows > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; margin-top: 16px; }
-.otherWindows article { padding: 15px; border: 1px solid var(--cx-border-subtle); border-radius: 10px; }
+.otherWindows article { min-width: 0; padding: 15px; border: 1px solid var(--cx-border-subtle); border-radius: 10px; }
+.otherWindows article h3 { overflow-wrap: anywhere; }
 .otherWindows .limitWindow { margin-top: 14px; }
 .unsupportedLimits { margin-top: 30px; padding-top: 24px; border-top: 1px solid var(--cx-border); }
 .unsupportedLimits p { margin-top: 6px; color: var(--cx-fg-3); font-size: 12px; }
@@ -219,7 +220,7 @@
   .providerMeta { display: block; }
   .providerMeta > span + span::before { content: " · "; }
   .providerMessage { margin-left: 0; }
-  .heroValue { font-size: 42px; }
+  .heroValue { font-size: clamp(22px, 10.5cqi, 36px); }
   .chartFrame, .tokenTrend .chartFrame { height: 235px; }
   .chartAxis { flex-basis: 44px; font-size: 11px; }
   .chartAxis > span { right: 6px; }
@@ -259,12 +260,12 @@
 .accountStates > summary { padding: 12px 15px; font-size: 12px; }
 .accountStates > summary > span { margin-left: 8px; color: var(--cx-fg-3); font-size: 11px; }
 .accountStates > div { padding: 0 15px; }
-.accountStates article { padding: 13px 0; border-top: 1px solid var(--cx-border-subtle); }
-.accountStateIdentity { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.accountStates article { min-width: 0; padding: 13px 0; border-top: 1px solid var(--cx-border-subtle); }
+.accountStateIdentity { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .accountStateIdentity strong { font-size: 12px; font-weight: 500; }
-.accountStateIdentity > span { font-size: 11px; color: var(--cx-fg-3); }
+.accountStateIdentity > span { min-width: 0; font-size: 11px; color: var(--cx-fg-3); overflow-wrap: anywhere; }
 .accountStateIdentity .accountStatus { margin: 0 0 0 auto; }
-.accountStates p { margin-top: 6px; padding-left: 27px; color: var(--cx-fg-3); font-size: 11px; }
+.accountStates p { min-width: 0; margin-top: 6px; padding-left: 27px; color: var(--cx-fg-3); font-size: 11px; overflow-wrap: anywhere; }
 .accountAction { display: flex; flex-wrap: wrap; gap: 5px 10px; margin-top: 7px; padding-left: 27px; font-size: 11px; }
 .accountAction > span { color: var(--cx-fg-3); }
 

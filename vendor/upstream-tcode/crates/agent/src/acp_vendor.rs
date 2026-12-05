@@ -19,6 +19,7 @@ const MAX_VENDOR_NODES: usize = 128;
 const MAX_VENDOR_DELEGATIONS: usize = 128;
 const MAX_VENDOR_CHILD_TEXT_BYTES: usize = 4096;
 const MAX_VENDOR_CHILD_TEXT_ENTRIES: usize = 64;
+const MAX_VENDOR_SHELLS: usize = 64;
 
 fn truncate_tail_bytes(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
@@ -45,6 +46,7 @@ pub(super) struct VendorState {
     kimi_usage: Option<Result<(PathBuf, u64), String>>,
     terminal_session_grants: HashSet<String>,
     terminal_turn_grants: HashSet<String>,
+    devin_shells: Vec<crate::BackgroundTask>,
 }
 
 fn terminal(status: &str) -> bool { matches!(status, "completed"|"failed"|"cancelled") }
@@ -114,6 +116,50 @@ impl State {
         Some(wrapped)
     }
 
+    /// Devin names a backgrounded shell on its tool call and reports the exit
+    /// (natural or killed) as `terminal_exit` on the same call. Returns whether
+    /// the set of running shells changed.
+    fn devin_track_shells(&mut self, update: &Value, meta: &Value) -> bool {
+        let mut changed = false;
+        if meta["cognition.ai/background"] == true
+            && let Some(id) = meta["cognition.ai/backgroundShellId"].as_str().filter(|id| !id.is_empty())
+            && !self.vendor.devin_shells.iter().any(|task| task.id == id)
+        {
+            while self.vendor.devin_shells.len() >= MAX_VENDOR_SHELLS {
+                self.vendor.devin_shells.remove(0);
+            }
+            let name = meta["cognition.ai/backgroundCommand"].as_str().filter(|command| !command.is_empty()).unwrap_or(id);
+            self.vendor.devin_shells.push(crate::BackgroundTask {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                pid: None,
+                kind: crate::BackgroundKind::Command,
+                item_id: update["toolCallId"].as_str().map(str::to_owned),
+                started_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                started_reported: false,
+            });
+            changed = true;
+        }
+        if let Some(id) = meta["terminal_exit"]["terminal_id"].as_str() {
+            let before = self.vendor.devin_shells.len();
+            self.vendor.devin_shells.retain(|task| task.id != id);
+            changed |= self.vendor.devin_shells.len() != before;
+        }
+        changed
+    }
+
+    pub(crate) fn devin_forget_shell(&mut self, id: &str) -> Vec<crate::BackgroundTask> {
+        self.vendor.devin_shells.retain(|task| task.id != id);
+        self.vendor.devin_shells.clone()
+    }
+
+    pub(crate) fn devin_shell_ids(&self) -> Vec<String> {
+        self.vendor.devin_shells.iter().map(|task| task.id.clone()).collect()
+    }
+
     pub(crate) fn vendor_update(&mut self, family: &str, params: &Value) -> Vec<AgentEvent> {
         if self.loading { return Vec::new(); }
         let mut update = params["update"].clone();
@@ -146,6 +192,9 @@ impl State {
                 let mut patch=json!({"agent_id":id,"status":if success{"completed"}else{"failed"}});
                 patch[if success{"result"}else{"error"}]=completed["summary"].clone();
                 if let Some(event)=self.patch_native_agent(patch){events.push(event);}
+            }
+            if matches!(kind.as_str(), "tool_call" | "tool_call_update") && self.devin_track_shells(&update, &meta) {
+                events.push(AgentEvent::BackgroundTaskList { tasks: self.vendor.devin_shells.clone() });
             }
             if kind == "usage_update" {
                 if owner.is_some() {

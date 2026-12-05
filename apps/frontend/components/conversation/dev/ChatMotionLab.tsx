@@ -218,9 +218,9 @@ export function ChatMotionLab() {
               turnId={`${turnId}:${run}`}
               status={status}
               segments={presentation.activity}
-              answerText={presentation.answerText}
+              answerText={presentation.answerProvisional ? "" : presentation.answerText}
               running={running}
-              liveIndicator={!awaiting}
+              liveIndicator={!awaiting && !presentation.answerProvisional}
               turnCreatedAt={startedAt}
               turnCompletedAt={running ? undefined : completedAt}
               onOpenDrawer={noop}
@@ -243,7 +243,7 @@ export function ChatMotionLab() {
                 messageId={`msg-${turnId}-${run}`}
                 turnId={turnId}
                 text={presentation.answerText}
-                isStreaming={running && lastSegment?.kind === "text" && lastSegment.phase === "final_answer"}
+                isStreaming={running && lastSegment?.kind === "text" && lastSegment.phase !== "commentary"}
                 showIdentity={false}
                 showActions={!running}
               />

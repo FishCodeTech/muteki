@@ -117,7 +117,7 @@ export function PlatformUpdate() {
               <span>{footerText}</span>
               {busy || (update?.progress != null && update.progress < 100) ? (
                 <div className={styles.progressOverlay} role="progressbar" aria-label="更新进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={update?.progress ?? undefined}>
-                  <span className={styles.progressBar} style={{ width: `${Math.max(8, Math.min(100, update?.progress ?? 35))}%` }} />
+                  <span className={styles.progressBar} style={{ transform: `scaleX(${Math.max(8, Math.min(100, update?.progress ?? 35)) / 100})` }} />
                 </div>
               ) : null}
             </CardFooter>

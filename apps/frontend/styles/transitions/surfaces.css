@@ -30,14 +30,14 @@
 }
 .t-icon-swap[data-variant="theme"][data-state="b"] .t-icon[data-icon="a"] {
   opacity: 0;
-  transform: rotate(-90deg) scale(0.72);
+  transform: rotate(-90deg) scale(0.88);
   transition:
     opacity   var(--theme-toggle-out-fade-dur) var(--ui-ease-out),
     transform var(--theme-toggle-out-dur) var(--ui-ease-out);
 }
 .t-icon-swap[data-variant="theme"][data-state="a"] .t-icon[data-icon="b"] {
   opacity: 0;
-  transform: rotate(90deg) scale(0.72);
+  transform: rotate(90deg) scale(0.88);
   transition:
     opacity   var(--theme-toggle-out-fade-dur) var(--ui-ease-out),
     transform var(--theme-toggle-out-dur) var(--ui-ease-out);
@@ -101,5 +101,5 @@ html[data-motion="reduce"] .t-icon-swap[data-variant="theme"][data-state="a"] .t
 }
 
 .workspace-home-hero { animation: t-texts-reveal-in var(--stagger-dur) var(--stagger-ease) backwards; }
-.workspace-home-grid { animation: t-texts-reveal-in var(--stagger-dur) var(--stagger-ease) var(--duration-stagger) backwards; }
-.workspace-home-recent { animation: t-texts-reveal-in var(--stagger-dur) var(--stagger-ease) calc(var(--duration-stagger) * 2) backwards; }
+.workspace-home-grid { animation: t-texts-reveal-in var(--stagger-dur) var(--stagger-ease) 45ms backwards; }
+.workspace-home-recent { animation: t-texts-reveal-in var(--stagger-dur) var(--stagger-ease) 80ms backwards; }

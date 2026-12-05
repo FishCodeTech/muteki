@@ -218,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
             channel_key: channel_key.clone(),
             channel_public_host: channel_public_host.clone(),
             exposure_bind_label: channel_listen.clone(),
+            disable_local_runner: false,
         };
         let engine = HeadlessEngine::boot(engine_config).await?;
         if !engine.channel_manager().status().running && channel_unix.is_none() {
@@ -381,6 +382,7 @@ async fn main() -> anyhow::Result<()> {
         channel_key,
         channel_public_host,
         exposure_bind_label: Some(bind.to_string()),
+        disable_local_runner: false,
     })
     .await?;
     store_port(engine.state(), address.port())?;

@@ -11,6 +11,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { motion } from "motion/react";
 import { cn } from "@/lib/cn";
@@ -306,13 +307,17 @@ export function ImageStageView({
   onBackgroundClick?: () => void;
   children?: ReactNode;
 }) {
+  const imageRef = useRef<HTMLImageElement>(null);
   return (
     <div
       ref={stage.stageRef}
       {...stage.stageHandlers}
       onClick={(event) => {
-        if (stage.dragMoved.current) return;
-        if (event.target === event.currentTarget) onBackgroundClick?.();
+        if (!onBackgroundClick || stage.dragMoved.current || event.target !== event.currentTarget) return;
+        const image = stage.natural && imageRef.current?.getBoundingClientRect();
+        if (image && event.clientX >= image.left && event.clientX <= image.right
+          && event.clientY >= image.top && event.clientY <= image.bottom) return;
+        onBackgroundClick();
       }}
       className={cn(
         "relative min-h-0 touch-none select-none overflow-hidden",
@@ -333,6 +338,7 @@ export function ImageStageView({
       ) : (
         <img
           key={src}
+          ref={imageRef}
           src={src}
           alt={name}
           draggable={false}
@@ -358,12 +364,16 @@ export function ImageLightbox({
   open,
   onOpenChange,
   onIndexChange,
+  solidBackground = false,
+  returnFocusRef,
 }: {
   images: ViewerImage[];
   index: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onIndexChange?: (index: number) => void;
+  solidBackground?: boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const reduced = useReducedMotion();
   const [current, setCurrent] = useState(index);
@@ -384,7 +394,8 @@ export function ImageLightbox({
       onOpenChange={onOpenChange}
       ariaLabel={image ? `查看图片 ${image.name}` : "查看图片"}
       testId="image-lightbox"
-      className="bg-[color-mix(in_srgb,var(--cx-bg)_82%,transparent)] backdrop-blur-[8px]"
+      returnFocusRef={returnFocusRef}
+      className={solidBackground ? "bg-cx-sunken" : "bg-[color-mix(in_srgb,var(--cx-bg)_82%,transparent)] backdrop-blur-[8px]"}
     >
       {image ? (
         <>
@@ -477,11 +488,11 @@ function LightboxBody({
 
   return (
     <>
-      <header className="flex h-14 shrink-0 items-center gap-3 px-4" data-testid="image-lightbox-toolbar">
+      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:gap-3 sm:px-4 [html:has(.desktop-titlebar)_&]:pl-[92px]" data-testid="image-lightbox-toolbar">
         <span className="flex min-w-0 flex-1 items-center gap-2 text-cx-sm">
           <Icon name="image" size={16} className="shrink-0 text-cx-fg-3" />
           <span className="truncate font-medium text-cx-fg" title={image.name}>{image.name}</span>
-          {dims ? <span className="cx-tabular shrink-0 text-cx-fg-4">{dims}</span> : null}
+          {dims ? <span className="cx-tabular hidden shrink-0 text-cx-fg-4 sm:inline">{dims}</span> : null}
           {position ? <span className="cx-tabular shrink-0 text-cx-fg-4">· {position}</span> : null}
         </span>
         <span className="flex shrink-0 items-center gap-1 rounded-xl bg-cx-elevated/80 p-1 shadow-cx-sm ring-1 ring-cx-border-subtle">
@@ -624,7 +635,7 @@ export function ExpandableImage({ src, alt, name, className, width, height, fixe
   fixedFrame?: boolean;
   onError?: () => void;
   onDownload?: (() => void) | null;
-  onExpand?: (src: string, name: string) => void;
+  onExpand?: (src: string, name: string, trigger: HTMLButtonElement) => void;
 }) {
   const imageName = name || alt || "image";
   const lightbox = useImageLightbox([{ src, name: imageName, onDownload }]);
@@ -647,7 +658,7 @@ export function ExpandableImage({ src, alt, name, className, width, height, fixe
       <button
         type="button"
         aria-label={`查看图片 ${name || alt || ""}`.trim()}
-        onClick={() => onExpand ? onExpand(src, imageName) : lightbox.openAt(0)}
+        onClick={(event) => onExpand ? onExpand(src, imageName, event.currentTarget) : lightbox.openAt(0)}
         className={dims ? "cx-md-img-button cx-md-img-button-sized" : "cx-md-img-button cx-md-img-frame"}
         style={buttonStyle}
       >

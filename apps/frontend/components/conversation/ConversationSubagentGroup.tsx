@@ -11,6 +11,7 @@ import { formatTurnDuration } from "@/components/chat/timeline/toolPresentation"
 import { chatPanel } from "@/lib/chatPanelStore";
 import { sendConversationCommand } from "@/lib/useConversation";
 import { toolDrawerPayload } from "./toolDrawerPayload";
+import { statusChipClass } from "./ComposerStatusChips";
 import type { DrawerDetailPayload } from "./ConversationDetailsDrawer";
 import type { ConversationToolRecord } from "./conversationEventViews";
 import {
@@ -246,23 +247,17 @@ export function SubagentCancelDialog({
 export function SubagentActivityPill({ active, total, onOpen }: { active: number; total: number; onOpen: () => void }) {
   if (active <= 0) return null;
   return (
-    <div className="mb-2 flex">
-      <button
-        type="button"
-        data-testid="subagent-activity-pill"
-        aria-label={`${active} 个委派线程进行中，打开委派线程面板`}
-        onClick={onOpen}
-        className={cn(
-          "cx-press inline-flex h-7 max-w-full items-center gap-1.5 rounded-full ring-1 ring-cx-ring bg-cx-elevated pl-2 pr-1.5 text-cx-xs text-cx-fg-2 shadow-cx-xs outline-none",
-          "hover:bg-cx-hover hover:text-cx-fg focus-visible:outline-2 focus-visible:outline-[var(--cx-focus)]",
-        )}
-      >
-        <Spinner size={12} className="text-cx-accent" />
-        <span className="truncate">{active} 个委派线程进行中</span>
-        {total > active ? <span className="shrink-0 text-cx-fg-4">· 共 {total} 个</span> : null}
-        <Icon name="chevronRight" size={14} className="shrink-0 text-cx-fg-4" />
-      </button>
-    </div>
+    <button
+      type="button"
+      data-testid="subagent-activity-pill"
+      aria-label={`${active} 个委派线程进行中${total > active ? `（共 ${total} 个）` : ""}，打开委派线程面板`}
+      title={`${active} 个委派线程进行中${total > active ? ` · 共 ${total} 个` : ""}`}
+      onClick={onOpen}
+      className={statusChipClass()}
+    >
+      <Spinner size={11} className="shrink-0 text-cx-accent" />
+      <span className="cx-tabular truncate">委派 {active}{total > active ? <span className="text-cx-fg-4"> / {total}</span> : null}</span>
+    </button>
   );
 }
 

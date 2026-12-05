@@ -417,13 +417,261 @@ function checkGlyphsGenerated() {
   }
 }
 
+function parseCssBlocks(source) {
+  const text = source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+  const blocks = [];
+  const stack = [];
+  let buf = '';
+  let quote = '';
+  let line = 1;
+  let bufLine = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\n') line += 1;
+    if (!buf.trim()) bufLine = line;
+    if (quote) {
+      buf += ch;
+      if (ch === quote && text[i - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+    } else if (ch === '{') {
+      stack.push({ prelude: buf.trim().replace(/\s+/g, ' '), own: '', line: bufLine, parents: stack.map((f) => f.prelude) });
+      buf = '';
+    } else if (ch === ';') {
+      if (stack.length) stack[stack.length - 1].own += `${buf};`;
+      buf = '';
+    } else if (ch === '}') {
+      const frame = stack.pop();
+      if (frame) {
+        frame.own += buf;
+        frame.decls = frame.own.split(';').map((d) => d.trim()).filter(Boolean).map((d) => {
+          const at = d.indexOf(':');
+          return at < 0 ? null : [d.slice(0, at).trim().toLowerCase(), d.slice(at + 1).trim()];
+        }).filter(Boolean);
+        blocks.push(frame);
+      }
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  return blocks;
+}
+
+function selectorSubjects(selector) {
+  return splitTopLevel(selector).map((part) => {
+    let depth = 0;
+    let cut = 0;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (ch === '(' || ch === '[') depth += 1;
+      else if (ch === ')' || ch === ']') depth -= 1;
+      else if (depth === 0 && /[\s>+~]/.test(ch)) cut = i + 1;
+    }
+    return part.slice(cut).trim();
+  });
+}
+
+function checkStreamingMotionPreserved() {
+  const rule = 'streaming-motion-preserved';
+  const cssFiles = [
+    ...walkFiles(path.join(root, 'apps/frontend/app'), ['.css']),
+    ...walkFiles(path.join(root, 'apps/frontend/components'), ['.css']),
+    ...walkFiles(path.join(root, 'apps/frontend/styles'), ['.css']),
+    ...walkFiles(path.join(root, 'packages/muteki-ui/src'), ['.css']),
+  ];
+  const blocks = cssFiles.flatMap((file) => parseCssBlocks(fs.readFileSync(file, 'utf8')).map((block) => ({ ...block, file })));
+  const gatedRe = /prefers-reduced-motion\s*:\s*reduce|data-motion\s*=\s*["']?reduce|data-instant|data-page-hidden|data-offscreen|theme-switching|^@media\s+print/;
+  const gated = (block) => gatedRe.test(block.prelude) || block.parents.some((p) => gatedRe.test(p));
+  const decl = (block, prop) => [...block.decls].reverse().find(([name]) => name === prop)?.[1];
+  const keyframes = (name) => blocks.filter((b) => b.prelude === `@keyframes ${name}`);
+  const stops = (name) => blocks.filter((b) => b.parents.at(-1) === `@keyframes ${name}`);
+  const restoreHint = 'Streaming text motion is a product requirement: keep the word fade + theme-color arrival gradient (.cx-stream-word: cx-word-fade + blur-to-clear cx-row-sharpen over a window of >= 48 recent words, lingering until the fade settles; the newest STREAM_TAIL_WORDS words carry data-tail steps of --cx-tail-color through --cx-arrive-1/2/3), the row blur-to-clear (cx-row-sharpen) and the gradient sweep on ShimmerText (.muteki-text-shimmer). Restore them from b04da6a7 / f38b0378^. Address cost by pausing (html[data-page-hidden], [data-offscreen], reduced motion), never by deleting or replacing the effect.';
+  const anchor = (relFile) => path.join(root, relFile);
+
+  const ungatedRules = (match) => blocks.filter((b) => !b.prelude.startsWith('@') && !gated(b) && !b.parents.some((p) => p.startsWith('@keyframes')) && selectorSubjects(b.prelude).some(match));
+  const hasClass = (subject, cls) => new RegExp(`\\.${cls}(?![\\w-])`).test(subject);
+  const animationMs = (animation, name) => {
+    const part = splitTopLevel(animation).find((item) => new RegExp(`(?:^|\\s)${name}(?![\\w-])`).test(item.trim()));
+    const time = part && /(?:^|\s)(\d*\.?\d+)(ms|s)(?![\w-])/.exec(part);
+    return time ? Number(time[1]) * (time[2] === 's' ? 1000 : 1) : 0;
+  };
+  const ownerMs = {};
+  const protectedTargets = [
+    {
+      label: '.cx-stream-word',
+      match: (s) => hasClass(s, 'cx-stream-word'),
+      file: 'apps/frontend/app/styles/chat/timeline.css',
+      animations: ['cx-word-fade', 'cx-row-sharpen'],
+      blurVar: true,
+      minMs: { 'cx-word-fade': 120, 'cx-row-sharpen': 160 },
+    },
+    {
+      label: '.cx-enter[data-fresh]',
+      match: (s) => hasClass(s, 'cx-enter') && /\[data-fresh\]/.test(s),
+      file: 'apps/frontend/app/styles/chat/timeline.css',
+      animations: ['cx-enter', 'cx-row-sharpen'],
+      blurVar: true,
+    },
+    {
+      label: '.cx-reveal',
+      match: (s) => hasClass(s, 'cx-reveal'),
+      file: 'apps/frontend/app/styles/chat/timeline.css',
+      animations: ['cx-reveal-open', 'cx-reveal-clarity', 'cx-row-sharpen'],
+      blurVar: true,
+    },
+    {
+      label: '.muteki-text-shimmer',
+      match: (s) => hasClass(s, 'muteki-text-shimmer') || /\[data-slot=["']?shimmer-text/.test(s),
+      file: 'packages/muteki-ui/src/styles.css',
+      animations: ['muteki-text-shimmer'],
+      gradientText: true,
+    },
+  ];
+
+  for (const target of protectedTargets) {
+    const rules = ungatedRules(target.match);
+    const satisfies = (b) => {
+      const animation = decl(b, 'animation') || '';
+      if (!target.animations.every((name) => new RegExp(`(?:^|[\\s,])${name}(?![\\w-])`).test(animation))) return false;
+      if (target.blurVar && !/^[1-9]\d*(?:\.\d+)?px$/.test(decl(b, '--cx-arrival-blur') || '')) return false;
+      if (target.minMs && Object.entries(target.minMs).some(([name, min]) => animationMs(animation, name) < min)) return false;
+      if (target.gradientText) {
+        if (!/\binfinite\b/.test(animation)) return false;
+        if (!/linear-gradient\(/.test(decl(b, 'background-image') || decl(b, 'background') || '')) return false;
+        if (decl(b, 'background-clip') !== 'text' || decl(b, '-webkit-background-clip') !== 'text') return false;
+        if (decl(b, 'color') !== 'transparent') return false;
+      }
+      return true;
+    };
+    const owner = rules.find(satisfies);
+    if (!owner) {
+      addViolation(rule, anchor(target.file), 1, `No ungated ${target.label} rule runs [${target.animations.join(', ')}]${target.blurVar ? ' with a positive --cx-arrival-blur' : ''}${target.gradientText ? ' as a gradient sweep (linear-gradient + background-clip: text + color: transparent, infinite)' : ''}${target.minMs ? ` for at least ${Object.entries(target.minMs).map(([name, min]) => `${name} ${min}ms`).join(', ')}` : ''}.`, restoreHint);
+      continue;
+    }
+    if (target.minMs) for (const name of Object.keys(target.minMs)) ownerMs[name] = animationMs(decl(owner, 'animation') || '', name);
+    const watched = ['animation', 'animation-name', 'filter', 'background', 'background-image', 'background-clip', '-webkit-background-clip', 'color', 'opacity'];
+    for (const b of rules) {
+      if (b === owner) continue;
+      const touched = b.decls.filter(([prop]) => watched.includes(prop) || prop.startsWith('animation'));
+      const killsAnimation = touched.some(([prop, value]) => (prop === 'animation' || prop === 'animation-name') && !target.animations.every((name) => value.includes(name)));
+      const killsGradient = target.gradientText && touched.some(([prop, value]) => ((prop === 'background' || prop === 'background-image') && !/linear-gradient\(/.test(value)) || (/background-clip$/.test(prop) && value !== 'text') || (prop === 'color' && value !== 'transparent'));
+      if (killsAnimation || killsGradient) {
+        addViolation(rule, b.file, b.line, `"${b.prelude.slice(0, 120)}" overrides the protected ${target.label} streaming motion outside a reduced-motion / page-hidden / offscreen gate.`, restoreHint);
+      }
+    }
+  }
+
+  const requireKeyframes = (name, file, test, what) => {
+    const found = keyframes(name);
+    if (!found.length) {
+      addViolation(rule, anchor(file), 1, `Missing @keyframes ${name}.`, restoreHint);
+      return;
+    }
+    if (!test(stops(name))) {
+      addViolation(rule, found[0].file, found[0].line, `@keyframes ${name} no longer ${what}.`, restoreHint);
+    }
+  };
+  requireKeyframes('cx-word-fade', 'apps/frontend/app/styles/chat/timeline.css', (s) => s.some((b) => decl(b, 'opacity') === '0'), 'fades words in from opacity 0');
+  const tailBlocks = ungatedRules((s) => hasClass(s, 'cx-stream-word') && /\[data-tail/.test(s));
+  if (!tailBlocks.some((b) => /var\(--cx-tail-color\)/.test(decl(b, 'color') || ''))) {
+    addViolation(rule, anchor('apps/frontend/app/styles/chat/timeline.css'), 1, 'No ungated .cx-stream-word[data-tail] rule colors the newest words with var(--cx-tail-color), so the arrival gradient is gone.', restoreHint);
+  }
+  const tailStops = new Set(tailBlocks.flatMap((b) => (decl(b, '--cx-tail-color') || '').match(/--cx-arrive-[1-3]/g) || []));
+  if (tailStops.size < 3) {
+    addViolation(rule, anchor('apps/frontend/app/styles/chat/timeline.css'), 1, 'The .cx-stream-word[data-tail] steps no longer walk --cx-tail-color through --cx-arrive-1/2/3.', restoreHint);
+  }
+  requireKeyframes('cx-row-sharpen', 'apps/frontend/app/styles/chat/timeline.css', (s) => s.some((b) => /blur\(var\(--cx-arrival-blur\)\)/.test(decl(b, 'filter') || '')), 'starts from filter: blur(var(--cx-arrival-blur))');
+  requireKeyframes('muteki-text-shimmer', 'packages/muteki-ui/src/styles.css', (s) => s.filter((b) => /background-position/.test(b.own)).length >= 2, 'sweeps background-position');
+
+  const palette = blocks.find((b) => !b.parents.length && /\.cx-prose/.test(b.prelude) && /\[data-words\]/.test(b.prelude) && ['--cx-arrive-1', '--cx-arrive-2', '--cx-arrive-3'].every((v) => decl(b, v)));
+  if (!palette) {
+    addViolation(rule, anchor('apps/frontend/app/styles/chat/timeline.css'), 1, 'No top-level .cx-prose[data-words] rule defines --cx-arrive-1/2/3, so the arrival hue has no colors.', restoreHint);
+  }
+
+  const wiring = [
+    ['apps/frontend/lib/rehypeStreamWords.ts', /className:\s*\[\s*["']cx-stream-word["']\s*\]/, 'rehypeStreamWords no longer wraps recent words in .cx-stream-word.'],
+    ['apps/frontend/lib/rehypeStreamWords.ts', /\.dataTail\s*=/, 'rehypeStreamWords no longer marks the newest words with data-tail.'],
+    ['apps/frontend/components/chat/markdown/ChatMarkdown.tsx', /\[\s*rehypeStreamWords\s*,\s*\{\s*tail:\s*true\s*\}\s*\]/, 'ChatMarkdown no longer enables the rehypeStreamWords tail gradient while streaming.'],
+    ['apps/frontend/components/chat/markdown/ChatMarkdown.tsx', /\[[^\]]*\brehypeStreamWords\b[^\]]*\]/, 'ChatMarkdown no longer registers rehypeStreamWords in its streaming plugin list.'],
+    ['apps/frontend/components/chat/markdown/ChatMarkdown.tsx', /data-words=\{/, 'ChatMarkdown no longer sets data-words on streaming prose.'],
+    ['packages/muteki-ui/src/primitives/Feedback.tsx', /export function ShimmerText[\s\S]*?className=\{cn\(\s*["'][^"']*\bmuteki-text-shimmer\b/, 'ShimmerText no longer renders the .muteki-text-shimmer class.'],
+  ];
+  for (const [relFile, re, detail] of wiring) {
+    const file = anchor(relFile);
+    if (!fs.existsSync(file) || !re.test(fs.readFileSync(file, 'utf8'))) {
+      addViolation(rule, file, 1, detail, restoreHint);
+    }
+  }
+
+  const numericConst = (relFile, name) => {
+    const file = anchor(relFile);
+    const match = fs.existsSync(file) && new RegExp(`const ${name}\\s*=\\s*(\\d+)\\s*;`).exec(fs.readFileSync(file, 'utf8'));
+    return { file, value: match ? Number(match[1]) : null };
+  };
+  const windowConst = numericConst('apps/frontend/lib/rehypeStreamWords.ts', 'STREAM_WORD_WINDOW');
+  if (windowConst.value === null || windowConst.value < 48) {
+    addViolation(rule, windowConst.file, 1, `STREAM_WORD_WINDOW is ${windowConst.value ?? 'missing'}; fewer than 48 recent words drop .cx-stream-word mid-fade when catch-up reveals several words per frame.`, restoreHint);
+  }
+  const tailConst = numericConst('apps/frontend/lib/rehypeStreamWords.ts', 'STREAM_TAIL_WORDS');
+  if (tailConst.value === null || tailConst.value < 3 || tailConst.value > 12) {
+    addViolation(rule, tailConst.file, 1, `STREAM_TAIL_WORDS is ${tailConst.value ?? 'missing'}; the arrival gradient must cover the newest 3-12 words, not vanish or spread across whole lines.`, restoreHint);
+  }
+  const lingerConst = numericConst('apps/frontend/components/chat/markdown/ChatMarkdown.tsx', 'WORD_REVEAL_LINGER_MS');
+  const fadeMs = Math.max(ownerMs['cx-word-fade'] || 0, ownerMs['cx-row-sharpen'] || 0);
+  if (lingerConst.value === null || lingerConst.value < fadeMs) {
+    addViolation(rule, lingerConst.file, 1, `WORD_REVEAL_LINGER_MS is ${lingerConst.value ?? 'missing'} but cx-word-fade runs ${fadeMs}ms, so the last words pop in when streaming ends.`, restoreHint);
+  }
+}
+function checkVerifyPropHygiene() {
+  const propFile = path.join(root, 'crates/server/src/bin/verify_props.rs');
+  if (!fs.existsSync(propFile)) return;
+  const src = fs.readFileSync(propFile, 'utf8');
+  const lines = src.split(/\r?\n/);
+
+  const justUnitRe = /run_prop\s*\(\s*"[^"]+"\s*,\s*Just\s*\(\s*\(\s*\)\s*\)/g;
+  for (const m of src.matchAll(justUnitRe)) {
+    const line = src.slice(0, m.index).split('\n').length;
+    addViolation(
+      'no-just-unit-proptest',
+      propFile,
+      line,
+      'run_prop(..., Just(()), ...) repeats a single deterministic integration check 128 identical times, multiplying disk WAL writes and FSEvents.',
+      'Use run_once(name, || { ... }) for deterministic single-input invariants.',
+    );
+  }
+
+  let tempdirCount = 0;
+  let secondTempdirLine = 0;
+  lines.forEach((line, idx) => {
+    if (/\btempfile::tempdir\s*\(/.test(line)) {
+      tempdirCount += 1;
+      if (tempdirCount === 2) secondTempdirLine = idx + 1;
+    }
+  });
+  if (tempdirCount > 1) {
+    addViolation(
+      'no-per-case-tempdir-in-verify-props',
+      propFile,
+      secondTempdirLine,
+      `Found ${tempdirCount} tempfile::tempdir() calls in verify_props.rs; creating per-case random $TMPDIR directories floods macOS fseventsd with thousands of unique paths per run.`,
+      'Allocate a single process-wide prop_root = tempfile::tempdir() in main() and reuse fixed per-suite slots via reset_case_dir() (or Store::open(":memory:") for DB-only properties).',
+    );
+  }
+}
+
 checkNoPlaywright();
 checkNoLucide();
 checkGlyphsGenerated();
 checkVerifyAntiCheating();
+checkVerifyPropHygiene();
 checkManifestAndSkill();
 checkNoHeroUiOrLegacyUi();
 checkShadowCardsUseRing();
+checkStreamingMotionPreserved();
 
 if (violations.length > 0) {
   console.error(`LINT RULES FAILED (${violations.length} violation${violations.length === 1 ? '' : 's'}):`);
@@ -435,4 +683,4 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log('LINT_RULES_OK: no-new-comments, no-playwright, no-skipped-or-only-verify, no-long-bare-sleep-in-verify, verify-manifest-valid, no-legacy-electron-commands, shadow-card-uses-ring, no-lucide, glyphs-generated-fresh');
+console.log('LINT_RULES_OK: no-new-comments, no-playwright, no-skipped-or-only-verify, no-long-bare-sleep-in-verify, no-just-unit-proptest, no-per-case-tempdir-in-verify-props, verify-manifest-valid, no-legacy-electron-commands, shadow-card-uses-ring, no-lucide, glyphs-generated-fresh, streaming-motion-preserved');

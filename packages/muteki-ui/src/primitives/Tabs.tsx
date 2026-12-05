@@ -84,7 +84,7 @@ export function SegmentedControl<V extends string>({
               disabled={option.disabled}
               onClick={() => onChange(option.value)}
               className={cn(
-                "relative inline-flex items-center justify-center gap-1.5 rounded-[6px] font-medium transition-colors duration-150 disabled:opacity-40",
+                "cx-press relative inline-flex items-center justify-center gap-1.5 rounded-[6px] font-medium transition-colors duration-150 disabled:opacity-40",
                 "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--cx-focus)]",
                 item,
                 selected ? "text-cx-fg" : "text-cx-fg-3 hover:text-cx-fg",
@@ -151,7 +151,7 @@ export function TabBar<V extends string>({
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(item.value)}
               className={cn(
-                "relative inline-flex h-9 items-center gap-1.5 px-2.5 text-cx-sm font-medium transition-colors outline-none",
+                "cx-press relative inline-flex h-9 items-center gap-1.5 px-2.5 text-cx-sm font-medium transition-colors outline-none",
                 "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--cx-focus)] rounded-[6px]",
                 selected ? "text-cx-fg" : "text-cx-fg-3 hover:text-cx-fg",
               )}
@@ -294,7 +294,7 @@ export function TabsTrigger({
       data-testid={testId}
       onClick={() => !disabled && ctx.onChange(value)}
       className={cn(
-        "relative inline-flex shrink-0 items-center justify-center gap-1.5 font-medium whitespace-nowrap outline-none transition-colors disabled:pointer-events-none disabled:opacity-45",
+        "cx-press relative inline-flex shrink-0 items-center justify-center gap-1.5 font-medium whitespace-nowrap outline-none transition-colors disabled:pointer-events-none disabled:opacity-45",
         "focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-[var(--cx-focus)]",
         ctx.variant === "underline" && (isSm ? "h-8 px-2.5 text-cx-xs rounded-[6px]" : "h-9 px-3 text-cx-sm rounded-[6px]"),
         ctx.variant === "segmented" && (isSm ? "h-6 px-2 text-cx-xs rounded-[6px]" : "h-7 px-3 text-cx-sm rounded-[6px]"),

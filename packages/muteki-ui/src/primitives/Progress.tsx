@@ -35,23 +35,25 @@ export function ProgressBar({
   ariaLabel?: string;
   className?: string;
 }) {
-  const safeMax = Math.max(1, max);
-  const clamped = value === undefined ? 0 : Math.min(100, Math.max(0, (value / safeMax) * 100));
-  const isIndeterminate = Boolean(indeterminate || value === undefined);
+  const safeMax = typeof max === "number" && Number.isFinite(max) && max > 0 ? max : 100;
+  const hasNumericValue = typeof value === "number" && Number.isFinite(value);
+  const clamped = !hasNumericValue ? 0 : Math.min(100, Math.max(0, (value / safeMax) * 100));
+  const isIndeterminate = Boolean(indeterminate || !hasNumericValue);
+  const labelTitle = typeof label === "string" ? label : undefined;
 
   return (
     <div
       data-slot="progress-bar"
       role="progressbar"
-      aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
+      aria-label={ariaLabel ?? labelTitle}
       aria-valuemin={0}
       aria-valuemax={safeMax}
-      aria-valuenow={isIndeterminate ? undefined : value}
-      className={cn("flex w-full flex-col gap-1.5", className)}
+      aria-valuenow={isIndeterminate ? undefined : Math.min(safeMax, Math.max(0, value ?? 0))}
+      className={cn("flex w-full min-w-0 flex-col gap-1.5", className)}
     >
       {label || valueLabel ? (
-        <div className="flex items-center justify-between gap-2 text-cx-xs">
-          <span className="truncate font-medium text-cx-fg-2">{label}</span>
+        <div className="flex min-w-0 items-center justify-between gap-2 text-cx-xs">
+          <span className="min-w-0 truncate font-medium text-cx-fg-2" title={labelTitle}>{label}</span>
           <span className="cx-tabular shrink-0 font-cx-mono text-cx-fg-3">
             {valueLabel ?? (isIndeterminate ? "…" : `${Math.round(clamped)}%`)}
           </span>
@@ -73,8 +75,8 @@ export function ProgressBar({
           />
         ) : (
           <div
-            className={cn("h-full rounded-full transition-[width] duration-200 ease-cx-out", BAR_FILL[tone])}
-            style={{ width: `${clamped}%` }}
+            className={cn("h-full w-full origin-left rounded-full transition-transform duration-200 ease-cx-out", BAR_FILL[tone])}
+            style={{ transform: `scaleX(${clamped / 100})` }}
           />
         )}
       </div>

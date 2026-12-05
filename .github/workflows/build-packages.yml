@@ -107,9 +107,13 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: apps/frontend/package-lock.json
+          cache-dependency-path: |
+            apps/frontend/package-lock.json
+            packages/cursor-sdk-worker/package-lock.json
       - run: npm --prefix apps/frontend ci --no-audit --no-fund
       - run: npm --prefix apps/frontend run build
+      - run: npm --prefix packages/cursor-sdk-worker ci --no-audit --no-fund
+      - run: npm --prefix packages/cursor-sdk-worker test
       - name: Build native Rust release
         env:
           SIGNED_DESKTOP: ${{ steps.signing.outputs.available }}

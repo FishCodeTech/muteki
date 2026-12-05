@@ -123,14 +123,14 @@ export function OptionList<V extends string>({
                 option.disabled && "opacity-40",
               )}
             >
-              {option.leading ?? (option.icon ? <Icon name={option.icon} size={16} className="text-cx-fg-3" /> : null)}
+              {option.leading ?? (option.icon ? <Icon name={option.icon} size={16} className="shrink-0 text-cx-fg-3" /> : null)}
               <span className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate">{option.label}</span>
+                <span className="truncate" title={typeof option.label === "string" ? option.label : undefined}>{option.label}</span>
                 {option.description ? (
-                  <span className="truncate text-cx-xs leading-4 text-cx-fg-3">{option.description}</span>
+                  <span className="truncate text-cx-xs leading-4 text-cx-fg-3" title={typeof option.description === "string" ? option.description : undefined}>{option.description}</span>
                 ) : null}
               </span>
-              {option.trailing}
+              {option.trailing ? <span className="shrink-0">{option.trailing}</span> : null}
               <Icon name="check" size={14} className={cn("shrink-0 text-cx-fg", chosen ? "opacity-100" : "opacity-0")} />
             </div>
           </div>
@@ -288,12 +288,12 @@ export function Select<V extends string = string>({
       >
         {option.leading ?? (option.icon ? <Icon name={option.icon} size={16} className="shrink-0 text-cx-fg-3" /> : null)}
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate">{option.label}</span>
+          <span className="truncate" title={textLabel}>{option.label}</span>
           {option.description ? (
-            <span className="truncate text-cx-xs leading-4 text-cx-fg-3">{option.description}</span>
+            <span className="truncate text-cx-xs leading-4 text-cx-fg-3" title={typeof option.description === "string" ? option.description : undefined}>{option.description}</span>
           ) : null}
         </span>
-        {option.trailing}
+        {option.trailing ? <span className="shrink-0">{option.trailing}</span> : null}
         <Icon
           name="check"
           size={14}
@@ -322,7 +322,7 @@ export function Select<V extends string = string>({
       )}
     >
       {current?.icon ? <Icon name={current.icon} size={14} className="shrink-0 text-cx-fg-3" /> : current?.leading}
-      <SelectValue className={cn("min-w-0 flex-1 truncate", !current && "text-cx-fg-4")}>
+      <SelectValue className={cn("min-w-0 flex-1 truncate", !current && "text-cx-fg-4")} title={current ? optionText(current) : placeholder}>
         {() => current?.label ?? placeholder}
       </SelectValue>
       <Icon name="chevronsUpDown" size={14} className="shrink-0 text-cx-fg-4" />
